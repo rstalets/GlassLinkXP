@@ -182,3 +182,63 @@ def test_the_example_profile_loads_and_can_never_apply():
         assert len(code) > 4
     assert select([example], AircraftIdentity(icao=example.icao[0])).profile is None
     assert select([enabled], AircraftIdentity(icao=example.icao[0])).profile is enabled
+
+
+# ---------------------------------------------------------------------------
+# Updating over a running copy
+# ---------------------------------------------------------------------------
+#
+# With start at login the app is normally running from %APPDATA%\GlassLinkXP
+# while an update replaces it, and Windows will not delete an open file. These
+# read the script as text: there is no PowerShell here, so whether the checks
+# work on a real desktop is in docs/DEVELOPER.md's *Not verified here*.
+
+
+def _installer() -> str:
+    return (SHIPPED / "install.ps1").read_text(encoding="utf-8")
+
+
+def test_the_installer_looks_for_a_running_copy_before_it_touches_anything():
+    text = _installer()
+    check = text.index("Get-InstalledProcesses $Target")
+    assert check < text.index("Write-Step 'Setting your configuration aside'"), \
+        "a cancel at the running-copy question must leave nothing behind"
+    assert check < text.index("Remove-Item -Recurse -Force $Target")
+
+
+def test_a_running_copy_is_found_by_its_path_and_its_children_are_taken_too():
+    """The venv's python.exe is a launcher; the interpreter holding the venv's
+    files open is its child, running from uv's own Python folder."""
+    text = _installer()
+    body = text[text.index("function Get-InstalledProcesses"):]
+    body = body[:body.index("\n}\n")]
+    assert "Win32_Process" in body
+    assert "ExecutablePath" in body and "CommandLine" in body
+    assert "ParentProcessId" in body, "descendants of a match are included"
+    assert "$PID" in body, "and the installer never counts itself"
+
+
+def test_the_user_is_asked_to_close_it_and_offered_a_stop():
+    text = _installer()
+    assert "Stop-Process" in text
+    assert re.search(r"Read-Host '[^']*stop it now[^']*'", text)
+
+
+def test_a_failed_removal_puts_the_users_files_back_and_says_where_they_are():
+    text = _installer()
+    removal = text[text.index("Write-Step 'Removing the installed app'"):]
+    removal = removal[:removal.index("New-Item -ItemType Directory -Force -Path $Target | Out-Null\n\n")]
+    assert "try {" in removal and "catch {" in removal
+    assert "Remove-Item -Recurse -Force $Target -ErrorAction Stop" in removal
+    failed = removal[removal.index("if (-not $removed)"):]
+    assert "Copy-Item (Join-Path $kept '*') $Target -Recurse" in failed
+    assert 'Write-Host "    $kept"' in failed, "the set-aside copy is named, not lost in %TEMP%"
+    assert "Fail " in failed
+
+
+def test_the_installers_help_says_what_happens_to_a_running_copy():
+    help_text = _installer().split("#>", 1)[0]
+    description = help_text[help_text.index(".DESCRIPTION"):help_text.index(".PARAMETER")]
+    assert "running" in description and "close it" in description
+    force = help_text[help_text.index(".PARAMETER Force"):]
+    assert "stopping" in force.split(".PARAMETER", 2)[1]

@@ -47,8 +47,10 @@ Requires Windows and X-Plane 12.1.1+ (for its web API).
 
 ### Updating
 
-Run `install.cmd` again. It asks before replacing the installed app, and
-keeps the two files that are yours:
+Run `install.cmd` again. It asks before replacing the installed app -- and,
+if GlassLinkXP is running (as it normally is with start at login), asks you to
+close it or offers to stop it, because Windows will not replace files that are
+in use. It keeps the two files that are yours:
 
 * **`config.toml`** — calibration, tuning, window titles. Settings this
   version adds are filled in at their documented value, settings it no longer
@@ -243,6 +245,7 @@ re-run `scripts\install-xplane-plugin.ps1` to update it.
 | `N of M datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, failed to load, or is from an older GlassLinkXP than the app (it then lacks the newer datarefs, such as the radio rows). Re-run `scripts\install-xplane-plugin.ps1` from your install folder, then restart X-Plane; if that does not clear it, check `Log.txt` and `XPPython3.log` in the X-Plane folder. |
 | `<display> window cannot be captured, waiting: ...` | A window matching the title is there, but capturing it failed for the reason given. It keeps trying; restarting X-Plane or GlassLinkXP usually clears it. |
 | `a cycle failed and was skipped` | Something unexpected went wrong reading or publishing one frame. GlassLinkXP carries on, and repeats are only counted (one line every 5 minutes). Please report it with the log. |
+| The installer says GlassLinkXP is running | It is, from the installed copy, and Windows will not replace files in use. Quit it from the icon by the clock and press Enter, or type S to let the installer stop it. |
 | Labels are garbage or empty | Almost always geometry. Open the Calibrate tab and check the boxes, or the Cells tab to see exactly what is being read. |
 | One cell is always wrong | A missing entry in `labels.txt`, or a label the sim draws on two lines (not supported -- see known limitations). |
 | A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. The Aircraft tab (or `profiles --live`) says which profile, if any, is in use. |

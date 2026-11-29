@@ -745,6 +745,19 @@ have **never been executed**:
   dataref with no write callback, and that the Web API reads a
   plugin-created byte array at all (writing one is confirmed; reading one is
   not).
+* **The installer over a running copy.** `install.ps1` now looks for
+  processes running from `%APPDATA%\GlassLinkXP` (`Win32_Process`
+  `ExecutablePath` and `CommandLine`, and their descendants, never itself or
+  its ancestors), asks the user to close them or offers `Stop-Process`, and
+  wraps the removal in `try`/`catch` with three attempts, copying the kept
+  files back and naming the set-aside folder if it still fails. Only its text
+  is tested (`tests/test_packaging.py`); there is no PowerShell here to run it
+  or even parse it. Unverified in particular: that the venv's `python.exe`
+  launcher starts the base interpreter as a child process (so taking
+  descendants catches the one holding the `.pyd` files), that
+  `Get-CimInstance` reports `CommandLine` for the user's own processes
+  without elevation, and that `Copy-Item -Recurse` merges the kept
+  `profiles` folder into a half-deleted one as it does into a fresh one.
 * **Whether X-Plane's unread websocket replies would ever have filled the
   receive buffer.** The publisher used to send without reading anything back;
   over an all-day session the replies could only accumulate. Whether they
