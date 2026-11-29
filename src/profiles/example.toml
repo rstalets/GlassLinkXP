@@ -23,6 +23,12 @@
 #   5. Reload the aircraft in X-Plane (or restart GlassLinkXP). Profiles are
 #      re-read each time the aircraft changes.
 #
+# Optionally, where this aircraft draws its NAV and COM frequency boxes, in
+# exactly config.toml's [radios] format (see config.example.toml). A profile
+# with a [radios] section REPLACES config.toml's entirely -- even an empty one,
+# which means "this aircraft has no boxes to watch". A profile without one
+# uses config.toml's.
+#
 # Which profile applies:
 #   * none matches (or X-Plane is not running) -> the default pages, from
 #     ocr.screens_file, exactly as if there were no profiles at all;
@@ -61,3 +67,14 @@ name = "mfd-main"
 display = "mfd"
 match = { 2 = "MAP", 3 = "DCLTR" }
 labels = { 1 = "SYSTEM", 2 = "MAP", 3 = "DCLTR" }
+
+# Where this aircraft's NAV and COM boxes are -- the standby column of both
+# rows, as fractions of the pop-out's client area. These numbers only show
+# the shape and are NOT a calibration of any aircraft: measure your own
+# (glasslinkxp dump-radios --profile <this file's name> checks them).
+#
+# [radios.pfd]
+# com = { x = 0.770, y = 0.012, w = 0.110, h = 0.088 }
+#
+# [radios.mfd]
+# nav = { x = 0.060, y = 0.012, w = 0.110, h = 0.088 }

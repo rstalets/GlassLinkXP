@@ -21,7 +21,7 @@ flowchart TD
     CFG --> PUB[Build the publisher]
 
     PUB --> RESOLVE{"Resolve dataref names to ids<br/>GET /api/v1/datarefs"}
-    RESOLVE -->|48 of 48| READY[Ready]
+    RESOLVE -->|50 of 50| READY[Ready]
     RESOLVE -->|some missing| WARN["Warn: is PI_GlassLinkXP.py<br/>installed in PythonPlugins?"]
     WARN --> READY
     RESOLVE -->|X-Plane not reachable| RETRY["Retry every retry_interval"]
@@ -40,9 +40,10 @@ flowchart TD
     GOT -->|yes| PROC["Process the frame<br/>see below"]
     GOT -->|"no, for over 3 s"| STARVED["Warn once: the window has to<br/>exist and be rendering"]
     STARVED --> SLEEP
-    PROC --> DIFF{"Any label or background<br/>changed since last publish?"}
+    PROC --> RADIO["Each radio box's row, first answer<br/>in display order; 0 when none<br/>see NAV/COM tuning box below"]
+    RADIO --> DIFF{"Any label, background or radio row<br/>changed since last publish?"}
     DIFF -->|no| SLEEP
-    DIFF -->|yes| SEND["Publish the changed cells"]
+    DIFF -->|yes| SEND["Publish what changed"]
     SEND --> SLEEP[Sleep the rest of the cycle]
     SLEEP --> LOOP
 
@@ -54,7 +55,7 @@ one REST write per changed cell:
 
 ```mermaid
 flowchart LR
-    CHANGED["Datarefs whose value changed<br/>labels as base64, /bg as a number"] --> WS{"WebSocket up?"}
+    CHANGED["Datarefs whose value changed<br/>labels as base64, /bg and radio rows as numbers"] --> WS{"WebSocket up?"}
     WS -->|yes| BATCH["One dataref_set_values message<br/>fire and forget"]
     WS -->|"no, backing off"| REST["One PATCH per cell<br/>slower, but the labels still land"]
     BATCH -->|send fails| DROP["Drop the socket,<br/>reconnect next cycle"]
@@ -174,7 +175,7 @@ flowchart TD
     RANK -->|"one, at the best rank"| PAGES["Its pages, replacing the default,<br/>or added to it with include_default_screens"]
     RANK -->|"none, or no identity"| DEF["The default pages<br/>ocr.screens_file"]
     RANK -->|"two at the best rank"| TIE["The default pages,<br/>and a warning naming both"]
-    PAGES --> SWAP["Every pipeline takes the new pages<br/>and drops its change-gating cache"]
+    PAGES --> SWAP["Every pipeline takes the new pages<br/>and drops its change-gating cache,<br/>and takes the profile's radio boxes,<br/>or the default ones if it has none"]
     DEF --> SWAP
     TIE --> SWAP
     SWAP --> LINE(["One line: aircraft E55P (Phenom300.acf): profile 'phenom300'"])
@@ -233,6 +234,16 @@ on. A read that fails keeps the pages already in use (flipping to the default
 and back would cost two cache resets and say nothing about the aircraft) and
 backs off to once a minute. Both intervals are judgement, not measurement. An
 `--image` run has no aircraft and keeps the default pages throughout.
+
+**Radio boxes go with the pages.** A profile's `[radios]` -- where the
+aircraft draws its NAV and COM frequency boxes -- is swapped in by the same
+call that swaps the pages, under the same rule: a matching profile with a
+`[radios]` replaces config.toml's whole (an empty one means "no boxes in this
+aircraft"); a matching profile without one, no match, or a tie, keeps
+config.toml's. Unlike the pages, swapping them drops no cache: the boxes are
+read on every frame outside the gate, so there is nothing stale to drop. A
+line says which boxes are watched whenever that changes, e.g.
+`radio boxes from profile 'sr22': com on pfd, nav on mfd`.
 
 **A container, not a page list.** A profile is where anything
 aircraft-specific goes; pages are only the first thing in it. Top-level
@@ -344,6 +355,7 @@ flowchart TD
     FRAME([Captured frame]) --> CROP["Crop the softkey strip<br/>fractional geometry from config"]
     CROP --> SPLIT["Split into 12 cells<br/>minus cell padding"]
     SPLIT --> RING["Border-ring median BGR per cell<br/>-> HSV -> black / white / yellow / red<br/>every cell, every frame"]
+    FRAME --> RADIOS["Each configured radio box: crop its standby column,<br/>count cyan in the top and bottom halves<br/>row N only if >= radio_min_fraction<br/>and >= radio_ratio x the other, else 0<br/>every frame, outside the gate"]
     SPLIT --> GATE{"Cell pixels changed<br/>since last frame?"}
 
     GATE -->|"no (the common case)"| CACHE["Reuse the previous result<br/>no OCR at all"]
@@ -380,9 +392,10 @@ flowchart TD
     AGREE -->|yes| CONF["Mark confirmed<br/>value unchanged"]
     AGREE -->|no| REPL["Replace with the page's value"]
 
-    CONF --> OUT([12 labels + 12 backgrounds])
+    CONF --> OUT([12 labels + 12 backgrounds + a row per radio box])
     REPL --> OUT
     RING --> OUT
+    RADIOS --> OUT
 ```
 
 ### Why it is shaped like this
@@ -452,6 +465,90 @@ exactly the ones a page can answer without recognising anything. The page is
 identified once per strip, from cells read at a *higher* bar than the one it
 fills, so an identification is never built on a guess.
 
+## NAV/COM tuning box
+
+The G1000's NAV and COM boxes each have two rows -- NAV1 and NAV2, COM1 and
+COM2 -- with an active and a standby frequency in each. Pressing the NAV or
+COM knob moves the tuning box between the rows, and the row it is on is the
+one the knobs tune. X-Plane publishes the frequencies but not which row is
+selected, so it is read off the screen, like the labels, and published as
+`glasslinkxp/radio/com` and `glasslinkxp/radio/nav`: `1` row 1, `2` row 2,
+`0` unknown. `radios.py` has the rules.
+
+### What is measured
+
+The selected row's **standby** frequency is drawn in cyan, the other row's in
+white. Active frequencies are green or white, whichever row is selected. So
+each box gets one rectangle, under `[radios.<display>]`, over its standby
+column and covering both rows; its top half is row 1, its bottom half row 2.
+In each half the pixels inside the cyan window (`color.radio_hue_min..max`,
+`radio_saturation_min`, `radio_value_min`) are counted, as a fraction of the
+half. One crop, one `cvtColor`, one `inRange` per configured box per frame --
+measured in the One frame flowchart beside the colour stage, outside the gate,
+and for the same reason: it is cheap, and a gate that saw no softkey cell move
+must not be able to hide the tuning box moving.
+
+### Why it is shaped like this
+
+**A relative answer, not a threshold on one half.** Row N wins only if its
+cyan fraction is at least `radio_min_fraction` of its half *and* at least
+`radio_ratio` times the other half's; anything else is `0`. A selected row has
+a whole frequency in cyan and the other row has none, so the comparison has an
+enormous margin wherever the absolute numbers land: a dimmer display, a
+smaller pop-out or a looser rectangle move both halves together. What can
+break it is something that makes both rows cyan or neither -- and then the
+answer is `0`, never the wrong row. A display dimmed until the digits fall
+under `radio_value_min` reads as unknown, not as row 2. With `radio_ratio`
+above 1, which the config insists on, at most one row can win.
+
+**Standby only.** It is the only part of a row whose colour says which row is
+selected. A rectangle that strays over the active column, the COM1/NAV1
+label or the transfer arrow still works -- green sits at hue ~60 against
+cyan's ~90, white has no saturation, and the arrow is cyan only on the
+selected row anyway -- but each of those dilutes the fraction, which is why
+`radio_min_fraction` is small. The test suite reads a rectangle three times
+too wide and reaching into the sky below the box correctly.
+
+**Two aircraft-independent datarefs.** The boxes are in different places in
+different aircraft -- X-Plane's SR22 has COM top right of the PFD and NAV top
+left of the MFD; a C172 has both on the PFD (and the MFD) -- so the rectangles
+live in config.toml as a default and in an aircraft profile as an override.
+The *answer* does not depend on the aircraft, so the datarefs do not carry its
+name or the display's: a Stream Deck button wired to `glasslinkxp/radio/com`
+works in every aircraft without being re-edited. Where a box is on two
+displays, the first display in configured order with an answer gives it
+(pfd before mfd), so a box covered on one display is read from the other; two
+that disagree are logged at DEBUG, because on one G1000 that means one
+rectangle is on the wrong pixels.
+
+**Always published, every cycle that reads a frame.** Both datarefs are
+handed to the publisher on every cycle that has a frame -- `0` for a box
+nobody configured -- and the publisher's own rule (skip a value equal to the
+one last written; forget everything on re-resolving ids or on `reset()`) is
+what makes them reach a restarted X-Plane, the same way the labels do. No
+"send once" path of its own to get wrong.
+
+**No shipped rectangles.** A default rectangle would be a guess about
+somebody else's pop-out from a photo, and a wrong rectangle publishes a
+confident answer about the wrong pixels. `[radios]` is empty unless the user
+fills it; `config.example.toml` and `profiles/example.toml` show the shape,
+commented out.
+
+### What is not verified
+
+The colour window and both thresholds come from **one JPEG screenshot**
+(`docs/images/pfd-mfd.jpg`), not from a capture: the selected standby digits
+measure H 89-91, S 179+, V 114+ there; the box background V ~32; the green
+active frequency H ~60; the PFD's sky H ~115; the MFD's map H ~68; a tight
+rectangle's selected half 0.19-0.23 cyan, a sloppy one's 0.05-0.07, the
+unselected half 0.000 (0.004 where a sloppy rectangle caught a cyan course
+line on the map). JPEG smears colour and a capture does not. Nothing here has
+run against a live frame, and the synthetic frames the tests use draw the
+boxes in plausible colours, not X-Plane's. `dump-radios` prints, for each
+configured box, each row's cyan fraction and the median HSV of its coloured
+pixels of any hue -- the measurement to check the defaults against -- and
+writes the crop, its mask and an overlay of every rectangle on the frame.
+
 ## Reading the debug output
 
 Every command, verbose or not, opens with which build it is and what it was
@@ -519,6 +616,38 @@ Also at INFO, once at startup and then once per aircraft change:
 aircraft of your choosing, and `--live` for the one X-Plane has loaded. The
 format strings are constants in `aircraft.py`, and
 `gui/logparse.parse_profile_line` reads them back.
+
+### Which radio row is selected
+
+At INFO, once each time a box's published answer changes:
+
+```
+20:27:47 INFO    glasslinkxp.radios: radio com: 1 (pfd)
+20:27:47 INFO    glasslinkxp.radios: radio nav: 2 (mfd)
+20:31:02 INFO    glasslinkxp.radios: radio com: unknown
+```
+
+and with `-v`, once each time one display's verdict for one box changes,
+with both halves' cyan fractions and the reason:
+
+```
+20:27:47 DEBUG   glasslinkxp.pipeline: pfd radio com: 1  cyan 0.1121 / 0.0000  row 1 is cyan and row 2 is not
+20:31:02 DEBUG   glasslinkxp.pipeline: pfd radio com: 0  cyan 0.0000 / 0.0000  neither row reaches 0.020 cyan
+```
+
+| line | what it means |
+| --- | --- |
+| `radio <box>: <row> (<display>)` | `glasslinkxp/radio/<box>` is now `<row>`, read from `<display>` |
+| `radio <box>: unknown` | it is now `0`: no display showing the box gave an answer |
+| `<display> radio <box>: <row>  cyan <a> / <b>  <reason>` | `-v`: that display's verdict, row 1's and row 2's cyan fractions |
+| `... neither row reaches <n> cyan` | no cyan, or too little: the rectangle is off the box, the box is not drawn, or the display is dimmed below `radio_value_min` |
+| `... both rows have cyan, neither by <n>x` | the rectangle catches cyan in both halves -- usually something cyan near the box, or a rectangle so tall each half takes in part of both rows |
+| `radio <box>: <a> says 1, <b> says 2 -- using <a>` | DEBUG: two displays disagree; one rectangle is wrong |
+| `radio boxes from <source>: com on pfd, ...` | which boxes are watched: at startup, and when an aircraft change swaps them |
+
+The format strings are constants in `radios.py`, and
+`gui/logparse.parse_radio_line` / `parse_radio_detail` read them back;
+`parse_radio_dump` reads what `dump-radios` prints.
 
 ### One line per cell
 

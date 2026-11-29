@@ -696,3 +696,122 @@ def test_the_version_line_is_the_version_file(caplog, frames):
     with caplog.at_level(logging.INFO, logger="glasslinkxp"):
         assert main(["synth", "--out", str(frames)]) == 0
     assert f"GlassLinkXP {read_version(VERSION_FILE)}:" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# the NAV/COM tuning box
+# ---------------------------------------------------------------------------
+
+
+def _radio_config(tmp_path, display="pfd", extra=""):
+    import tomli_w
+
+    path = tmp_path / "config.toml"
+    path.write_text(tomli_w.dumps({"radios": synth.radio_region_tables(display)}) + extra,
+                    encoding="utf-8")
+    return path
+
+
+def test_run_publishes_which_row_each_box_is_on(frames, published, tmp_path):
+    config = _radio_config(tmp_path)
+    assert main(["-c", str(config), "run", "--image", str(frames / "radios.png"),
+                 "--once"]) == 0
+    assert published.values["glasslinkxp/radio/com"] == 1
+    assert published.values["glasslinkxp/radio/nav"] == 2
+    # Int datarefs: publish.py dispatches on the Python type.
+    assert type(published.values["glasslinkxp/radio/com"]) is int
+    assert published.values["glasslinkxp/softkey/pfd/1"] == "INSET", "labels as before"
+
+
+def test_run_with_no_boxes_configured_publishes_unknown(frames, published):
+    assert main(["run", "--image", str(frames / "radios.png"), "--once"]) == 0
+    assert published.values["glasslinkxp/radio/com"] == 0
+    assert published.values["glasslinkxp/radio/nav"] == 0
+
+
+def test_run_registers_the_radio_datarefs_with_the_publisher(frames, monkeypatch):
+    seen = {}
+
+    def capture(config, names):
+        seen["names"] = list(names)
+        return RecordingPublisher()
+
+    monkeypatch.setattr(main_module, "create_publisher", capture)
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--once"]) == 0
+    assert "glasslinkxp/radio/com" in seen["names"]
+    assert "glasslinkxp/radio/nav" in seen["names"]
+
+
+def test_run_logs_the_row_once_in_the_documented_words(frames, tmp_path, caplog):
+    config = _radio_config(tmp_path)
+    with caplog.at_level(logging.INFO):
+        assert main(["-c", str(config), "run", "--image", str(frames / "radios.png"),
+                     "--publisher", "console", "--once"]) == 0
+    assert "radio com: 1 (pfd)" in caplog.text
+    assert "radio nav: 2 (pfd)" in caplog.text
+
+
+def test_dump_radios_measures_every_box_and_writes_its_pictures(frames, tmp_path, capsys):
+    from glasslinkxp.gui import logparse
+
+    config = _radio_config(tmp_path)
+    out = tmp_path / "radios"
+    assert main(["-c", str(config), "dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    dumps = logparse.parse_radio_dump(printed.splitlines())
+    assert [(d.display, d.box, d.verdict) for d in dumps] == [("pfd", "nav", 2),
+                                                              ("pfd", "com", 1)]
+    com = dumps[1]
+    assert com.rows[0].fraction > 0.05 and com.rows[1].fraction == 0.0
+    assert 85 <= com.rows[0].hsv[0] <= 95, "the median hue is the cyan's"
+    assert com.rows[1].hsv is None, "white text is not saturated"
+    assert com.rect == pytest.approx(synth.RADIO_REGIONS["com"])
+    assert com.reason == "row 1 is cyan and row 2 is not"
+    for name in ("pfd_com_crop.png", "pfd_com_mask.png", "pfd_nav_crop.png",
+                 "pfd_nav_mask.png", "pfd_radios_overlay.png"):
+        assert (out / name).is_file(), name
+    assert not (out / "mfd_radios_overlay.png").exists(), "no boxes on the MFD"
+
+
+def test_dump_radios_says_so_when_nothing_is_configured(frames, tmp_path, capsys):
+    assert main(["dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(tmp_path / "r")]) == 0
+    printed = capsys.readouterr().out
+    assert "No radio boxes configured" in printed
+
+
+def test_dump_radios_can_measure_a_profiles_boxes(frames, tmp_path, capsys):
+    import tomli_w
+
+    from glasslinkxp.gui import logparse
+
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "c172.toml").write_text(
+        '[aircraft]\nicao = ["C172"]\n' + tomli_w.dumps({"radios": synth.radio_region_tables()}),
+        encoding="utf-8")
+    config = tmp_path / "config.toml"
+    config.write_text('[app]\nprofiles_dir = "profiles"\n', encoding="utf-8")
+    assert main(["-c", str(config), "dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(tmp_path / "r"), "--profile", "c172"]) == 0
+    printed = capsys.readouterr().out
+    assert "profile 'c172' [radios]" in printed
+    assert {d.box: d.verdict for d in logparse.parse_radio_dump(printed.splitlines())} == {
+        "com": 1, "nav": 2}
+    assert main(["-c", str(config), "dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(tmp_path / "r"), "--profile", "nope"]) == 2
+
+
+def test_profiles_lists_each_profiles_radio_boxes(tmp_path, capsys):
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "sr22.toml").write_text(
+        '[aircraft]\nicao = ["SR22"]\n'
+        "[radios.pfd]\ncom = { x = 0.8, y = 0.02, w = 0.1, h = 0.07 }\n", encoding="utf-8")
+    config = tmp_path / "config.toml"
+    config.write_text('[app]\nprofiles_dir = "profiles"\n', encoding="utf-8")
+    assert main(["-c", str(config), "profiles", "--icao", "SR22"]) == 0
+    printed = capsys.readouterr().out
+    assert "radio boxes: com on pfd" in printed
+    assert "default radio boxes: none configured" in printed

@@ -5,7 +5,15 @@ the benchmark and the calibration walkthrough all run against generated
 frames: a dark PFD-ish background with a softkey strip along the bottom,
 uppercase labels, empty cells, cells drawn in the highlighted "selected"
 state, and -- for the colour classifier -- cells on yellow and red
-backgrounds, optionally dimmed.
+backgrounds, optionally dimmed. Some frames also carry NAV and COM frequency
+boxes along the top, with one row's standby frequency in cyan, for the radio
+box detector (``radios.py``).
+
+These are for REGRESSION, never for calibration. Nothing here uses X-Plane's
+font or X-Plane's colours as measured from a capture -- the cyan, green and
+white below are plausible values, and the box layout is an approximation of
+a photo. A threshold that works on these frames has only been shown to work
+on these frames. CLAUDE.md, "Synthetic frames are for regression".
 """
 
 from __future__ import annotations
@@ -80,12 +88,97 @@ SELECTED: dict[str, int] = {
 #: cells drawn in cyan rather than white
 CYAN: dict[str, tuple[int, ...]] = {"pfd_menu": (10,), "inset": (7,)}
 
+#: The radio box frame. Its strip is pfd_top's, so the OCR corpus tests can
+#: read it like any other menu; what it adds is the frequency boxes.
+MENUS["radios"] = list(MENUS["pfd_top"])
+
 #: Per-menu cell background overrides, ``{cell index: colour name}``. Only
 #: "alerts" carries any: the other menus are the OCR corpus, and repainting
 #: their cells would change what those tests measure.
 BACKGROUNDS: dict[str, dict[int, str]] = {
     "alerts": {4: "yellow", 5: "red", 8: "white"},
 }
+
+
+# -- NAV / COM frequency boxes -------------------------------------------------
+#
+# Laid out like the photo in docs/images/pfd-mfd.jpg, both boxes on one frame
+# the way a C172's PFD carries them: NAV top left with its standby column on
+# the LEFT (nearer the label), COM top right with its standby column on the
+# RIGHT. The selected row's standby is drawn in cyan; the COM1 active is green
+# (the radio selected for transmit); everything else white.
+
+#: The standby column of each box, as fractions of the frame: the rectangle a
+#: user would configure under [radios]. Covers both rows; top half row 1.
+RADIO_REGIONS: dict[str, tuple[float, float, float, float]] = {
+    "nav": (0.060, 0.012, 0.110, 0.088),
+    "com": (0.770, 0.012, 0.110, 0.088),
+}
+#: Where each box's active column starts, as a fraction of the frame width.
+RADIO_ACTIVE_X = {"nav": 0.200, "com": 0.630}
+#: Where each box's row label (NAV1 / COM1) starts.
+RADIO_LABEL_X = {"nav": 0.015, "com": 0.890}
+RADIO_FREQUENCIES = {
+    # (row 1 active, row 1 standby), (row 2 active, row 2 standby)
+    "nav": (("113.10", "112.10"), ("115.50", "112.70")),
+    "com": (("119.600", "118.700"), ("127.900", "126.000")),
+}
+#: The dark bar the boxes sit on, as a fraction of the frame height.
+RADIO_BAR_HEIGHT = 0.11
+RADIO_BAR_COLOR = (22, 22, 22)
+GREEN_COLOR = (40, 230, 40)
+
+#: Which rows each menu draws in cyan, per box. Only the "radios" frame has
+#: boxes at all: drawing them on the others would change what the strip and
+#: auto-detect tests measure.
+RADIOS: dict[str, dict[str, int]] = {"radios": {"com": 1, "nav": 2}}
+
+
+def radio_region_tables(display: str = "pfd") -> dict[str, dict[str, dict[str, float]]]:
+    """:data:`RADIO_REGIONS` as a ``[radios]`` table, for a test's config."""
+    return {display: {
+        box: dict(zip(("x", "y", "w", "h"), rect)) for box, rect in RADIO_REGIONS.items()
+    }}
+
+
+def _draw_radios(
+    draw: ImageDraw.ImageDraw, size: tuple[int, int], radios: dict[str, object], dim: float
+) -> None:
+    """Draw the frequency boxes. ``radios`` maps a box to the row drawn cyan --
+    1 or 2, 0 for neither, or a tuple of rows for the ambiguous case."""
+    width, height = size
+    draw.rectangle([0, 0, width, int(height * RADIO_BAR_HEIGHT)],
+                   fill=_scale(RADIO_BAR_COLOR, dim))
+    font = _load_font(max(10, int(height * 0.028)))
+    for box, cyan_rows in radios.items():
+        rows = cyan_rows if isinstance(cyan_rows, tuple) else (cyan_rows,)
+        x, y, w, h = RADIO_REGIONS[box]
+        for index, (active, standby) in enumerate(RADIO_FREQUENCIES[box]):
+            row = index + 1
+            # Each row's text centred in its half of the standby rectangle.
+            top = (y + h * index / 2) * height
+            bbox = font.getbbox(standby)
+            ty = top + (h * height / 2 - (bbox[3] - bbox[1])) / 2 - bbox[1]
+            selected = row in rows
+            draw.text((RADIO_LABEL_X[box] * width, ty), f"{box.upper()}{row}", font=font,
+                      fill=_scale(LABEL_COLOR, dim))
+            standby_w = draw.textlength(standby, font=font)
+            sx = (x + w / 2) * width - standby_w / 2
+            draw.text((sx, ty), standby, font=font,
+                      fill=_scale(CYAN_COLOR if selected else LABEL_COLOR, dim))
+            active_fill = GREEN_COLOR if (box == "com" and row == 1) else LABEL_COLOR
+            draw.text((RADIO_ACTIVE_X[box] * width, ty), active, font=font,
+                      fill=_scale(active_fill, dim))
+            if selected:
+                # The transfer arrow, which the sim draws in cyan on the
+                # selected row, between the two columns -- outside a tight
+                # standby rectangle, inside a sloppy one.
+                ay = int(ty + (bbox[1] + bbox[3]) / 2)
+                if box == "com":
+                    ax0, ax1 = (RADIO_ACTIVE_X[box] + 0.095) * width, x * width - 4
+                else:
+                    ax0, ax1 = (x + w) * width + 4, RADIO_ACTIVE_X[box] * width - 6
+                draw.line([ax0, ay, ax1, ay], fill=_scale(CYAN_COLOR, dim), width=2)
 
 
 def _scale(rgb: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
@@ -126,6 +219,7 @@ def render_frame(
     font_size: int = 16,
     backgrounds: dict[int, str] | None = None,
     dim: float = 1.0,
+    radios: dict[str, object] | None = None,
 ) -> np.ndarray:
     """Render one frame. Returns a BGR uint8 array (OpenCV convention).
 
@@ -134,7 +228,12 @@ def render_frame(
     ``dim`` scales the strip's colours the way turning the display brightness
     down does -- the point of the classifier's HSV ordering is that dimming
     moves V and leaves the colour name alone, and a test can only show that
-    if it can render the dim case.
+    if it can render the dim case. It dims the radio boxes too.
+
+    ``radios`` draws the NAV/COM frequency boxes along the top, mapping
+    ``"com"`` / ``"nav"`` to the row whose standby is cyan (1 or 2; 0 for
+    neither; a tuple such as ``(1, 2)`` for both). The rectangles a config
+    would use for them are :data:`RADIO_REGIONS`.
     """
     geom = geom or StripGeometry()
     width, height = size
@@ -152,6 +251,8 @@ def render_frame(
     draw.rectangle([width - 160, horizon - 120, width - 40, horizon + 120], fill=(24, 24, 24))
     draw.text((60, horizon - 10), "120", font=tape_font, fill=(255, 255, 255))
     draw.text((width - 145, horizon - 10), "5500", font=tape_font, fill=(255, 255, 255))
+    if radios:
+        _draw_radios(draw, size, radios, dim)
 
     # --- softkey strip ----------------------------------------------------
     sx = int(round(geom.x * width))
@@ -205,6 +306,7 @@ def render_menu(name: str, **kwargs) -> np.ndarray:
     kwargs.setdefault("selected", SELECTED.get(name))
     kwargs.setdefault("cyan_indices", CYAN.get(name, ()))
     kwargs.setdefault("backgrounds", BACKGROUNDS.get(name))
+    kwargs.setdefault("radios", RADIOS.get(name))
     return render_frame(MENUS[name], **kwargs)
 
 

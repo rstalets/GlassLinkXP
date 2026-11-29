@@ -88,12 +88,13 @@ def plugin(monkeypatch):
 
 def test_creates_a_label_and_a_colour_dataref_per_cell(plugin):
     instance, fake_xp = plugin
-    assert len(fake_xp.accessors) == 49  # 24 labels + 24 backgrounds + the aircraft
+    # 24 labels + 24 backgrounds + 2 radio rows + the aircraft
+    assert len(fake_xp.accessors) == 51
     assert "glasslinkxp/softkey/pfd/1" in fake_xp.accessors
     assert "glasslinkxp/softkey/mfd/12" in fake_xp.accessors
     assert "glasslinkxp/softkey/pfd/1/bg" in fake_xp.accessors
     assert "glasslinkxp/softkey/mfd/12/bg" in fake_xp.accessors
-    assert len(instance.buffers) == 24 and len(instance.ints) == 24
+    assert len(instance.buffers) == 24 and len(instance.ints) == 26
     assert fake_xp.accessors["glasslinkxp/softkey/pfd/1"]["dataType"] == fake_xp.Type_Data
     assert fake_xp.accessors["glasslinkxp/softkey/pfd/1/bg"]["dataType"] == fake_xp.Type_Int
     assert fake_xp.messages, "custom datarefs should be announced to DataRefEditor"
@@ -252,3 +253,23 @@ def test_the_aircraft_dataref_honours_offset_and_length(plugin):
     out = bytearray(3)
     assert instance.read_acf("glasslinkxp/aircraft/acf", out, 2, 3) == 3
     assert bytes(out) == b"CDE"
+
+
+def test_the_radio_rows_are_writable_int_datarefs(plugin):
+    """Int, like /bg: the daemon sends a Python int, and an Int dataref takes a
+    bare JSON number. A Data dataref here would reject every write."""
+    from glasslinkxp.radios import DATAREF_NAMES
+
+    instance, fake_xp = plugin
+    for name in DATAREF_NAMES:
+        accessor = fake_xp.accessors[name]
+        assert accessor["dataType"] == fake_xp.Type_Int
+        assert accessor["writable"] == 1
+        assert instance.read_int(name) == 0, "unknown until the daemon says"
+        instance.write_int(name, 2)
+        assert instance.read_int(name) == 2
+        instance.write_int(name, 1.0)
+        assert instance.read_int(name) == 1
+    assert any(name in str(m) for m in fake_xp.messages for name in DATAREF_NAMES), \
+        "announced to DataRefEditor like the rest"
+

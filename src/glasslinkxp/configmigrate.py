@@ -28,6 +28,11 @@ destroy something the user meant:
   have deleted one or added a third. Displays are never added or removed --
   only the settings *within* each display the user has are reconciled, against
   the example's own display as the template.
+* **Radio boxes.** ``[radios]`` is the user's too: rectangles they measured
+  on their own pop-outs, and the example ships none (only a commented
+  sample), because a shipped rectangle would be a guess about somebody
+  else's window. It is carried across exactly as written, and not reported
+  as something this version does not read -- it is.
 * **Anything the daemon does not read.** A top-level table that is not one of
   the sections ``config.from_mapping`` looks at -- a hand-written
   ``[[screen]]`` block, somebody's own notes -- is left exactly as it is. It
@@ -43,6 +48,10 @@ from typing import Any, Mapping
 #: reconciled; see the module docstring for why the rest is left alone.
 SECTIONS = ("app", "window_management", "ocr", "color", "publish")
 DISPLAY_SECTION = "display"
+#: Top-level tables the daemon reads but the example cannot describe key by
+#: key, because their keys are the user's own (display names, box names).
+#: Kept exactly as written; see the module docstring.
+USER_OWNED_SECTIONS = ("radios",)
 
 #: Settings the example leaves out *on purpose*, so "absent from the example"
 #: does not mean "this version dropped it". These are the ones whose default
@@ -103,6 +112,10 @@ def reconcile(user: Mapping[str, Any], example: Mapping[str, Any]) -> tuple[dict
         # No displays of their own to keep: take the example's, whole.
         result[DISPLAY_SECTION] = _copy(example[DISPLAY_SECTION])
         changes.added.append(DISPLAY_SECTION)
+
+    for section in USER_OWNED_SECTIONS:
+        if section in user:
+            result[section] = _copy(user[section])
 
     # Everything else the user had, untouched.
     for key, value in user.items():

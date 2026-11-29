@@ -217,9 +217,13 @@ labels = { 1 = "ENGINE" }
 class FakePipeline:
     def __init__(self):
         self.libraries = []
+        self.radio_sets = []
 
     def use_screens(self, library):
         self.libraries.append(library)
+
+    def use_radios(self, regions):
+        self.radio_sets.append(tuple(regions))
 
     @property
     def labels(self):
@@ -501,3 +505,71 @@ def test_without_the_reset_the_old_correction_would_survive(tmp_path, reader, co
 
     pipeline.screens = ScreenLibrary(list(load_profile(phenom).screens))  # no reset
     assert pipeline.process(frame).cells[0].text == "ENGINE"
+
+
+# ---------------------------------------------------------------------------
+# radio boxes follow the aircraft, as pages do
+# ---------------------------------------------------------------------------
+
+
+def test_a_profile_switch_swaps_the_radio_boxes_and_back(tmp_path, caplog):
+    from glasslinkxp.config import RadioRegion, parse_radios
+
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "sr22.toml").write_text(
+        '[aircraft]\nicao = ["SR22"]\n'
+        "[radios.pfd]\ncom = { x = 0.8, y = 0.02, w = 0.1, h = 0.07 }\n"
+        "[radios.mfd]\nnav = { x = 0.05, y = 0.02, w = 0.1, h = 0.07 }\n",
+        encoding="utf-8")
+    (folder / "phenom.toml").write_text('[aircraft]\nicao = ["E55P"]\n', encoding="utf-8")
+    default = parse_radios({"pfd": {"com": {"x": 0.6, "y": 0.0, "w": 0.1, "h": 0.1},
+                                    "nav": {"x": 0.0, "y": 0.0, "w": 0.1, "h": 0.1}}})
+    pipelines = [FakePipeline(), FakePipeline()]
+    reader = FakeReader(AircraftIdentity(icao="SR22"))
+    now = [0.0]
+    tracker = ProfileTracker(pipelines, None, folder, reader=reader, clock=lambda: now[0],
+                             default_radios=default, displays=["pfd", "mfd"])
+
+    with caplog.at_level(logging.INFO, logger="glasslinkxp.aircraft"):
+        tracker.poll()
+        sr22 = pipelines[0].radio_sets[-1]
+        assert sr22 == (RadioRegion("pfd", "com", 0.8, 0.02, 0.1, 0.07),
+                        RadioRegion("mfd", "nav", 0.05, 0.02, 0.1, 0.07))
+        assert pipelines[1].radio_sets[-1] == sr22, "every pipeline, the same set"
+
+        reader.identity = AircraftIdentity(icao="E55P")   # a profile with no [radios]
+        now[0] += IDENTITY_INTERVAL
+        tracker.poll()
+        assert pipelines[0].radio_sets[-1] == default
+
+        reader.identity = AircraftIdentity(icao="SR22")
+        now[0] += IDENTITY_INTERVAL
+        tracker.poll()
+        tracker.forget()                                   # X-Plane quits
+        assert pipelines[0].radio_sets[-1] == default
+
+    said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("radio boxes")]
+    assert said == [
+        "radio boxes from profile 'sr22': com on pfd, nav on mfd",
+        "radio boxes from the default: com on pfd, nav on pfd",
+        "radio boxes from profile 'sr22': com on pfd, nav on mfd",
+        "radio boxes from the default: com on pfd, nav on pfd",
+    ]
+
+
+def test_a_profile_whose_radio_box_names_an_unknown_display_is_skipped(tmp_path, caplog):
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "sr22.toml").write_text(
+        '[aircraft]\nicao = ["SR22"]\n'
+        "[radios.hud]\ncom = { x = 0.8, y = 0.02, w = 0.1, h = 0.07 }\n", encoding="utf-8")
+    pipeline = FakePipeline()
+    tracker = ProfileTracker([pipeline], None, folder,
+                             reader=FakeReader(AircraftIdentity(icao="SR22")),
+                             displays=["pfd", "mfd"])
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp.aircraft"):
+        tracker.poll()
+    assert tracker.selection.outcome == "default"
+    assert "no display 'hud'" in caplog.text
+    assert pipeline.radio_sets[-1] == ()

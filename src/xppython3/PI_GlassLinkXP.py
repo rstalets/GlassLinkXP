@@ -1,9 +1,12 @@
 """XPPython3 plugin: writable datarefs for the G1000 softkey labels and the
-colour of the cell each label sits on.
+colour of the cell each label sits on, and for which row of the NAV and COM
+boxes the tuning box is on.
 
     glasslinkxp/softkey/pfd/1 .. 12        pilot PFD   (sim/GPS/g1000n1_softkeyN)
     glasslinkxp/softkey/mfd/1 .. 12        MFD         (sim/GPS/g1000n3_softkeyN)
     glasslinkxp/softkey/<display>/N/bg     int: 0 black, 1 white, 2 yellow, 3 red
+    glasslinkxp/radio/com                  int: 1 COM1, 2 COM2, 0 unknown
+    glasslinkxp/radio/nav                  int: 1 NAV1, 2 NAV2, 0 unknown
     glasslinkxp/aircraft/acf               read-only data: the user aircraft's
                                            .acf file name, e.g. Cessna_172SP.acf
 
@@ -49,6 +52,13 @@ before this dataref existed matches by ICAO code alone, and says so once.
 
 Install: copy this file to  <X-Plane>/Resources/plugins/PythonPlugins/
 
+``glasslinkxp/radio/com`` and ``/nav`` are Int datarefs like ``/bg``, and
+for the same reason. They carry no aircraft or display in their names on
+purpose: the daemon reads the boxes from wherever the loaded aircraft's
+profile says they are, and a button wired to one of these keeps working in
+every aircraft. 0 means the daemon cannot say -- no box configured, its
+display not being captured, or neither row clearly the selected one.
+
 Note: XPPython3 also ships a higher-level ``datarefs.create_dataref(name,
 'string')`` helper. The low-level accessor is used here because it pins the
 field to exactly FIELD_WIDTH bytes, which is what the ':s16' address depends
@@ -64,17 +74,22 @@ DISPLAYS = ("pfd", "mfd")
 CELLS = 12
 FIELD_WIDTH = 16
 ACF_DATAREF = "glasslinkxp/aircraft/acf"
+#: Which row of each frequency box is selected: 0 unknown, 1 or 2. The names
+#: are the daemon's ``radios.DATAREF_NAMES``; tests/test_plugin.py checks the
+#: two agree, since this file cannot import the daemon.
+RADIO_DATAREFS = ("glasslinkxp/radio/com", "glasslinkxp/radio/nav")
 
 
 class PythonInterface:
     def __init__(self):
         self.name = "GlassLinkXP"
         self.sig = "com.github.glasslinkxp"
-        self.desc = ("Publishes G1000 softkey labels as writable byte-array datarefs "
-                     "and their cell background colour as writable int datarefs.")
+        self.desc = ("Publishes G1000 softkey labels as writable byte-array datarefs, "
+                     "and their cell background colour and the selected NAV/COM row "
+                     "as writable int datarefs.")
         self.accessors = []
         self.buffers = {}       # label dataref name -> bytearray(FIELD_WIDTH)
-        self.ints = {}          # "<label>/bg" -> int 0..3
+        self.ints = {}          # "<label>/bg" -> int 0..3; radio/<box> -> 0..2
 
     # -- plugin lifecycle -------------------------------------------------
     def XPluginStart(self):
@@ -85,6 +100,8 @@ class PythonInterface:
                 self._create_int_dataref(name + "/bg")
         xp.log("created {} softkey datarefs ({} labels of {} bytes + {} colours)".format(
             len(self.accessors), len(self.buffers), FIELD_WIDTH, len(self.ints)))
+        for name in RADIO_DATAREFS:
+            self._create_int_dataref(name)
         self._create_acf_dataref()
         return self.name, self.sig, self.desc
 
@@ -121,7 +138,7 @@ class PythonInterface:
         self._announce(name)
 
     def _create_int_dataref(self, name):
-        """One Int dataref for a cell's background colour class."""
+        """One writable Int dataref: a cell's background colour class, or a radio row."""
         self.ints[name] = 0
         accessor = xp.registerDataAccessor(
             name,

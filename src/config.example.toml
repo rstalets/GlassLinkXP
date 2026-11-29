@@ -135,6 +135,37 @@ cells = 12
 cell_pad_x = 0.10
 cell_pad_y = 0.12
 
+# --- NAV / COM tuning box ---------------------------------------------------
+# Which row of the NAV and COM frequency boxes the tuning box is on -- the row
+# the knobs tune -- published as
+#
+#   glasslinkxp/radio/com      1 = COM1, 2 = COM2, 0 = unknown
+#   glasslinkxp/radio/nav      1 = NAV1, 2 = NAV2, 0 = unknown
+#
+# Off until you give it a rectangle, because where the boxes are depends on
+# the aircraft and your pop-out: the SR22 has COM top right of the PFD and NAV
+# top left of the MFD; a C172 has both on the PFD. An aircraft profile with a
+# [radios] of its own replaces this one (see profiles/example.toml).
+#
+# One rectangle per box, as FRACTIONS of the display's client area (like the
+# strip geometry), covering the STANDBY column of BOTH rows: the top half is
+# row 1, the bottom half row 2. Measure it on your own frame -- e.g. open
+# calibration/pfd_raw.png from `glasslinkxp calibrate` in an image editor and
+# divide the pixel corners by the image size -- then check it with
+#
+#     glasslinkxp -c config.toml dump-radios
+#
+# which writes radios/pfd_radios_overlay.png with the rectangle drawn on.
+#
+# The numbers below are NOT a calibration -- they only show the shape, and
+# are commented out so nothing is measured until you have measured it:
+#
+# [radios.pfd]
+# com = { x = 0.770, y = 0.012, w = 0.110, h = 0.088 }
+#
+# [radios.mfd]
+# nav = { x = 0.060, y = 0.012, w = 0.110, h = 0.088 }
+
 # --- OCR -------------------------------------------------------------------
 [ocr]
 lang = "eng"
@@ -252,6 +283,26 @@ red_hue_max = 8
 red_hue_wrap_min = 172
 yellow_hue_min = 18
 yellow_hue_max = 40
+#
+# The NAV/COM tuning box (see [radios] below). The selected row's STANDBY
+# frequency is drawn in cyan, the other row's in white; these say what counts
+# as cyan, and how decisively one row has to win. A row is the selected one
+# only when at least radio_min_fraction of its half of the rectangle is cyan
+# AND at least radio_ratio times the other half's. Anything else publishes 0
+# (unknown) -- a dimmed display or a stray rectangle reads as unknown, never as
+# the wrong row.
+#
+# WARNING: from one JPEG screenshot, not a capture. There the cyan digits
+# measured H 89-91, S 179+, V 114+; the box background V ~32; the PFD's sky
+# H ~115; the green active frequency H ~60. Check against your display with:
+#
+#     glasslinkxp -c config.toml dump-radios
+radio_hue_min = 80
+radio_hue_max = 100
+radio_saturation_min = 100
+radio_value_min = 80
+radio_min_fraction = 0.02   # a tight rectangle measured ~0.2, a sloppy one ~0.05
+radio_ratio = 3.0           # the unselected row measured 0; must be above 1
 
 # --- publishing ------------------------------------------------------------
 [publish]

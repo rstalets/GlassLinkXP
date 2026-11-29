@@ -100,11 +100,13 @@ def test_a_malformed_profile_says_why(tmp_path, text, reason):
 
 def test_an_unknown_section_is_warned_about_by_name_not_dropped_silently(tmp_path, caplog):
     """A section from a newer version, or a misspelt one, has to say so."""
-    text = PHENOM + "\n[radios]\ncom1 = { display = 'pfd' }\n"
+    # Was [radios] until this version learned to read one; any name it does
+    # not read will do.
+    text = PHENOM + "\n[transponder]\nmode = 'alt'\n"
     with caplog.at_level(logging.WARNING, logger="glasslinkxp.profiles"):
         loaded = load_profile(write(tmp_path, "p.toml", text))
     assert loaded.screens, "the rest of the file still loads"
-    assert "[radios]" in caplog.text and "p.toml" in caplog.text
+    assert "[transponder]" in caplog.text and "p.toml" in caplog.text
 
 
 def test_an_unknown_aircraft_key_is_warned_about(tmp_path, caplog):
@@ -250,3 +252,86 @@ def test_with_no_config_file_the_profiles_are_beside_the_package():
 def test_an_absolute_profiles_dir_is_left_alone(tmp_path):
     config = from_mapping({"app": {"profiles_dir": str(tmp_path)}}, base_dir=Path("/elsewhere"))
     assert profiles_directory(config) == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# [radios]: where this aircraft's NAV and COM boxes are
+# ---------------------------------------------------------------------------
+
+RADIOS = """
+[radios.pfd]
+com = { x = 0.80, y = 0.02, w = 0.10, h = 0.07 }
+
+[radios.mfd]
+nav = { x = 0.05, y = 0.02, w = 0.10, h = 0.07 }
+"""
+
+
+def test_a_profile_reads_its_radio_boxes(tmp_path):
+    from glasslinkxp.config import RadioRegion
+
+    loaded = load_profile(write(tmp_path, "p.toml", PHENOM + RADIOS), ["pfd", "mfd"])
+    assert loaded.radios == (
+        RadioRegion("pfd", "com", 0.80, 0.02, 0.10, 0.07),
+        RadioRegion("mfd", "nav", 0.05, 0.02, 0.10, 0.07),
+    )
+    assert loaded.screens, "and its pages, as before"
+
+
+def test_no_radios_section_is_none_and_an_empty_one_is_empty(tmp_path):
+    """Different answers on purpose: none means "use config.toml's", empty
+    means "this aircraft has no boxes to watch"."""
+    assert load_profile(write(tmp_path, "a.toml", PHENOM)).radios is None
+    assert load_profile(write(tmp_path, "b.toml", PHENOM + "\n[radios]\n")).radios == ()
+
+
+@pytest.mark.parametrize("bad,complaint", [
+    ("[radios.pfd]\ncom = { x = 0.95, y = 0.02, w = 0.10, h = 0.07 }\n", "past the edge"),
+    ("[radios.pfd]\nadf = { x = 0.5, y = 0.02, w = 0.10, h = 0.07 }\n", "not a frequency box"),
+    ("[radios.hud]\ncom = { x = 0.5, y = 0.02, w = 0.10, h = 0.07 }\n", "no display 'hud'"),
+    ("[radios.pfd]\ncom = { x = 0.5, y = 0.02, w = 0.0, h = 0.07 }\n", "no area"),
+])
+def test_a_bad_radio_box_makes_the_profile_not_load_and_says_why(tmp_path, bad, complaint):
+    with pytest.raises(ProfileError) as exc:
+        load_profile(write(tmp_path, "p.toml", PHENOM + "\n" + bad), ["pfd", "mfd"])
+    assert complaint in str(exc.value) and "p.toml" in str(exc.value)
+
+
+def test_a_bad_radio_box_skips_that_profile_only(tmp_path):
+    write(tmp_path, "a.toml", PHENOM + RADIOS)
+    write(tmp_path, "b.toml", PHENOM.replace("E55P", "SR22")
+          + "[radios.pfd]\ncom = { x = 2.0, y = 0, w = 0.1, h = 0.1 }\n")
+    found = load_profiles(tmp_path, ["pfd", "mfd"])
+    assert [p.key for p in found.profiles] == ["a"]
+    assert [path.name for path, _ in found.errors] == ["b.toml"]
+
+
+def test_displays_are_only_checked_when_the_caller_knows_them(tmp_path):
+    text = PHENOM + "[radios.copilot]\nnav = { x = 0.1, y = 0.1, w = 0.1, h = 0.1 }\n"
+    assert load_profile(write(tmp_path, "p.toml", text)).radios[0].display == "copilot"
+    with pytest.raises(ProfileError):
+        load_profile(write(tmp_path, "p.toml", text), ["pfd", "mfd"])
+
+
+def test_radios_follow_the_pages_rule(tmp_path):
+    """Replaced by a matching profile that has them; the default otherwise."""
+    from glasslinkxp.config import RadioRegion
+    from glasslinkxp.profiles import radios_for
+
+    default = (RadioRegion("pfd", "com", 0.7, 0.0, 0.1, 0.1),)
+    own = load_profile(write(tmp_path, "own.toml", PHENOM + RADIOS))
+    none = load_profile(write(tmp_path, "none.toml", PHENOM.replace("E55P", "SR22")))
+    empty = load_profile(write(tmp_path, "empty.toml",
+                               PHENOM.replace("E55P", "C172") + "\n[radios]\n"))
+    profiles = [own, none, empty]
+
+    def chosen(icao):
+        return radios_for(select(profiles, AircraftIdentity(icao=icao)), default)
+
+    assert chosen("E55P") == own.radios
+    assert chosen("SR22") == default, "a profile without [radios] uses the default"
+    assert chosen("C172") == (), "an empty [radios] replaces the default with none"
+    assert chosen("B738") == default, "no match"
+    assert radios_for(select(profiles, None), default) == default, "no identity"
+    tied = [own, load_profile(write(tmp_path, "twin.toml", PHENOM + RADIOS))]
+    assert radios_for(select(tied, AircraftIdentity(icao="E55P")), default) == default

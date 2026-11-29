@@ -23,6 +23,9 @@ So pages can live in a **profile**: one TOML file per aircraft, in a folder
     match  = { 2 = "MAP", 3 = "DCLTR" }
     labels = { 1 = "SYSTEM" }
 
+    [radios.pfd]                     # optional: exactly config.toml's [radios]
+    com = { x = 0.80, y = 0.02, w = 0.10, h = 0.07 }
+
 The rules, each of which has a test:
 
 * ``ocr.screens_file`` is the **default** profile. No profile matching -- no
@@ -40,6 +43,14 @@ The rules, each of which has a test:
   applies to two pages that tie. Guessing between them would apply one
   aircraft's pages to another, which is the bug profiles exist to fix.
 * A profile that does not parse is reported and skipped; the rest still load.
+* ``[radios]`` -- where the NAV and COM frequency boxes are (``radios.py``) --
+  follows the pages' rule: config.toml's ``[radios]`` is the default, and a
+  matching profile that has a ``[radios]`` of its own **replaces** it
+  entirely, even an empty one (which says "this aircraft has no boxes to
+  watch"). A matching profile without one, no match, or a tie: the default.
+  The boxes are in different places in different aircraft -- the SR22 has
+  COM on the PFD and NAV on the MFD, a C172 has both on each -- so they are
+  only right for the aircraft they were measured in, exactly like a page.
 
 The file is a container for whatever is aircraft-specific, and pages are only
 the first thing in it. Top-level sections this version does not read are
@@ -59,12 +70,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from .config import ConfigError, RadioRegion, parse_radios
 from .screens import Screen, ScreenError, parse_screens
 
 LOG = logging.getLogger(__name__)
 
 #: The top-level tables a profile may have. Anything else is warned about.
-SECTIONS = frozenset({"aircraft", "screen"})
+SECTIONS = frozenset({"aircraft", "screen", "radios"})
 
 #: The keys ``[aircraft]`` may have. Anything else is warned about.
 AIRCRAFT_KEYS = frozenset({"name", "icao", "acf", "include_default_screens", "enabled"})
@@ -110,6 +122,10 @@ class Profile:
     enabled: bool = True
     include_default_screens: bool = False
     screens: tuple[Screen, ...] = ()
+    #: The radio boxes from the profile's ``[radios]``; None when it has no
+    #: such section, which is different from an empty one -- None means "use
+    #: the default", empty means "none in this aircraft".
+    radios: tuple[RadioRegion, ...] | None = None
 
     def rank(self, identity: AircraftIdentity) -> int:
         """How well this profile matches ``identity``: one of the ``*_MATCH``."""
@@ -151,8 +167,14 @@ def _bool(value: Any, where: str) -> bool:
     return value
 
 
-def parse_profile(raw: Mapping[str, Any], path: Path) -> Profile:
-    """A parsed TOML document as a :class:`Profile`. Raises ProfileError."""
+def parse_profile(
+    raw: Mapping[str, Any], path: Path, displays: Iterable[str] | None = None
+) -> Profile:
+    """A parsed TOML document as a :class:`Profile`. Raises ProfileError.
+
+    ``displays`` is the configured display keys, which ``[radios]`` is
+    checked against; None skips that one check.
+    """
     where = path.name
     unknown = sorted(set(raw) - SECTIONS)
     if unknown:
@@ -182,6 +204,13 @@ def parse_profile(raw: Mapping[str, Any], path: Path) -> Profile:
     if duplicated:
         raise ProfileError(f"{where} defines the page {duplicated[0]!r} more than once")
 
+    radios: tuple[RadioRegion, ...] | None = None
+    if "radios" in raw:
+        try:
+            radios = parse_radios(raw["radios"], displays)
+        except ConfigError as exc:
+            raise ProfileError(f"{where}: {exc}") from exc
+
     return Profile(
         key=path.stem,
         path=path,
@@ -194,16 +223,17 @@ def parse_profile(raw: Mapping[str, Any], path: Path) -> Profile:
             f"{where}: aircraft.include_default_screens",
         ),
         screens=tuple(screens),
+        radios=radios,
     )
 
 
-def load_profile(path: str | Path) -> Profile:
+def load_profile(path: str | Path, displays: Iterable[str] | None = None) -> Profile:
     file = Path(path)
     try:
         raw = tomllib.loads(file.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ProfileError(f"{file.name}: {exc}") from exc
-    return parse_profile(raw, file)
+    return parse_profile(raw, file, displays)
 
 
 @dataclass
@@ -216,7 +246,7 @@ class ProfileSet:
     errors: list[tuple[Path, str]] = field(default_factory=list)
 
 
-def load_profiles(directory: str | Path) -> ProfileSet:
+def load_profiles(directory: str | Path, displays: Iterable[str] | None = None) -> ProfileSet:
     """Every ``*.toml`` in ``directory``, in name order.
 
     A missing folder is not an error -- it is an install with no profiles,
@@ -231,7 +261,7 @@ def load_profiles(directory: str | Path) -> ProfileSet:
         return result
     for path in sorted(folder.glob("*.toml"), key=lambda p: p.name.casefold()):
         try:
-            result.profiles.append(load_profile(path))
+            result.profiles.append(load_profile(path, displays))
         except ProfileError as exc:
             result.errors.append((path, str(exc)))
     return result
@@ -282,3 +312,20 @@ def screens_for(selection: Selection, default: Iterable[Screen]) -> list[Screen]
         return own
     names = {screen.name for screen in own}
     return own + [screen for screen in default if screen.name not in names]
+
+
+def radios_for(
+    selection: Selection, default: Iterable[RadioRegion]
+) -> tuple[RadioRegion, ...]:
+    """The radio boxes to watch, given what was selected.
+
+    A selected profile's ``[radios]`` replaces the default whole -- the same
+    rule as its pages, and with no ``include_default`` option, because a box
+    is in one place in one aircraft and a default rectangle kept alongside
+    would measure whatever the aircraft draws there instead. A profile with no
+    ``[radios]``, no profile, or a tie: the default.
+    """
+    profile = selection.profile
+    if profile is None or profile.radios is None:
+        return tuple(default)
+    return profile.radios

@@ -37,7 +37,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..config import AppConfig, StripGeometry, default_config, from_mapping
+from ..config import AppConfig, StripGeometry, default_config, from_mapping, radios_document
 from . import schema
 
 class ConfigIoError(Exception):
@@ -127,6 +127,12 @@ def document_from_config(config: AppConfig) -> dict[str, Any]:
         key: _plain(getattr(config.window_management, key))
         for key in (setting.key for setting in schema.WINDOW_MANAGEMENT.settings)
     }
+    # Not in the form (schema.NOT_IN_THE_FORM says why), but part of the
+    # config all the same, so a document made from one carries it. Left out
+    # when empty: an empty [radios] and no [radios] mean the same thing in
+    # config.toml, and the shorter file is the one people read.
+    if config.radios:
+        document["radios"] = radios_document(config.radios)
     return document
 
 

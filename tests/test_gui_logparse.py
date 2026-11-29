@@ -507,6 +507,9 @@ def _profile_log_lines(tmp_path, identities, profile_keys=("phenom300",)):
         def use_screens(self, library):
             pass
 
+        def use_radios(self, regions):
+            pass
+
     records = []
 
     class Keep(logging.Handler):
@@ -585,3 +588,152 @@ def test_an_ambiguous_pair_is_read_back_as_the_default_pages(tmp_path):
 ])
 def test_lines_that_are_not_profile_changes_are_ignored(line):
     assert logparse.parse_profile_line(line) is None
+
+
+# ---------------------------------------------------------------------------
+# the NAV/COM tuning box
+# ---------------------------------------------------------------------------
+
+
+def _logged(logger_name, level, action):
+    """What ``action`` logs on ``logger_name``, laid out by main's real format."""
+    import logging
+
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
+
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger(logger_name)
+    handler = Keep(level=level)
+    old_level = logger.level
+    logger.setLevel(level)
+    logger.addHandler(handler)
+    try:
+        action()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    return [formatter.format(r) for r in records if r.name == logger_name]
+
+
+def _reading(display, box, row):
+    from glasslinkxp import radios
+
+    measure = radios.RowMeasure(10, 0)
+    return radios.RadioReading(display, box, row, (measure, measure), "test")
+
+
+def test_every_radio_line_the_board_logs_is_read_back():
+    import logging
+
+    from glasslinkxp import radios
+
+    board = radios.RadioBoard()
+
+    def fly():
+        board.update([_reading("pfd", "com", 1), _reading("mfd", "nav", 2)])
+        board.update([_reading("pfd", "com", 2), _reading("mfd", "nav", 2)])
+        board.update([_reading("pfd", "nav", 1)])
+        board.update([])
+
+    lines = _logged("glasslinkxp.radios", logging.INFO, fly)
+    R = logparse.RadioLine
+    assert [logparse.parse_radio_line(line) for line in lines] == [
+        R("com", 1, "pfd"), R("nav", 2, "mfd"),
+        R("com", 2, "pfd"),
+        R("com"), R("nav", 1, "pfd"),
+        R("nav"),
+    ]
+
+
+def test_a_display_key_with_dots_and_dashes_survives_the_radio_line():
+    import logging
+
+    from glasslinkxp import radios
+
+    board = radios.RadioBoard()
+    (line,) = _logged("glasslinkxp.radios", logging.INFO,
+                      lambda: board.update([_reading("co-pilot.pfd_2", "com", 2)]))
+    assert logparse.parse_radio_line(line) == logparse.RadioLine("com", 2, "co-pilot.pfd_2")
+
+
+def test_the_minus_v_radio_line_is_read_back_from_a_real_pipeline(reader):
+    import logging
+
+    from glasslinkxp import synth
+    from glasslinkxp.config import from_mapping
+    from glasslinkxp.pipeline import DisplayPipeline
+
+    config = from_mapping({"radios": synth.radio_region_tables("pfd")})
+    pipeline = DisplayPipeline(config.display("pfd"), reader, config)
+    frames = [synth.render_menu("radios", radios={"com": 1, "nav": 2}),
+              synth.render_menu("radios", radios={"com": (1, 2), "nav": 0})]
+    lines = _logged("glasslinkxp.pipeline", logging.DEBUG,
+                    lambda: [pipeline.process(frame) for frame in frames])
+    details = [d for d in map(logparse.parse_radio_detail, lines) if d is not None]
+    assert [(d.display, d.box, d.row) for d in details] == [
+        ("pfd", "nav", 2), ("pfd", "com", 1), ("pfd", "nav", 0), ("pfd", "com", 0),
+    ]
+    assert details[1].fractions[0] > 0.05 and details[1].fractions[1] == 0.0
+    assert details[1].reason == "row 1 is cyan and row 2 is not"
+    assert details[3].reason.startswith("both rows have cyan")
+    # And the -v line is not mistaken for the INFO one, or the other way round.
+    assert all(logparse.parse_radio_line(line) is None for line in lines)
+
+
+def test_the_radio_dump_is_read_back_from_the_real_command(tmp_path, capsys):
+    import cv2
+    import tomli_w
+
+    from glasslinkxp import synth
+    from glasslinkxp.main import main
+
+    frame = tmp_path / "frame.png"
+    cv2.imwrite(str(frame), synth.render_menu("radios", radios={"com": 2, "nav": 0}))
+    config = tmp_path / "config.toml"
+    # Both displays, so the parser has to keep two headers apart.
+    config.write_text(tomli_w.dumps({"radios": {
+        **synth.radio_region_tables("pfd"),
+        "mfd": {"com": dict(zip("xywh", synth.RADIO_REGIONS["com"]))},
+    }}), encoding="utf-8")
+    assert main(["-c", str(config), "dump-radios", "--image", str(frame),
+                 "--out", str(tmp_path / "out")]) == 0
+    dumps = logparse.parse_radio_dump(capsys.readouterr().out.splitlines())
+    assert [(d.display, d.box, d.verdict) for d in dumps] == [
+        ("pfd", "nav", 0), ("pfd", "com", 2), ("mfd", "com", 2),
+    ]
+    nav, com, _mfd = dumps
+    assert [r.row for r in com.rows] == [1, 2]
+    assert com.rows[0].fraction == 0.0 and com.rows[1].fraction > 0.05
+    assert com.rows[1].cyan > 0 and com.rows[1].pixels == com.rows[0].pixels
+    assert nav.reason.startswith("neither row reaches")
+    assert com.crop[0] > 0 and com.crop[1] > 0
+
+
+def test_a_radio_dump_cut_short_keeps_what_it_measured():
+    from glasslinkxp import radios
+
+    header = radios.DUMP_REGION.format(display="pfd", box="com", x=0.1, y=0.2, w=0.3,
+                                       h=0.4, cw=12, ch=8)
+    row = radios.DUMP_ROW.format(row=1, fraction=0.25, cyan=12, pixels=48, hsv="90 210 205")
+    (dump,) = logparse.parse_radio_dump([header, row])
+    assert dump.verdict is None
+    assert dump.rows == (logparse.RadioDumpRow(1, 0.25, 12, 48, (90, 210, 205)),)
+    assert dump.rect == (0.1, 0.2, 0.3, 0.4) and dump.crop == (12, 8)
+
+
+@pytest.mark.parametrize("line", [
+    PREFIX + "radio boxes from the default: com on pfd",
+    PREFIX + "radio boxes from profile 'sr22': none configured",
+    PREFIX + "[pfd] 1:INSET     | 2:-",
+    PREFIX + "radio adf: 1 (pfd)",
+    "",
+])
+def test_lines_that_are_not_radio_answers_are_ignored(line):
+    assert logparse.parse_radio_line(line) is None
+    assert logparse.parse_radio_detail(line) is None

@@ -27,7 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .. import aircraft, monitor
+from .. import aircraft, monitor, radios
 from ..color import BACKGROUND_NAMES, BLACK
 
 #: name -> int, the reverse of color.BACKGROUND_NAMES.
@@ -531,3 +531,167 @@ def parse_profile_line(line: str) -> ProfileLine | None:
             profile=found.get("profile"),
         )
     return None
+
+
+# -- the NAV/COM tuning box ----------------------------------------------------
+#
+# Three things, all produced by radios.py's own format constants:
+#
+# * `run` logs one INFO line when a box's published answer changes
+#   (RADIO_SELECTED / RADIO_UNKNOWN) -- what the Run tab should show;
+# * `run -v` logs one DEBUG line when one display's verdict changes, with each
+#   row's cyan fraction (RADIO_DETAIL);
+# * `dump-radios` prints a block per box (DUMP_REGION / DUMP_ROW /
+#   DUMP_VERDICT) -- what a calibration editor should show.
+#
+# tests/test_gui_logparse.py feeds each of these the real producer's output.
+
+#: The box names, as radios.py publishes them.
+_RADIO_BOX = r"(?P<box>" + "|".join(re.escape(box) for box in radios.RADIO_BOXES) + r")"
+_RADIO_SELECTED = re.compile(
+    rf"(?:^|:\s)radio {_RADIO_BOX}: (?P<row>\d+) \({_DISPLAY_KEY}\)$"
+)
+_RADIO_UNKNOWN = re.compile(rf"(?:^|:\s)radio {_RADIO_BOX}: unknown$")
+_RADIO_DETAIL = re.compile(
+    rf"(?:^|:\s){_DISPLAY_KEY} radio {_RADIO_BOX}: (?P<row>\d+)  "
+    r"cyan (?P<first>[\d.]+) / (?P<second>[\d.]+)  (?P<reason>.*)$"
+)
+
+
+@dataclass(frozen=True)
+class RadioLine:
+    """A box's published answer changed: ``row`` 1 or 2 and the display it
+    was read from, or 0 (unknown) and None."""
+
+    box: str
+    row: int = radios.UNKNOWN
+    display: str | None = None
+
+
+def parse_radio_line(line: str) -> RadioLine | None:
+    """The radio answer one log line reports, or None if it reports none."""
+    text = line.rstrip()
+    match = _RADIO_SELECTED.search(text)
+    if match:
+        return RadioLine(match.group("box"), int(match.group("row")), match.group("display"))
+    match = _RADIO_UNKNOWN.search(text)
+    if match:
+        return RadioLine(match.group("box"))
+    return None
+
+
+@dataclass(frozen=True)
+class RadioDetail:
+    """One display's verdict for one box, as ``run -v`` logged it."""
+
+    display: str
+    box: str
+    row: int
+    fractions: tuple[float, float]
+    reason: str
+
+
+def parse_radio_detail(line: str) -> RadioDetail | None:
+    """The per-display radio verdict on one ``-v`` line, or None."""
+    match = _RADIO_DETAIL.search(line.rstrip())
+    if match is None:
+        return None
+    return RadioDetail(
+        display=match.group("display"),
+        box=match.group("box"),
+        row=int(match.group("row")),
+        fractions=(float(match.group("first")), float(match.group("second"))),
+        reason=match.group("reason"),
+    )
+
+
+_DUMP_REGION = re.compile(
+    rf"^\[{_DISPLAY_KEY}\] {_RADIO_BOX}  x=(?P<x>[\d.]+) y=(?P<y>[\d.]+) "
+    r"w=(?P<w>[\d.]+) h=(?P<h>[\d.]+)  crop (?P<cw>\d+)x(?P<ch>\d+) px\s*$"
+)
+_DUMP_ROW = re.compile(
+    r"^\s+row (?P<row>\d+)  cyan (?P<fraction>[\d.]+)  \((?P<cyan>\d+) of "
+    r"(?P<pixels>\d+) px\)  median HSV (?P<hsv>-|\d+ \d+ \d+)\s*$"
+)
+_DUMP_VERDICT = re.compile(r"^\s+verdict (?P<row>\d+)  (?P<reason>.*?)\s*$")
+
+
+@dataclass(frozen=True)
+class RadioDumpRow:
+    """One half of a box, as ``dump-radios`` measured it."""
+
+    row: int
+    fraction: float
+    cyan: int
+    pixels: int
+    #: Median HSV of the half's coloured pixels; None when it has none.
+    hsv: tuple[int, int, int] | None
+
+
+@dataclass(frozen=True)
+class RadioDump:
+    """One box on one display, as ``dump-radios`` printed it."""
+
+    display: str
+    box: str
+    #: The configured rectangle, fractions of the frame: x, y, w, h.
+    rect: tuple[float, float, float, float]
+    #: What that made on this frame, in pixels: width, height.
+    crop: tuple[int, int]
+    rows: tuple[RadioDumpRow, ...] = ()
+    #: None until the block's verdict line has been read.
+    verdict: int | None = None
+    reason: str = ""
+
+
+def parse_radio_dump(lines: Iterable[str]) -> list[RadioDump]:
+    """Every box in ``dump-radios`` output, in the order printed.
+
+    A block whose verdict line never arrived -- a command that died part way
+    through -- is still returned, with ``verdict`` None, so the rows it did
+    measure are not lost.
+    """
+    found: list[RadioDump] = []
+    current: RadioDump | None = None
+    rows: list[RadioDumpRow] = []
+
+    def close() -> None:
+        if current is not None:
+            found.append(RadioDump(
+                current.display, current.box, current.rect, current.crop,
+                tuple(rows), current.verdict, current.reason,
+            ))
+
+    for line in lines:
+        region = _DUMP_REGION.match(line)
+        if region:
+            close()
+            current = RadioDump(
+                display=region.group("display"),
+                box=region.group("box"),
+                rect=tuple(float(region.group(k)) for k in ("x", "y", "w", "h")),  # type: ignore[arg-type]
+                crop=(int(region.group("cw")), int(region.group("ch"))),
+            )
+            rows = []
+            continue
+        if current is None:
+            continue
+        row = _DUMP_ROW.match(line)
+        if row:
+            hsv_text = row.group("hsv")
+            rows.append(RadioDumpRow(
+                row=int(row.group("row")),
+                fraction=float(row.group("fraction")),
+                cyan=int(row.group("cyan")),
+                pixels=int(row.group("pixels")),
+                hsv=None if hsv_text == "-" else tuple(int(v) for v in hsv_text.split()),  # type: ignore[arg-type]
+            ))
+            continue
+        verdict = _DUMP_VERDICT.match(line)
+        if verdict:
+            current = RadioDump(
+                current.display, current.box, current.rect, current.crop, (),
+                int(verdict.group("row")), verdict.group("reason"),
+            )
+    close()
+    return found

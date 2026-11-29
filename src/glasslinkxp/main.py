@@ -1,5 +1,6 @@
 """CLI entry point: run | gui | list-windows | manage-windows | calibrate | dump-cells
-| dump-colors | bench | screen-template | profiles | tune | synth | migrate-config."""
+| dump-colors | dump-radios | bench | screen-template | profiles | tune | synth
+| migrate-config."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from typing import Callable
 import numpy as np
 
 from . import capture as capture_module
+from . import radios as radios_module
 from . import synth, windowmgr
 from .aircraft import IdentityReader, ProfileTracker
 from .monitor import CaptureMonitor
@@ -418,6 +420,118 @@ def cmd_dump_colors(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+def _radio_regions_for_dump(args: argparse.Namespace, config: AppConfig):
+    """The regions ``dump-radios`` measures, and where they came from.
+
+    config.toml's ``[radios]``, or with ``--profile`` the regions that
+    profile would select -- the same rule ``run`` applies, through the same
+    function, so what is measured here is what the daemon would watch.
+    """
+    from .profiles import Selection, load_profiles, radios_for
+
+    if not args.profile:
+        return config.radios, "config.toml [radios]"
+    found = load_profiles(profiles_directory(config), [d.key for d in config.displays])
+    for path, reason in found.errors:
+        if path.stem == args.profile:
+            raise ConfigError(reason)
+    for profile in found.profiles:
+        if profile.key == args.profile:
+            regions = radios_for(Selection(None, profile=profile), config.radios)
+            source = (f"profile '{profile.key}' [radios]" if profile.radios is not None
+                      else f"config.toml [radios] (profile '{profile.key}' has none)")
+            return regions, source
+    raise ConfigError(
+        f"no profile {args.profile!r} in {profiles_directory(config)} "
+        f"(found: {', '.join(p.key for p in found.profiles) or 'none'})"
+    )
+
+
+def cmd_dump_radios(args: argparse.Namespace, config: AppConfig) -> int:
+    """Measure each configured NAV/COM box and say which row it reads as selected.
+
+    The thresholds in ``[color]``'s ``radio_*`` settings come from one JPEG
+    screenshot, not a capture -- see ``radios.py`` -- and this is the
+    measurement they should be checked against: for every box on every
+    display, each row's cyan fraction, the median HSV of its coloured pixels
+    whatever their hue (so a hue window in the wrong place shows where the
+    text really is), and the verdict ``run`` would publish. The crop, its
+    cyan mask, and the whole frame with every rectangle drawn on it are
+    written as PNGs, so the rectangles can be checked by eye.
+    """
+    import cv2
+
+    regions, source = _radio_regions_for_dump(args, config)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    color = config.color
+    print(f"radio boxes from {source}: {radios_module.describe_regions(regions)}")
+    active = {display.key for display in config.active_displays}
+    skipped = sorted({r.display for r in regions} - active)
+    for key in skipped:
+        print(f"[{key}] is not an enabled display, so its boxes are not measured")
+    # Only the displays that have a box: a window with nothing to measure on
+    # it is not a reason to fail for want of it.
+    measured = [d for d in config.active_displays if any(r.display == d.key for r in regions)]
+    sources = sources_for(measured, args.image)
+    written = 0
+    try:
+        for display in measured:
+            mine = [r for r in regions if r.display == display.key]
+            frame = _grab(sources[display.key])
+            overlay = frame.copy()
+            for region in mine:
+                rows, crop, mask = radios_module.measure_rows(frame, region, color)
+                reading = radios_module.measure(frame, region, color)
+                rect = radios_module.region_rect(frame.shape, region)
+                print()
+                print(radios_module.DUMP_REGION.format(
+                    display=display.key, box=region.box, x=region.x, y=region.y,
+                    w=region.w, h=region.h, cw=rect.w, ch=rect.h,
+                ))
+                for number, (measure, half) in enumerate(
+                    zip(rows, radios_module.half_rects(frame.shape, region)), start=1
+                ):
+                    ys, xs = half.slice
+                    hsv = radios_module.median_hsv(frame[ys, xs], color)
+                    print(radios_module.DUMP_ROW.format(
+                        row=number, fraction=measure.fraction, cyan=measure.cyan,
+                        pixels=measure.pixels,
+                        hsv="-" if hsv is None else f"{hsv[0]} {hsv[1]} {hsv[2]}",
+                    ))
+                print(radios_module.DUMP_VERDICT.format(row=reading.row, reason=reading.reason))
+                stem = f"{display.key}_{region.box}"
+                cv2.imwrite(str(out / f"{stem}_crop.png"), crop)
+                cv2.imwrite(str(out / f"{stem}_mask.png"), mask)
+                written += 2
+                cv2.rectangle(overlay, (rect.x, rect.y),
+                              (rect.x + rect.w - 1, rect.y + rect.h - 1), (0, 0, 255), 1)
+                middle = rect.y + rect.h // 2
+                cv2.line(overlay, (rect.x, middle), (rect.x + rect.w - 1, middle),
+                         (0, 0, 255), 1)
+            cv2.imwrite(str(out / f"{display.key}_radios_overlay.png"), overlay)
+            written += 1
+    finally:
+        for source_ in sources.values():
+            source_.close()
+
+    if not regions:
+        print("\nNo radio boxes configured, so nothing was measured. Add a [radios] table to "
+              "config.toml (or to an aircraft profile) -- config.example.toml shows the shape.")
+    print(
+        "\nThresholds in [color], from one JPEG screenshot rather than a capture:\n"
+        f"  cyan is H {color.radio_hue_min}..{color.radio_hue_max}, "
+        f"S >= {color.radio_saturation_min}, V >= {color.radio_value_min}\n"
+        f"  a row wins at >= {color.radio_min_fraction:g} cyan and >= "
+        f"{color.radio_ratio:g}x the other row; otherwise 0 (unknown)\n"
+        "The selected row's median hue is where the cyan window should be centred, and\n"
+        "the unselected row should show no cyan at all. If it does, the rectangle has\n"
+        "strayed onto something else that is cyan -- check the overlay PNG."
+    )
+    print(f"wrote {written} PNGs to {out.resolve()}")
+    return 0
+
+
 def cmd_bench(args: argparse.Namespace, config: AppConfig) -> int:
     sources = _open_sources(config, args.image)
     reader = SoftkeyReader(config.ocr)
@@ -536,8 +650,13 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     names: list[str] = []
     for display in config.active_displays:
         names.extend(display.all_dataref_names())
+    # Always, whether or not any box is configured: 0 is the documented answer
+    # for a box nobody set up, and a button wired to it should read that
+    # rather than whatever X-Plane initialised the dataref to.
+    names.extend(radios_module.DATAREF_NAMES)
     publisher = create_publisher(config.publish, names)
     pipelines = {d.key: DisplayPipeline(d, reader, config) for d in config.active_displays}
+    radio_board = radios_module.RadioBoard()
 
     live = args.image is None
     # Which aircraft is loaded decides which softkey pages apply (see
@@ -547,8 +666,12 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     tracker = ProfileTracker(
         pipelines.values(), config.ocr.screens_file, profiles_directory(config),
         reader=identity,
+        default_radios=config.radios,
+        displays=[d.key for d in config.displays],
     )
     tracker.start()
+    LOG.info("radio boxes from the default: %s",
+             radios_module.describe_regions(config.radios))
 
     def _xplane_lost() -> None:
         # A new X-Plane session numbers its datarefs afresh, and a label it
@@ -653,6 +776,20 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                     previous[display.key] = snapshot
                     changed_this_cycle = True
                     LOG.info("%s", _format_row(result))
+            if values:
+                # Only on a cycle that read something, like the labels: with
+                # no display delivering there is nothing to say, and a sim
+                # that is not there is not worth knocking on. Every box's value
+                # goes in every such cycle, not only on a change -- see
+                # RadioBoard for why that is what gets them to a restarted
+                # X-Plane. Taken in configured display order, which is the
+                # order a box on two displays is answered from.
+                values.update(radio_board.update(
+                    reading
+                    for display in config.active_displays
+                    if display.key in last_results
+                    for reading in last_results[display.key].radios
+                ))
             publish_ms = 0.0
             if values:
                 t0 = time.perf_counter()
@@ -803,11 +940,11 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
     mistaken for a clean listing.
     """
     from .aircraft import selection_message
-    from .profiles import AircraftIdentity, load_profiles, select
+    from .profiles import AircraftIdentity, load_profiles, radios_for, select
     from .screens import ScreenError, load_screens
 
     directory = profiles_directory(config)
-    found = load_profiles(directory)
+    found = load_profiles(directory, [d.key for d in config.displays])
     print(f"profiles in {directory}:")
     if not found.profiles:
         print("  (none)")
@@ -818,6 +955,8 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
         print(f"      icao {', '.join(profile.icao) or '-'}   "
               f"acf {', '.join(profile.acf) or '-'}   "
               f"{len(profile.screens)} page(s){extra}")
+        if profile.radios is not None:
+            print(f"      radio boxes: {radios_module.describe_regions(profile.radios)}")
     if found.errors:
         print("not loaded:")
         for _path, reason in found.errors:
@@ -827,6 +966,7 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
         print(f"default pages: {len(default)} from {config.ocr.screens_file}")
     except ScreenError as exc:
         print(f"default pages: not loaded -- {exc}")
+    print(f"default radio boxes: {radios_module.describe_regions(config.radios)}")
 
     identity = None
     if args.live:
@@ -851,6 +991,8 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
             pages = ", ".join(s.name for s in selection.profile.screens) or "none"
             print(f"  pages: {pages}"
                   + (" + the default pages" if selection.profile.include_default_screens else ""))
+        print("  radio boxes: "
+              + radios_module.describe_regions(radios_for(selection, config.radios)))
     return 1 if found.errors else 0
 
 
@@ -1069,6 +1211,20 @@ def build_parser() -> argparse.ArgumentParser:
     add_image(colors)
     colors.add_argument("--json", help="also write the measurements to this JSON file")
     colors.set_defaults(func=cmd_dump_colors)
+
+    radios = sub.add_parser(
+        "dump-radios",
+        help="measure each configured NAV/COM box: cyan per row, median HSV, verdict, PNGs",
+        parents=[common],
+    )
+    add_image(radios)
+    radios.add_argument("--out", default="radios", help="output directory")
+    radios.add_argument(
+        "--profile",
+        help="measure the boxes this aircraft profile selects (its file name without .toml) "
+             "instead of config.toml's [radios]",
+    )
+    radios.set_defaults(func=cmd_dump_radios)
 
     bench = sub.add_parser("bench", help="measure per-stage timings", parents=[common])
     add_image(bench)

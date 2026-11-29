@@ -16,7 +16,9 @@ Two parts, kept apart so each is tested without the other:
     (``profiles.select``), and hands the pages it selects to every display
     pipeline -- which drops its change-gating cache as it takes them, because
     the cache holds results *after* page lookup and the old aircraft's
-    corrections must not be served to the new one.
+    corrections must not be served to the new one. The radio boxes the
+    profile selects (``profiles.radios_for``) go to every pipeline at the
+    same moment, so pages and boxes always belong to the same aircraft.
 
 Both run on the capture loop, so both are built to be cheap and to give up
 fast: a short timeout, nothing at all while the monitor says X-Plane is not
@@ -44,15 +46,17 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .config import PublishConfig
+from .config import PublishConfig, RadioRegion
 from .profiles import (
     AircraftIdentity,
     ProfileSet,
     Selection,
     load_profiles,
+    radios_for,
     screens_for,
     select,
 )
+from .radios import describe_regions
 from .publish import negotiate_api_version
 from .screens import Screen, ScreenError, ScreenLibrary, load_screens
 
@@ -259,14 +263,18 @@ class IdentityReader:
 class ProfileTracker:
     """Keep every pipeline on the pages the loaded aircraft's profile selects.
 
-    ``pipelines`` are anything with ``use_screens(ScreenLibrary)`` --
-    ``DisplayPipeline`` in the daemon. ``reader`` is an :class:`IdentityReader`
-    or anything with ``read()`` and ``reset()``; None means the identity is
-    never read and the default pages stay, which is what an ``--image`` run
-    wants.
+    ``pipelines`` are anything with ``use_screens(ScreenLibrary)`` and
+    ``use_radios(regions)`` -- ``DisplayPipeline`` in the daemon. ``reader``
+    is an :class:`IdentityReader` or anything with ``read()`` and
+    ``reset()``; None means the identity is never read and the default pages
+    stay, which is what an ``--image`` run wants.
+
+    ``default_radios`` is config.toml's ``[radios]``, and ``displays`` the
+    configured display keys a profile's ``[radios]`` is checked against.
 
     The pipelines start out on the default pages (they load ``screens_file``
-    themselves), so nothing is swapped until an identity has been read.
+    themselves) and the default radio boxes (from the config), so nothing is
+    swapped until an identity has been read.
     """
 
     def __init__(
@@ -277,8 +285,15 @@ class ProfileTracker:
         reader=None,
         clock: Callable[[], float] = time.monotonic,
         interval: float = IDENTITY_INTERVAL,
+        default_radios: Iterable[RadioRegion] = (),
+        displays: Iterable[str] | None = None,
     ) -> None:
         self._pipelines = list(pipelines)
+        self._default_radios = tuple(default_radios)
+        self._displays = None if displays is None else tuple(displays)
+        #: What the pipelines are watching now, so a change of aircraft that
+        #: leaves the boxes where they were does not say so.
+        self._radios: tuple[RadioRegion, ...] = self._default_radios
         self._screens_file = screens_file
         self._profiles_dir = Path(profiles_dir)
         self._reader = reader
@@ -299,7 +314,7 @@ class ProfileTracker:
 
     def start(self) -> ProfileSet:
         """Read the profile folder once and say what is in it."""
-        found = load_profiles(self._profiles_dir)
+        found = load_profiles(self._profiles_dir, self._displays)
         enabled = [p for p in found.profiles if p.enabled]
         LOG.info(
             "%d aircraft profile(s) in %s%s", len(enabled), self._profiles_dir,
@@ -357,7 +372,7 @@ class ProfileTracker:
         handful of small files once per aircraft change -- so an edited
         profile takes effect on the next aircraft load, without a restart.
         """
-        found = load_profiles(self._profiles_dir)
+        found = load_profiles(self._profiles_dir, self._displays)
         self._report(found)
         try:
             self._default = load_screens(self._screens_file)
@@ -372,10 +387,20 @@ class ProfileTracker:
             else str(self._screens_file or "")
         )
         library = ScreenLibrary(pages, source=source)
+        radios = radios_for(selection, self._default_radios)
         for pipeline in self._pipelines:
             pipeline.use_screens(library)
+            pipeline.use_radios(radios)
         level, message = selection_message(selection)
         LOG.log(level, "%s", message)
+        if radios != self._radios:
+            origin = (
+                f"profile '{selection.profile.key}'"
+                if selection.profile is not None and selection.profile.radios is not None
+                else "the default"
+            )
+            LOG.info("radio boxes from %s: %s", origin, describe_regions(radios))
+            self._radios = radios
         self._identity = identity
         self._selection = selection
         return selection

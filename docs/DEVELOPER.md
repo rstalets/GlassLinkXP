@@ -25,8 +25,8 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                 repository's root README, which is what they land on
   glasslinkxp/
     main.py       CLI: run | gui [--tray] | list-windows | manage-windows | calibrate
-                       | dump-cells | dump-colors | bench | screen-template
-                       | profiles | tune | synth | migrate-config
+                       | dump-cells | dump-colors | dump-radios | bench
+                       | screen-template | profiles | tune | synth | migrate-config
     gui/          the window: one tab per command, over the same CLI, plus the
                   setup wizard bar (wizard.py), and the tray icon, start at
                   login and one-window-per-session (tray.py, autostart.py,
@@ -40,12 +40,16 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     profiles.py   per-aircraft profile files: loading, and which profile an
                   aircraft selects (no I/O beyond reading the folder)
     aircraft.py   reads the loaded aircraft over the web API and swaps every
-                  pipeline onto its profile's pages; logs the profile lines
-                  the GUI reads (see docs/PIPELINE.md)
+                  pipeline onto its profile's pages and radio boxes; logs the
+                  profile lines the GUI reads (see docs/PIPELINE.md)
     strip.py      strip crop, 12-cell split, per-cell preprocessing, auto-detect
     ocr.py        persistent Tesseract API, char whitelist, vocabulary snapping
     color.py      cell background -> black / white / yellow / red, + text colour
-    pipeline.py   frame -> cells -> change gating -> labels + colours
+    radios.py     which row of the NAV/COM frequency boxes is selected: cyan
+                  per half of a configured rectangle, decided relatively;
+                  the radio datarefs and the log lines the GUI reads
+    pipeline.py   frame -> cells -> change gating -> labels + colours, and
+                  the radio boxes, outside the gate
     configmigrate.py  brings a config.toml kept across an update in line
                   with the settings this version has (the migrate-config
                   subcommand, which install.ps1 runs)
@@ -53,7 +57,8 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     synth.py      synthetic G1000 softkey frames for offline work
     labels.txt    the softkey vocabulary (edit this)
     screens.toml  known softkey pages (see PagesTab, hidden from the GUI for now)
-  xppython3/PI_GlassLinkXP.py   creates the 48 datarefs (24 labels + 24 colours)
+  xppython3/PI_GlassLinkXP.py   creates the 50 writable datarefs (24 labels +
+                                24 colours + glasslinkxp/radio/com and /nav)
                                 plus read-only glasslinkxp/aircraft/acf
   profiles/example.toml   a commented, disabled aircraft profile to copy; the
                 only file in profiles/ that ships (tools/make_zip.py)
@@ -184,8 +189,13 @@ synthetic frame generator, so the whole pipeline runs anywhere:
 python -m glasslinkxp.main synth --out frames
 python -m glasslinkxp.main run --image frames/pfd_top.png --publisher console --once
 python -m glasslinkxp.main dump-colors --image frames/alerts.png
+python -m glasslinkxp.main -c radios.toml dump-radios --image frames/radios.png
 python -m glasslinkxp.main bench --image frames/pfd_menu.png -n 50
 ```
+
+`radios.toml` there is any config with a `[radios]` table; the rectangles
+`frames/radios.png` is drawn for are `synth.RADIO_REGIONS`
+(`synth.radio_region_tables("pfd")` gives them as the table).
 
 `--image` accepts a PNG or a directory of PNGs (a directory is cycled, one
 frame per loop iteration; a file named `<display>.png` in it is used for that
@@ -509,6 +519,30 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   shows the profile line logged after `X-Plane found` and the
   `aircraft unknown` line after the sim quits.
 
+* The NAV/COM tuning box, offline only (`tests/test_radios.py`, and its
+  rows in `test_profiles.py`, `test_aircraft.py`, `test_main.py`,
+  `test_gui_logparse.py`, `test_gui_configio.py`, `test_plugin.py`). On
+  synthetic frames that draw the boxes in plausible colours, not X-Plane's:
+  either row selected in either box; neither row cyan and both rows cyan
+  reading as `0`; a rectangle three times too wide, over the label, the
+  green active frequency, the transfer arrow and the sky below, still
+  reading correctly; the display dimmed to 60% still reading, and dimmed
+  further reading as `0` and never as the other row; a frame with no box on
+  it reading `0`. `[radios]` parsing and every validation; a profile's
+  `[radios]` replacing the default and a profile without one, no match and a
+  tie keeping it; a runtime aircraft switch handing every pipeline the new
+  boxes and back; the box moving on a frame the change gate serves from
+  cache; `run --once` publishing Python ints, and a `WebApiPublisher` over a
+  stubbed session writing them as bare JSON numbers and writing them again
+  after `reset()`; the plugin registering both as writable Int datarefs
+  under the names the daemon uses; a `[radios]` table surviving a save from
+  the Settings form and an update's `migrate-config`; the log lines and
+  `dump-radios` output read back by `gui/logparse` from the real producers.
+
+  The numbers the defaults came from were measured, but from one JPEG
+  screenshot (`docs/images/pfd-mfd.jpg`), not from a capture -- see *NAV/COM
+  tuning box* in `docs/PIPELINE.md` for them.
+
 ### The GUI, offline
 
 On the same container, with Tk 8.6 under Xvfb and the synthetic frames as the
@@ -575,6 +609,19 @@ This project is developed in a Linux container with no Windows and no
 X-Plane. The following code paths are written from the documented APIs but
 have **never been executed**:
 
+* **The NAV/COM tuning box against anything X-Plane drew.** The cyan
+  window (`radio_hue_*`, `radio_saturation_min`, `radio_value_min`) and the
+  decision thresholds (`radio_min_fraction`, `radio_ratio`) come from one
+  JPEG screenshot; JPEG smears colour and a capture does not. Unverified:
+  that a live capture's selected standby digits fall inside H 80-100; that
+  the unselected row has no cyan in it on every aircraft; that the tuning box
+  in X-Plane's G1000 is drawn as cyan standby text at all in every aircraft
+  (the SR22, the C172 and the Phenom 300 were named, none was captured); how
+  the display's own brightness setting moves V; and whether anything else
+  cyan is drawn inside a box -- a cyan outline round the selected standby
+  frequency, say, would only help, but a cyan element on the *other* row
+  would read as unknown. No rectangle has been measured on a real pop-out,
+  which is why none ships. `dump-radios` against a live capture is the check.
 * **Windows Graphics Capture** (`WgcCapture`). The `windows-capture` callback
   wiring, the BGRA frame layout, `draw_border=False` behaviour on Windows 10
   vs 11, and capture of an occluded X-Plane pop-out are all unexercised.

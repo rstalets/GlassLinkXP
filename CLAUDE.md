@@ -61,7 +61,7 @@ src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
                    profiles/example.toml (the only profile that ships)
 src/glasslinkxp/
   main.py       CLI: run, gui [--tray], list-windows, manage-windows,
-                     calibrate, dump-cells, dump-colors, bench,
+                     calibrate, dump-cells, dump-colors, dump-radios, bench,
                      screen-template, profiles, tune, synth, migrate-config
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
@@ -72,7 +72,11 @@ src/glasslinkxp/
   strip.py      strip crop, 12-cell split, per-cell preprocessing
   ocr.py        Tesseract, label vocabulary, CellResult
   color.py      border-ring sampling, HSV background classification
-  pipeline.py   DisplayPipeline.process(): one frame -> 12 CellResults
+  radios.py     which row of the NAV/COM frequency boxes is selected: cyan
+                counted per half of a [radios] rectangle, decided relatively
+                (0 rather than a guess); the glasslinkxp/radio/* datarefs
+  pipeline.py   DisplayPipeline.process(): one frame -> 12 CellResults, plus
+                a RadioReading per configured box, outside the gate
   publish.py    WebSocket / REST / console publishers
   screens.py    softkey page definitions (screens.toml), and the one parser
                 of the [[screen]] format that profiles reuse
@@ -80,7 +84,8 @@ src/glasslinkxp/
                 (acf beats icao, a tie selects nothing, no match = default)
   aircraft.py   reads the loaded aircraft over the web API (acf_ICAO, and the
                 plugin's glasslinkxp/aircraft/acf) and swaps every pipeline
-                onto its profile's pages, resetting the change gate
+                onto its profile's pages, resetting the change gate, and its
+                radio boxes ([radios]), which need no reset
   config.py     frozen dataclasses + TOML loader (reading only; the GUI
                 writes with tomli-w)
   version.py    reads the VERSION file the release build stamps; logged on the
@@ -270,6 +275,17 @@ pipeline uses must go through `DisplayPipeline.use_screens`, which drops the
 change-gating cache: the cache holds post-lookup results, so the old
 aircraft's corrections would otherwise survive until a softkey was pressed.
 
+**The radio boxes answer 0 rather than guess, and ship no rectangles.**
+`radios.decide` lets a row win only by beating a floor *and* the other row
+by a ratio, so anything that makes both rows cyan or neither -- dimming, a
+stray rectangle, an aircraft that draws the box differently -- publishes 0,
+never the wrong row. Do not "fix" a report of 0 by lowering
+`radio_min_fraction` or `radio_ratio` toward 1: ask for `dump-radios` output
+first, which prints both halves' fractions and the median hue of the text.
+The thresholds came from one JPEG, and no `[radios]` rectangle ships because
+any would be a guess about somebody else's pop-out. Like colour, the boxes
+are measured outside the change gate.
+
 **A label missing from `labels.txt` costs more than a wrong reading.** It is
 reported raw, which is usually right, so it looks harmless -- but it can never
 score an exact match, so it never stops the ladder early and walks every
@@ -355,6 +371,10 @@ None of these couplings is visible to the type checker:
 | a flag `tools/make_zip.py` takes, or how the version is stamped | `test_release.py` -- the workflow's own `python tools/make_zip.py ...` line is parsed by `build_parser()`, and the manifest and the lock are checked to agree about the version |
 | the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
 | the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
+| the radio lines in `radios.py` (`RADIO_SELECTED`, `RADIO_UNKNOWN`, `RADIO_DETAIL`) | `test_gui_logparse.py` -- `parse_radio_line` / `parse_radio_detail` are fed the records a real `RadioBoard` and a real `DisplayPipeline` log over synthetic frames |
+| what `dump-radios` prints (`radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`) | `test_gui_logparse.py` -- `parse_radio_dump` is fed the real command's output over a synthetic frame with boxes on two displays |
+| the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
+| the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a save from the Settings form, and `document_from_config` writes one back through `radios_document`; `test_config_migrate.py` -- an update keeps it as written |
 | which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |
 | the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
@@ -418,6 +438,7 @@ commit, not afterwards.
 | how a release is built, versioned or published | the *Releasing* section of `docs/DEVELOPER.md`, and the short version in `README.md` |
 | what every command prints before it starts | the *Reading the debug output* section of `docs/PIPELINE.md` |
 | the aircraft profile format or its matching rules | the `profiles.py` docstring, `src/profiles/example.toml` (users copy it), the *Per-aircraft profiles* section of `docs/PIPELINE.md`, and `README.md`'s *A profile for your aircraft* |
+| the radio box detector, `[radios]`, or its datarefs | the *NAV/COM tuning box* section of `docs/PIPELINE.md` (and its debug-output table), `README.md`'s *Which COM and NAV row the knobs tune*, the `[radios]` block in `src/config.example.toml` and `src/profiles/example.toml`, the plugin docstring |
 | what either installer asks the user, or installs for them | `README.md`'s install steps, and the script's own comment-based help (`.DESCRIPTION`) |
 
 **The Mermaid diagrams in `docs/` must be re-rendered to confirm they still

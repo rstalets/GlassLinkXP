@@ -176,6 +176,23 @@ DUMP_COLORS = CommandSpec(
     ),
 )
 
+DUMP_RADIOS = CommandSpec(
+    name="dump-radios",
+    title="Radio boxes",
+    summary="Measure each configured NAV/COM frequency box: how much of each row is cyan, "
+            "the median colour of its coloured text, and which row reads as selected.",
+    needs_windows=True,
+    output_option="out",
+    options=(
+        IMAGE,
+        Option("out", "--out", label="Output folder", default="radios",
+               help="Where the crop, mask and overlay PNGs are written."),
+        Option("profile", "--profile", label="Aircraft profile",
+               help="Measure the boxes this profile selects (its file name without .toml) "
+                    "instead of the ones in config.toml."),
+    ),
+)
+
 BENCH = CommandSpec(
     name="bench",
     title="Benchmark",
@@ -242,7 +259,7 @@ SYNTH = CommandSpec(
 )
 
 COMMANDS: tuple[CommandSpec, ...] = (
-    RUN, LIST_WINDOWS, MANAGE_WINDOWS, CALIBRATE, DUMP_CELLS, DUMP_COLORS,
+    RUN, LIST_WINDOWS, MANAGE_WINDOWS, CALIBRATE, DUMP_CELLS, DUMP_COLORS, DUMP_RADIOS,
     BENCH, SCREEN_TEMPLATE, PROFILES, TUNE, SYNTH,
 )
 
