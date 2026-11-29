@@ -6,10 +6,11 @@ reasons:
 
 * ``cmd_run`` installs SIGINT/SIGTERM handlers, and ``signal.signal`` only
   works on the main thread -- which Tk owns.
-* Stopping is then a signal rather than a flag the run loop has to poll, so
-  the daemon shuts down through the same path Ctrl-C uses and the ``finally``
+* Stopping is then something the operating system delivers -- the daemon's
+  stdin closing (``run --stop-on-eof``), with a signal as the fallback -- so
+  the daemon shuts down through the same path Ctrl-C uses, the ``finally``
   block that closes the publisher, the Tesseract API and the capture sources
-  still runs.
+  still runs, and a GUI that dies takes its daemon with it.
 * An OCR or capture crash takes the child down, not the window the user is
   looking at.
 
@@ -72,6 +73,9 @@ class CommandSpec:
     #: each tab knowing which of its own fields that is. Read by
     #: :func:`output_folder`.
     output_option: str = ""
+    #: Arguments the GUI always passes, straight after the subcommand's name,
+    #: whatever the form says. Not options: there is nothing to choose.
+    fixed_args: tuple[str, ...] = ()
 
     def option(self, key: str) -> Option:
         for option in self.options:
@@ -94,12 +98,20 @@ IMAGE = Option(
 )
 
 
+#: How the GUI stops the daemon: it holds the child's stdin open and closes it
+#: (``CommandRunner(stop_by_closing_stdin=True)``). The two halves are pinned
+#: together by ``tests/test_gui_app.py``: a daemon started with this flag and
+#: stdin at DEVNULL would stop the moment it started.
+STOP_ON_EOF = "--stop-on-eof"
+
+
 RUN = CommandSpec(
     name="run",
     title="Run",
     summary="Capture, read the softkey strip and publish the labels, continuously.",
     long_running=True,
     needs_windows=True,
+    fixed_args=(STOP_ON_EOF,),
     options=(
         IMAGE,
         Option("publisher", "--publisher", label="Publish to",
@@ -304,6 +316,7 @@ def build_argv(
     if verbose:
         argv.append("-v")
     argv.append(spec.name)
+    argv += spec.fixed_args
 
     values = values or {}
     for option in spec.options:

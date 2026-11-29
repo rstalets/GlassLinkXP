@@ -418,6 +418,20 @@ def test_a_daemon_that_will_not_start_is_reported(gui):
     assert str(run.start_button.cget("state")) == "normal"
 
 
+def test_the_daemon_is_started_holding_a_stdin_it_stops_on(gui, monkeypatch):
+    """The two halves of the stop request agree: the argv asks the daemon to
+    stop when its stdin closes, and the runner gives it a pipe to hold open.
+    A --stop-on-eof daemon given DEVNULL would stop the moment it started;
+    one holding a pipe without the flag would ignore Stop until the signal."""
+    started = []
+    monkeypatch.setattr(gui.daemon, "start", lambda command, cwd=None: started.append(command))
+    assert gui.start_daemon({}, lambda event: None)
+    (command,) = started
+    assert commands.STOP_ON_EOF in command
+    assert gui.daemon.stop_by_closing_stdin is True
+    assert gui.task.stop_by_closing_stdin is False
+
+
 def test_the_exact_command_is_shown_above_the_output(gui):
     run = _tab(gui, "RunTab")
     run.on_event(Started(["python", "-m", "glasslinkxp.main", "run"]))
