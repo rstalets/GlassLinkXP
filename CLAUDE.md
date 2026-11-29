@@ -65,6 +65,8 @@ src/glasslinkxp/
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
                 are injectable, so the policy is tested without Windows
+  monitor.py    per-display waiting/capturing state machine: lets `run` start
+                before X-Plane, attach as pop-outs appear, and outlive the sim
   command.py    fires X-Plane commands over the web API (the pop-out commands)
   strip.py      strip crop, 12-cell split, per-cell preprocessing
   ocr.py        Tesseract, label vocabulary, CellResult
@@ -322,6 +324,7 @@ None of these couplings is visible to the type checker:
 | `clipped_edges` or `CLIP_MARGIN` | `test_gui_checks.py` -- the margin is 0 because the ink extents were measured across the corpus, and a test keeps that measurement true; the calibration editor and `run -v` share the function |
 | a tab class name, or the setup steps | `test_gui_wizard.py` -- every step in `gui/wizard.py` names its tab by class name, and the test resolves each through `tabs.tab_index` |
 | a flag `tools/make_zip.py` takes, or how the version is stamped | `test_release.py` -- the workflow's own `python tools/make_zip.py ...` line is parsed by `build_parser()`, and the manifest and the lock are checked to agree about the version |
+| the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
 
 Fix the GUI in the same commit; do not weaken the test. A GUI that has drifted
