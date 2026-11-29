@@ -520,6 +520,21 @@ says:
   them; **Run** started the daemon with the console publisher and the softkey
   board filled in, with the selected cell drawn white; **Stop** ended it
   cleanly (exit code 0, through the daemon's own SIGINT handler, not a kill).
+  That was before Stop became closing the daemon's stdin; the stdin path has
+  been checked through `CommandRunner` -- the class the window uses -- rather
+  than by clicking the window again (see the next item).
+* **Stop as closing stdin, and the orphan case** (`tests/test_gui_runner.py`,
+  real child processes on Linux). A real `run --image ... --stop-on-eof`
+  child, held by `CommandRunner("daemon", stop_by_closing_stdin=True)` and
+  stopped by its `stop()`, logs `stdin closed, shutting down` and then the
+  `finally`'s `stopped:` line, exits 0, and never reaches the signal step
+  (no `caught signal` line, and well inside the first four-second grace). A
+  parent holding the daemon's stdin pipe, killed with SIGKILL so it calls
+  nothing, leaves the daemon to read end of file and log the same two lines.
+  Without the flag, closing stdin leaves the daemon running; a SIGINT then
+  still stops it through `finally`. Bytes written to the pipe before it closes
+  are ignored (checked by hand: `(sleep 3; echo hello) | ... run --stop-on-eof`
+  ran three seconds and exited 0).
 * **Calibrate** produced the picture; a simulated mouse drag from frame pixel
   (60, 725) to (1219, 781) produced exactly that rectangle in the config, the
   six numbers followed the drag, nudging the left edge moved it by one frame
@@ -658,9 +673,25 @@ have **never been executed**:
   label in `labels.txt` through `encode_field` at the plugin's `FIELD_WIDTH`.
 * **The GUI on Windows.** It is plain Tk and was exercised under Xvfb on
   Linux, but nothing here has opened it on Windows. `pythonw.exe` launching
-  it without a console, `CREATE_NEW_PROCESS_GROUP` + `CTRL_BREAK_EVENT` as
-  the way Stop reaches the daemon, and `os.startfile` behind the "Open
-  folder" buttons have never run.
+  it without a console, and `os.startfile` behind the "Open folder" buttons,
+  have never run. Neither has Stop there -- see the next item.
+* **Stop on Windows.** Stop closes the daemon's stdin pipe first and sends
+  `CTRL_BREAK_EVENT` only if that has not worked within four seconds (see
+  *Stopping the daemon* in [GUI.md](GUI.md)). Why the pipe comes first is
+  read from the Win32 documentation, not measured: the GUI under
+  `pythonw.exe` has no console, `GenerateConsoleCtrlEvent` reaches only
+  processes sharing the caller's console, and the daemon is started with
+  `CREATE_NO_WINDOW` into one of its own -- so the signal most likely never
+  arrives, and before the pipe Stop and Quit most likely fell through to
+  `terminate()` with the daemon's `finally` skipped. Unexercised on Windows:
+  that a `pythonw.exe` parent's `subprocess.PIPE` reaches the console
+  `python.exe` child as a readable stdin; that `os.read` on it returns end of
+  file (rather than raising, which is also handled) when the GUI closes it;
+  that the pipe's write end is not inherited by the one-shot children the
+  GUI starts alongside (CPython restricts inheritance to the standard handles
+  it passes, which is what should make it so); and that a GUI killed from
+  Task Manager has its handles closed so the daemon sees end of file. The
+  same orphan case is a test on Linux.
 * **Running in the background on Windows** -- none of it has run there:
   * **pystray's win32 icon**: that it appears, that a left click opens the
     window and a right click shows the menu, that the menu rebuilt from the
@@ -686,14 +717,9 @@ have **never been executed**:
   * **Focus.** Bringing the window forward from the tray or from a second
     launch uses `deiconify`/`lift`/`focus_force`; Windows' foreground-lock
     rules may leave it behind other windows, flashing on the taskbar.
-  * **Stop under `pythonw.exe`.** Not new, but it matters more now that the
-    daemon runs unattended: the GUI under `pythonw.exe` has no console, and
-    `GenerateConsoleCtrlEvent` -- what `CTRL_BREAK_EVENT` goes through --
-    reaches only processes sharing the caller's console, while the daemon is
-    started with `CREATE_NO_WINDOW` into a console of its own. Read from the
-    Win32 documentation, not measured: if it holds, Stop and Quit fall
-    through to `terminate()` after the four-second grace, and the daemon's
-    `finally` block does not run.
+  * **Stop from the tray, or at Quit, with the daemon unattended.** That is
+    the stdin-pipe Stop described under *Stop on Windows* above, unverified
+    there for the same reasons.
 * **That Tk is present in the venv the installer builds.** uv's
   python-build-standalone Windows builds do ship the tcl/tk files; this has
   not been confirmed on Windows here, so both the installer and

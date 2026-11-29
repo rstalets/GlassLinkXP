@@ -47,16 +47,30 @@ def test_every_command_parses_with_every_option_set(spec):
         if option.key == "iterations":
             attribute = "iterations"
         assert hasattr(args, attribute), f"{spec.name} dropped {option.flag}"
+    # And so has every argument the GUI passes whatever the form says.
+    for flag in spec.fixed_args:
+        attribute = flag.lstrip("-").replace("-", "_")
+        assert getattr(args, attribute, None), f"{spec.name} dropped {flag}"
+
+
+def test_the_daemon_is_always_started_to_stop_when_its_stdin_closes():
+    """How Stop reaches the daemon without a console (see runner.py); and a
+    GUI that dies closes the pipe, so the daemon is not left running."""
+    argv = commands.build_argv(commands.RUN, {})
+    assert argv == ["run", commands.STOP_ON_EOF]
+    assert build_parser().parse_args(argv).stop_on_eof is True
+    assert all(not spec.fixed_args for spec in commands.COMMANDS if spec is not commands.RUN), \
+        "a one-shot child's stdin is DEVNULL, which --stop-on-eof reads as stop"
 
 
 def test_flags_are_omitted_when_false():
     argv = commands.build_argv(commands.RUN, {"once": False, "timing": False})
-    assert argv == ["run"]
+    assert argv == ["run", commands.STOP_ON_EOF]
 
 
 def test_empty_values_are_omitted():
     argv = commands.build_argv(commands.RUN, {"image": "  ", "hz": "", "publisher": None})
-    assert argv == ["run"]
+    assert argv == ["run", commands.STOP_ON_EOF]
 
 
 def test_config_and_verbose_come_first():

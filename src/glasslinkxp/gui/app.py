@@ -66,7 +66,10 @@ class GuiApp:
         self._config_listeners: list[Callable[[], None]] = []
         self._wizard_listeners: list[Callable[[], None]] = []
 
-        self.daemon = CommandRunner("daemon")
+        # The daemon is started with `run --stop-on-eof` (commands.RUN), so its
+        # stdin is a pipe this process holds: closing it is Stop, and if this
+        # process dies the OS closes it and the daemon stops too.
+        self.daemon = CommandRunner("daemon", stop_by_closing_stdin=True)
         self.task = CommandRunner("command")
         self._task_pane: OutputPane | None = None
         self._task_lines: list[str] = []

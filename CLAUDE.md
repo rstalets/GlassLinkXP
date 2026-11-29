@@ -51,18 +51,21 @@ Plus a third, optional one: **the GUI** (`src/glasslinkxp/gui/`), which is a Tk
 window over the same CLI. It implements no part of the pipeline -- every button
 spawns `python -m glasslinkxp.main <subcommand>` and shows what it said, so
 it cannot drift into doing something the documentation does not describe, and
-so a crash in capture or OCR takes down a child rather than the window. It is
-also the only way to stop the daemon with a signal it handles: `cmd_run` calls
-`signal.signal`, which only works on the main thread, and Tk owns that.
+so a crash in capture or OCR takes down a child rather than the window. It
+could not be otherwise: `cmd_run` calls `signal.signal`, which only works on
+the main thread, and Tk owns that. The GUI stops that child by closing its
+stdin (`run --stop-on-eof`), with a signal only as the fallback -- see *Stop
+is closing a pipe* below.
 
 ```
 src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
                    .python-version, README.md, LICENSE, config.example.toml,
                    profiles/example.toml (the only profile that ships)
 src/glasslinkxp/
-  main.py       CLI: run, gui [--tray], list-windows, manage-windows,
-                     calibrate, dump-cells, dump-colors, bench,
-                     screen-template, profiles, tune, synth, migrate-config
+  main.py       CLI: run [--stop-on-eof], gui [--tray], list-windows,
+                     manage-windows, calibrate, dump-cells, dump-colors,
+                     bench, screen-template, profiles, tune, synth,
+                     migrate-config
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
                 are injectable, so the policy is tested without Windows
@@ -291,11 +294,25 @@ instrument, and `list-windows` reports the client size capture really gets.
 
 **Windows-only paths cannot be tested here**: capture, window enumeration,
 resizing and placement, the installer scripts, anything touching a live
-X-Plane, and these in the GUI -- `pythonw.exe`, `CTRL_BREAK_EVENT` as
-the way Stop reaches the daemon, `os.startfile`, the pystray icon itself,
+X-Plane, and these in the GUI -- `pythonw.exe`, the daemon reading end of
+file on its stdin pipe when the GUI closes it or dies (and the
+`CTRL_BREAK_EVENT` fallback behind it), `os.startfile`, the pystray icon itself,
 the `winreg` Run entry, and the named mutex. The tray's decisions, the
 login command line and the single-instance hand-over are tested against
 fakes; the calls that reach Windows are not.
+
+**Stop is closing a pipe, not sending a signal.** The GUI runs under
+`pythonw.exe`, which has no console, and `CTRL_BREAK_EVENT` goes through
+`GenerateConsoleCtrlEvent`, which only reaches processes sharing the sender's
+console -- so a signal-only Stop would, by the Win32 documentation, fall
+through to `terminate()` and skip the daemon's `finally`. Instead the daemon
+runs with `--stop-on-eof` and the GUI holds its stdin open
+(`CommandRunner(stop_by_closing_stdin=True)`); closing it is Stop, and the OS
+closes it when the GUI dies, so the daemon is never orphaned. The signal stays
+as the second step. The flag is opt-in on purpose -- `run < /dev/null` would
+otherwise exit at once -- and for the same reason only the daemon's runner
+gets a pipe: a one-shot child's stdin is `DEVNULL`, which a `--stop-on-eof`
+child would read as "stop now".
 
 **Nothing on the tray's thread may touch Tk -- `root.after` included.**
 pystray calls its menu callbacks on its own thread, and the single-instance
@@ -357,6 +374,7 @@ None of these couplings is visible to the type checker:
 | the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
 | which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |
 | the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
+| `--stop-on-eof`, or which runner holds its child's stdin | `test_gui_app.py` -- the argv `start_daemon` builds carries the flag *and* the daemon's runner holds a pipe; `test_gui_runner.py` stops a real `run --stop-on-eof` that way, and kills its parent to show it is not orphaned |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
 
 Fix the GUI in the same commit; do not weaken the test. A GUI that has drifted

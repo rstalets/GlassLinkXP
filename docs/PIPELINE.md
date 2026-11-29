@@ -46,7 +46,7 @@ flowchart TD
     SEND --> SLEEP[Sleep the rest of the cycle]
     SLEEP --> LOOP
 
-    LOOP -->|"SIGINT, SIGTERM, SIGBREAK"| STOP([Close socket, Tesseract, captures])
+    LOOP -->|"stdin closed (--stop-on-eof),<br/>SIGINT, SIGTERM, SIGBREAK"| STOP([Close socket, Tesseract, captures])
 ```
 
 Publishing prefers one WebSocket message for the whole strip and falls back to
@@ -107,8 +107,9 @@ is still missing; nothing waits for the slowest window.
 
 **Looking is cheap and paced.** A look is one window enumeration, made every
 two seconds and only while some display is waiting. Between looks a cycle costs
-a few comparisons, and it still sleeps the loop period, so a signal is acted on
-within one cycle even when nothing is being captured.
+a few comparisons, and it still sleeps only the loop period, so a stop request
+(a signal, or stdin closing under `--stop-on-eof`) is acted on within one
+cycle even when nothing is being captured.
 
 **No sim, no commands.** Window management runs only once the desktop shows
 X-Plane, and is asked the same question first anyway -- it fires nothing when
@@ -493,6 +494,19 @@ without `-v`:
 
 The wording is a contract: the format strings are constants in `monitor.py`,
 and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
+
+### How `run` ends
+
+```
+21:45:02 INFO    glasslinkxp: stdin closed, shutting down
+21:45:02 INFO    glasslinkxp: stopped: publisher, OCR and capture closed
+```
+
+| line | what it means |
+| --- | --- |
+| `stdin closed, shutting down` | `run --stop-on-eof` read end of file on stdin: the GUI pressed Stop, or the GUI itself went away. See *Stopping the daemon* in [GUI.md](GUI.md). |
+| `caught signal N, shutting down` | Ctrl-C, SIGTERM, or the GUI's fallback CTRL_BREAK_EVENT (SIGBREAK). |
+| `stopped: publisher, OCR and capture closed` | the run's `finally` finished -- after a stop, after `--once`, or after an error. A log that ends without it was cut off: killed, not stopped. |
 
 ### Which aircraft, and which pages
 

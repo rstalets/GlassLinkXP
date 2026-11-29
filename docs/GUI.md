@@ -25,6 +25,7 @@ flowchart LR
     ARGV --> DAEMON["child: main.py run<br/>long lived, Start / Stop"]
     ARGV --> ONESHOT["child: calibrate, dump-cells,<br/>dump-colors, bench, tune, ..."]
     DAEMON -->|"stdout + stderr,<br/>line by line"| OUT
+    GUI -.->|"stdin: a pipe held open,<br/>closed = stop"| DAEMON
     ONESHOT -->|"stdout + stderr"| OUT
     ONESHOT -->|"PNGs, JSON"| OUT
     DOC --> ARGV
@@ -37,10 +38,10 @@ Three consequences, and all three are the reason for the shape:
   reproduces on the command line, and the exact command is printed above every
   run's output so it can be pasted into a shell or an issue.
 * **A crash in capture or OCR takes down a child, not the window.**
-* **Stop is a signal, not a flag.** `cmd_run` installs handlers for SIGINT,
-  SIGTERM and (on Windows) SIGBREAK, so Stop goes through the same shutdown
-  path Ctrl-C does and the `finally` block still closes the WebSocket, the
-  Tesseract API and the capture sources.
+* **Stop is something the operating system delivers, not a flag the GUI
+  sets.** The daemon's stdin is a pipe the GUI holds; closing it ends the run
+  through the same `finally` Ctrl-C reaches, which closes the WebSocket, the
+  Tesseract API and the capture sources. See *Stopping the daemon* below.
 
 `cmd_run` also calls `signal.signal`, which only works on the main thread --
 which Tk owns. Running the daemon in-process was never an option.
@@ -63,6 +64,53 @@ enough, and under `pythonw.exe` the traceback goes to a stderr nobody can
 see. So the loop survives a handler that raises, and says so in the status
 bar with a count and the traceback kept on the app (`poll_failures`,
 `last_poll_error`) -- kept alive is not the same as kept quiet.
+
+## Stopping the daemon
+
+Stop, Quit and the tray's Stop all end in `CommandRunner.stop()`, and for the
+daemon that is a sequence, each step given four seconds to work before the
+next:
+
+1. **Close the daemon's stdin.** The GUI starts it as `run --stop-on-eof`
+   with stdin a pipe that the daemon's runner holds open
+   (`CommandRunner("daemon", stop_by_closing_stdin=True)`). A thread in the
+   daemon blocks reading that pipe; at end of file it sets the same
+   `threading.Event` the signal handlers set, and within one loop period the
+   loop leaves through its `finally`, logging `stdin closed, shutting down`
+   and then `stopped: ...`.
+2. **CTRL_BREAK_EVENT** on Windows, SIGINT to the child's process group
+   elsewhere. The daemon still handles both.
+3. `terminate()`, then 4. `kill()`.
+
+The first step exists because the second may never arrive. On Windows the
+GUI runs under `pythonw.exe`, which has no console, and `CTRL_BREAK_EVENT`
+travels through `GenerateConsoleCtrlEvent`, which only reaches processes
+attached to the caller's console; the daemon is started with
+`CREATE_NO_WINDOW` into one of its own. Read from the Win32 documentation
+rather than measured -- there is no Windows here -- but if it holds, a
+signal-only Stop fell through to `terminate()` after four seconds every time,
+and the daemon's `finally` never ran. A pipe needs no console and no signal.
+
+It also covers a case Stop cannot: **the GUI dying.** A window killed from
+Task Manager, or one that crashes, calls nothing -- but the operating system
+closes every handle a dead process held, the pipe's write end included, so
+the daemon reads end of file and shuts down cleanly instead of running on
+unattended with nothing left to stop it. On Linux that is a test
+(`test_gui_runner.py` kills a parent holding the pipe with SIGKILL and waits
+for the daemon's `stopped:` line); on Windows it is what the pipe semantics
+say should happen, not something anyone has run.
+
+Two rules keep it from going wrong the other way:
+
+* **Watching stdin is opt-in.** Without `--stop-on-eof` the daemon ignores
+  its stdin, because `run < /dev/null`, or a scheduler that starts it with no
+  stdin, would otherwise read end of file at once and exit. Nothing written
+  to the pipe is interpreted; only its end means anything.
+* **Only the daemon's runner holds a pipe.** Every one-shot child gets
+  `DEVNULL`, and a `--stop-on-eof` child given `DEVNULL` would stop the moment
+  it started. The flag is a fixed argument of `commands.RUN` and the pipe is a
+  property of `app.daemon`; `test_gui_app.py` checks the two together, through
+  the argv `start_daemon` actually builds.
 
 ## Running in the background
 
@@ -535,7 +583,8 @@ glasslinkxp/gui/
   commands.py   every subcommand the GUI can run, as data, and argv building
   geometry.py   fractions ↔ frame pixels ↔ canvas pixels, and the clamping (no Tk)
   checks.py     runs the daemon's crop over the frame and reports clipped cells
-  runner.py     child process + reader thread + event queue (no Tk)
+  runner.py     child process + reader thread + event queue, and the stop
+                sequence: close stdin, signal, terminate, kill (no Tk)
   logparse.py   everything the CLI prints, back into structures: the daemon's
                 log rows, state lines and profile lines, list-windows,
                 calibrate, dump-colors, screen-template

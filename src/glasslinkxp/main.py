@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import shutil
 import signal
 import statistics
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -145,8 +147,9 @@ class _WindowManager:
     repeated from the previous pass is logged quietly (see :func:`_log_report`).
     And the wait for a freshly fired pop-out to appear -- up to
     ``windowmgr.OPEN_TIMEOUT`` per display, in short sleeps -- stops sleeping
-    once a signal has asked the daemon to stop, so Stop is never held up by a
-    window that is not coming.
+    once the daemon has been asked to stop (a signal, or stdin closing under
+    ``--stop-on-eof``), so Stop is never held up by a window that is not
+    coming.
     """
 
     def __init__(self, config: AppConfig, stopping: Callable[[], bool]) -> None:
@@ -507,6 +510,43 @@ def cmd_synth(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+def _stop_when_stdin_closes(stopping: threading.Event) -> None:
+    """``run --stop-on-eof``: end the run when stdin reaches end of file.
+
+    This is how the GUI stops the daemon, and it is a pipe rather than a
+    signal for two reasons. The GUI runs under ``pythonw.exe``, which has no
+    console, and ``CTRL_BREAK_EVENT`` travels through GenerateConsoleCtrlEvent,
+    which only reaches processes sharing the sender's console -- so a signal
+    may never arrive. And if the GUI itself dies, the operating system closes
+    its end of the pipe, so the daemon still hears "stop" and shuts down
+    through ``cmd_run``'s ``finally`` instead of running on, orphaned.
+
+    Nothing read is interpreted: the GUI writes nothing, and only the end of
+    the stream means anything. ``os.read`` on the raw descriptor rather than
+    ``sys.stdin``, so this thread holds no lock on a buffered stream that
+    interpreter shutdown would then wait for. Opt-in because a run started
+    with stdin at ``/dev/null`` -- from a scheduler, or ``< /dev/null`` --
+    would otherwise read end of file at once and exit.
+    """
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        LOG.warning("--stop-on-eof: this process has no stdin to watch, so only a "
+                    "signal will stop it")
+        return
+
+    def _watch() -> None:
+        try:
+            while os.read(fd, 4096):
+                pass
+        except OSError:  # a broken pipe is the end of the stream too
+            pass
+        LOG.info("stdin closed, shutting down")
+        stopping.set()
+
+    threading.Thread(target=_watch, name="stdin-watch", daemon=True).start()
+
+
 def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     if args.publisher:
         object.__setattr__(config.publish, "target", args.publisher)
@@ -558,30 +598,37 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         publisher.reset()
         tracker.forget()
 
-    stopping = False
+    # An Event rather than a bool: besides the signal handlers (which run on
+    # the main thread), the --stop-on-eof watcher sets it from a thread of its
+    # own. The loop polls it and never calls `stopping.wait()`: a signal
+    # handler calling `set()` while the main thread sits inside `wait()` can
+    # find the Event's own (non-reentrant) lock held by that same thread.
+    stopping = threading.Event()
 
     def _stop(signum, _frame):  # pragma: no cover - signal path
-        nonlocal stopping
         LOG.info("caught signal %s, shutting down", signum)
-        stopping = True
+        stopping.set()
 
     signal.signal(signal.SIGINT, _stop)
-    # SIGBREAK is the Windows one, and it is here for the GUI: a child started
-    # in its own process group ignores Ctrl-C by default, so CTRL_BREAK_EVENT
-    # is the only console signal that can be aimed at this process alone. That
-    # is what the Stop button sends, and handling it here is what makes Stop a
-    # clean shutdown -- through the `finally` below, closing the publisher, the
-    # Tesseract API and the capture sources -- rather than a kill.
+    # SIGBREAK is the Windows one: a child started in its own process group
+    # ignores Ctrl-C by default, so CTRL_BREAK_EVENT is the only console
+    # signal that can be aimed at this process alone. The GUI sends it only as
+    # a fallback, after closing stdin (--stop-on-eof, below) has not worked:
+    # under pythonw.exe it has no console to send a console event from. Either
+    # way the run ends through the `finally` below, closing the publisher, the
+    # Tesseract API and the capture sources, rather than by a kill.
     for name in ("SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _stop)
+    if getattr(args, "stop_on_eof", False):
+        _stop_when_stdin_closes(stopping)
 
     monitor = CaptureMonitor(
         config.active_displays,
         # No window behind a PNG, so nothing to rebuild one on.
         open_source=_open_one if live else None,
         xplane_running=lambda: _xplane_running(config),
-        manage=(_WindowManager(config, lambda: stopping)
+        manage=(_WindowManager(config, stopping.is_set)
                 if live and config.window_management.enabled else None),
         on_xplane_lost=_xplane_lost,
         sources=sources,
@@ -596,7 +643,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         config.loop_hz, config.change_gating, publisher.name,
     )
     try:
-        while not stopping:
+        while not stopping.is_set():
             cycle_start = time.perf_counter()
             values: dict[str, Value] = {}
             last_results = {}
@@ -693,6 +740,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         monitor.close()
         if identity is not None:
             identity.close()
+        LOG.info("stopped: publisher, OCR and capture closed")
     return 0
 
 
@@ -1018,6 +1066,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="log a per-stage latency breakdown whenever labels change")
     run.add_argument("--publisher", choices=["websocket", "webapi", "console"],
                      help="override publish.target from the config")
+    run.add_argument("--stop-on-eof", action="store_true",
+                     help="stop cleanly when stdin is closed (how the GUI stops the "
+                          "daemon; it also stops it if the GUI dies)")
     run.set_defaults(func=cmd_run)
 
     gui = sub.add_parser(
