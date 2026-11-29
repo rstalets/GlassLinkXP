@@ -13,6 +13,7 @@ surprise a GUI is supposed to remove.
 
 from __future__ import annotations
 
+import queue
 import sys
 import tkinter as tk
 import traceback
@@ -21,7 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from ..config import ConfigError
-from . import commands, configio, prefs, wizard
+from . import autostart, commands, configio, prefs, tray, wizard
 from .logparse import classify
 from .runner import CommandRunner, Event, Failed, Finished, Line, Started
 from .widgets import OutputPane, StatusBar, WizardBar, help_label
@@ -33,11 +34,17 @@ POLL_MS = 50
 
 TITLE = "GlassLinkXP"
 
+#: "Use the real one": a sentinel, because None already means "no registry".
+_DEFAULT: Any = object()
+
 
 class GuiApp:
     """The application. Owns the root window; tabs are given a reference to it."""
 
-    def __init__(self, root: tk.Tk, config_path: str | Path | None = None) -> None:
+    def __init__(self, root: tk.Tk, config_path: str | Path | None = None, *,
+                 tray_backend: tray.BackendFactory | None = None,
+                 background: bool = False,
+                 registry: autostart.Registry | None = _DEFAULT) -> None:
         self.root = root
         self.prefs = prefs.load()
         self.project_root = prefs.project_root()
@@ -72,6 +79,30 @@ class GuiApp:
         self.poll_failures = 0
         self.last_poll_error = ""
 
+        #: Requests from other threads -- the tray icon's menu, and a second
+        #: launch asking this window to come forward -- as action names.
+        #: Drained on the Tk thread by the same poll that drains the children,
+        #: because nothing on another thread may touch Tk, ``root.after``
+        #: included. See ``tray.py``.
+        self.actions: queue.Queue[str] = queue.Queue()
+        #: ``gui --tray``: opened hidden, monitoring. Describes how this
+        #: session started, like ``first_run``; ``build`` acts on it.
+        self.background = background
+        #: The window is withdrawn into the tray (or waiting for it to appear).
+        self.window_hidden = False
+        #: Why the config file could not be read on the last load, or "".
+        #: A background launch will not start the daemon over one, because the
+        #: Run tab would validate the built-in defaults standing in for it.
+        self.config_error = ""
+        self.tray: tray.TrayController | None = (
+            tray.TrayController(tray_backend, self.post_action) if tray_backend else None
+        )
+        #: The per-user Run key the login checkbox reads and writes; None off
+        #: Windows, which disables the checkbox. Injected by the tests.
+        self.registry: autostart.Registry | None = (
+            autostart.default_registry() if registry is _DEFAULT else registry
+        )
+
         self.image_source = tk.StringVar(value=str(self.prefs.get("image_source") or ""))
         self.verbose = tk.BooleanVar(value=bool(self.prefs.get("verbose")))
         #: Which publisher the Run tab starts the daemon with. Held here, like
@@ -81,6 +112,18 @@ class GuiApp:
         #: every time -- and "console" is a deliberate choice somebody makes
         #: while they are still checking the readings.
         self.publisher = tk.StringVar(value=str(self.prefs.get("publisher") or ""))
+        #: The Run tab's other remembered settings, here for the same reason:
+        #: a daemon started from the tray or at login is started by the Run
+        #: tab's own Start, and must see what that tab shows.
+        self.run_hz = tk.StringVar(value=str(self.prefs.get("hz") or ""))
+        self.run_timing = tk.BooleanVar(value=bool(self.prefs.get("timing")))
+        #: Background-running choices. On the app, not the Run tab that shows
+        #: them, because they are written to the preferences from more places
+        #: than on_close: the moment they change, and on hiding to the tray --
+        #: Windows ends a hidden process at logoff without asking it first.
+        self.close_to_tray = tk.BooleanVar(value=bool(self.prefs.get("close_to_tray")))
+        self.start_on_open = tk.BooleanVar(
+            value=bool(self.prefs.get("start_monitoring_on_open")))
         self.config_display = tk.StringVar(value="")
 
         self._build()
@@ -261,6 +304,7 @@ class GuiApp:
         """Re-read the config file into the editable document."""
         if self.config_path is None:
             self.document = configio.default_document()
+            self.config_error = ""
             self.config_display.set("(no file -- built-in defaults; press New... to make one)")
             if not quiet:
                 self.set_status("No configuration file open. Using the built-in defaults.",
@@ -271,10 +315,12 @@ class GuiApp:
             self.document = configio.read_document(self.config_path)
         except configio.ConfigIoError as exc:
             self.document = configio.default_document()
+            self.config_error = str(exc)
             self.config_display.set(f"{self.config_path}  (could not be read)")
             self.set_status(str(exc), "error")
             self.notify_config_changed()
             return
+        self.config_error = ""
         self.config_display.set(str(self.config_path))
         if not quiet:
             self.set_status(f"Loaded {self.config_path}")
@@ -480,6 +526,7 @@ class GuiApp:
                 self._daemon_sink(event)
         for event in self.task.drain():
             self._task_event(event)
+        self.drain_actions()
 
     def _poll_failed(self, exc: BaseException) -> None:
         """Report a handler that raised, rather than swallowing it.
@@ -538,37 +585,165 @@ class GuiApp:
         elif isinstance(event, Started):
             pass
 
+    # -- the tray, and requests from other threads ----------------------------
+
+    def post_action(self, action: str) -> None:
+        """Ask for ``action`` on the Tk thread. Safe to call from any thread."""
+        self.actions.put(action)
+
+    def drain_actions(self) -> None:
+        """Carry out what the tray and the single-instance guard asked for."""
+        for _ in range(50):
+            try:
+                action = self.actions.get_nowait()
+            except queue.Empty:
+                break
+            self.handle_action(action)
+        icon = self.tray
+        if icon is not None and self.window_hidden and icon.overdue():
+            self.show_window()
+            self.set_status(
+                "The notification-area icon did not appear, so the window was opened "
+                "instead. Monitoring is unaffected.", "warning")
+
+    def handle_action(self, action: str) -> None:
+        icon = self.tray
+        if icon is not None and icon.handle(action):
+            if icon.failed and self.window_hidden:
+                self.show_window()
+                self.set_status(
+                    f"The notification-area icon could not be shown ({icon.failed}), so "
+                    "the window was opened instead.", "warning")
+            return
+        if action == tray.SHOW:
+            self.show_window()
+        elif action == tray.START:
+            if not self.daemon.is_running:
+                self.request_start()
+        elif action == tray.STOP:
+            self.stop_daemon()
+        elif action == tray.QUIT:
+            self.quit_app(confirm=False)
+
+    def request_start(self) -> None:
+        """Press the Run tab's Start -- the button's own method, not a copy of
+        it, so the tray, the login entry and the button cannot start the
+        daemon three different ways."""
+        from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs imports this module
+
+        widget = self.notebook.tabs()[tabs.tab_index("RunTab")]
+        self.root.nametowidget(widget).start()
+
+    def monitoring_changed(self, running: bool, healthy: bool = True, detail: str = "") -> None:
+        """The Run tab's view of the daemon changed; show it on the icon."""
+        if self.tray is None:
+            return
+        self.tray.update(tray.TrayState(
+            running=running, healthy=healthy, detail=detail,
+            offline=bool(self.image_source.get().strip()),
+        ))
+
+    def monitoring_ended(self, returncode: int | None, message: str = "") -> None:
+        """The daemon stopped. If nobody can see the window, say so on the icon."""
+        if self.tray is None or not self.window_hidden:
+            return
+        if returncode in (0, 130):
+            return
+        why = message or f"it exited with code {returncode}"
+        self.tray.notify(f"Monitoring stopped: {why}. Open GlassLinkXP to see why.")
+
+    def show_window(self) -> None:
+        self.window_hidden = False
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def hide_window(self) -> None:
+        """Withdraw into the tray. The window keeps running; only the frame goes."""
+        if self.root.winfo_ismapped():
+            # Before withdrawing: once it is gone, winfo_geometry is no longer
+            # the size the user left it at.
+            self.prefs["window"] = self.root.winfo_geometry()
+        self.window_hidden = True
+        self.root.withdraw()
+
+    def hide_to_tray(self) -> None:
+        self.hide_window()
+        self.save_prefs()
+        if self.tray is not None:
+            self.tray.notify_hidden_once()
+
     # -- shutdown ------------------------------------------------------------
 
     def on_close(self) -> None:
+        """The window's close button: hide into the tray, or quit, by preference."""
+        usable = self.tray is not None and self.tray.usable
+        if tray.close_action(bool(self.close_to_tray.get()), usable) == "hide":
+            self.hide_to_tray()
+            return
+        self.quit_app()
+
+    def quit_app(self, confirm: bool = True) -> None:
+        """Stop everything and close. ``confirm`` asks first if the daemon runs.
+
+        The tray's Quit passes False: it is a menu entry that says what it
+        does, chosen deliberately, often with no window on screen to parent a
+        question to.
+        """
         if self.daemon.is_running:
-            if not messagebox.askokcancel(
+            if confirm and not messagebox.askokcancel(
                 TITLE, "The daemon is still running. Stop it and close?", parent=self.root
             ):
                 return
             self.daemon.stop()
         if self.task.is_running:
             self.task.stop(grace=1.0)
+        self.save_prefs()
+        if self.tray is not None:
+            self.tray.stop()
+        self.root.destroy()
+
+    def save_prefs(self) -> None:
+        """Write everything the window remembers. Safe to call at any time."""
+        if self.root.winfo_ismapped():
+            # A window that was never shown -- a background launch -- reports
+            # 1x1, and storing that would open the next one as a speck.
+            self.prefs["window"] = self.root.winfo_geometry()
         self.prefs.update({
             "config_path": str(self.config_path) if self.config_path else "",
             "image_source": self.image_source.get(),
             "verbose": bool(self.verbose.get()),
             "publisher": self.publisher.get(),
-            "window": self.root.winfo_geometry(),
+            "hz": self.run_hz.get().strip(),
+            "timing": bool(self.run_timing.get()),
+            "close_to_tray": bool(self.close_to_tray.get()),
+            "start_monitoring_on_open": bool(self.start_on_open.get()),
             "tab": self.notebook.index("current") if self.notebook.tabs() else 0,
             "wizard_active": bool(self.wizard_active),
             "wizard_step": wizard.clamp(self.wizard_step),
         })
         prefs.save(self.prefs)
-        self.root.destroy()
 
 
-def build(root: tk.Tk, config_path: str | Path | None = None) -> GuiApp:
+def build(root: tk.Tk, config_path: str | Path | None = None, *,
+          tray_backend: tray.BackendFactory | None = None,
+          background: bool = False,
+          registry: autostart.Registry | None = _DEFAULT) -> GuiApp:
     """Create the application and every tab. Kept apart from ``launch`` so a
-    test can build the whole window without entering the event loop."""
+    test can build the whole window without entering the event loop.
+
+    ``tray_backend`` is the notification-area icon's factory, or None for no
+    icon -- which is what every test gets unless it passes a fake, and what
+    any platform but Windows gets from ``launch``. ``background`` is
+    ``gui --tray``. ``registry`` replaces the Windows Run key, for tests.
+    """
     from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs import this module's types
 
-    app = GuiApp(root, config_path)
+    app = GuiApp(root, config_path, tray_backend=tray_backend, background=background,
+                 registry=registry)
     for tab in tabs.build_tabs(app):
         app.add_tab(tab, tab.tab_title)
     if app.first_run:
@@ -583,4 +758,32 @@ def build(root: tk.Tk, config_path: str | Path | None = None) -> GuiApp:
     else:
         app.select_tab(int(app.prefs.get("tab") or 0))
     app.notify_config_changed()
+
+    plan = tray.launch_plan(
+        background=background,
+        start_on_open=bool(app.start_on_open.get()),
+        first_run=app.first_run,
+        tray_available=app.tray is not None,
+        config_problem=app.config_error,
+    )
+    if app.tray is not None:
+        app.tray.start()
+    if background:
+        # launch() withdrew the root before building, so the window never
+        # flashes up on the way to the tray; this settles where it ends up.
+        if plan.show_window:
+            app.show_window()
+        else:
+            app.hide_window()
+    if plan.start_monitoring and background and not app.wizard_active:
+        # Whenever this window is next seen -- from the icon, or straight
+        # away if there is no icon -- what it is doing is monitoring, so
+        # that is the tab to be looking at.
+        app.select_tab(tabs.tab_index("RunTab"))
+    if plan.start_monitoring:
+        # After idle rather than now: Start wants the window fully built
+        # behind it, in case it has to show a dialog saying why it cannot.
+        app.root.after_idle(app.request_start)
+    if plan.reason:
+        app.set_status(plan.reason, "warning")
     return app

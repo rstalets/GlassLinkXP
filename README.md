@@ -87,6 +87,25 @@ the Start here tab offers to resume from that step.
 If you have no X-Plane to hand yet, the Start here tab can generate sample
 pictures so you can see the whole thing work first.
 
+## Running in the background
+
+Once the labels read correctly, GlassLinkXP can stay out of the way. On the
+Run tab, under *In the background*:
+
+* **Close to the tray** — closing the window leaves GlassLinkXP running as an
+  icon by the clock: green while monitoring, amber if a pop-out is not
+  delivering frames, grey when stopped. Click it to open the window;
+  right-click for Start/Stop monitoring and **Quit**.
+* **Start monitoring when opened** — presses Start for you.
+* **Start with Windows, in the tray, monitoring** — opens GlassLinkXP hidden
+  in the tray at login, monitoring with the Run tab's settings. Turn it off
+  the same way, or from Task Manager's Startup tab. If you move your install
+  or switch config file, the tab says the entry is out of date and offers to
+  fix it.
+
+The same from a prompt: `glasslinkxp gui --tray`. Only one copy runs at a
+time; opening it again brings the running one to the front.
+
 ## Wiring a PilotsDeck button
 
 A StreamDeck profile using PilotsDeck composite action buttons is available 
@@ -141,6 +160,7 @@ shows that is missing; your additions survive updates.
 | Labels are garbage or empty | Almost always geometry. Open the Calibrate tab and check the boxes, or the Cells tab to see exactly what is being read. |
 | One cell is always wrong | A missing entry in `labels.txt`, or a label the sim draws on two lines (not supported -- see known limitations). |
 | The window says "this Python has no Tk support" | Re-run the installer; the command line still works without it. |
+| Opening GlassLinkXP does nothing, or says it is already running | It is already open, probably as an icon by the clock (check the `^` overflow). Only one copy runs at a time. |
 
 Run any command with `-v` for debug logging (per-cell raw OCR strings,
 confidences and match scores).

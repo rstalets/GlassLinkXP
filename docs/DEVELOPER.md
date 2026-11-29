@@ -24,11 +24,13 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                 the real documentation is. The user-facing doc is the
                 repository's root README, which is what they land on
   glasslinkxp/
-    main.py       CLI: run | gui | list-windows | manage-windows | calibrate
+    main.py       CLI: run | gui [--tray] | list-windows | manage-windows | calibrate
                        | dump-cells | dump-colors | bench | screen-template
                        | tune | synth | migrate-config
     gui/          the window: one tab per command, over the same CLI, plus the
-                  setup wizard bar (wizard.py) -- see docs/GUI.md
+                  setup wizard bar (wizard.py), and the tray icon, start at
+                  login and one-window-per-session (tray.py, autostart.py,
+                  instance.py) -- see docs/GUI.md
     capture.py    WGC backend (Windows) + PNG backend (offline dev/test)
     windowmgr.py  opens, sizes and places the PFD/MFD pop-outs
     command.py    fires X-Plane commands over the web API (the pop-out commands)
@@ -480,6 +482,29 @@ says:
   `config.toml` and read back the same values.
 * **Find windows** failed as it must on Linux, and the tab showed the command
   that failed and the daemon's own explanation of why.
+* **Running in the background**, as far as Linux can take it.
+  `python -m glasslinkxp.gui -c config.toml --tray` with the synthetic frames
+  as the frame source, launched from `/tmp`: the process changed to the
+  install folder (read from `/proc/<pid>/cwd`), there is no tray off Windows so
+  the window opened on the Run tab, and exactly one daemon started. A second
+  `--tray` launch exited 0 without a window and without a second daemon; a
+  by-hand `main gui` launch asked the first to come forward over the loopback
+  channel and exited 0 ("already open"). The Run tab's *In the background*
+  row was screenshotted at 1200x900 and at the 940x640 minimum, with a fake
+  registry holding a stale entry; the first layout tried left the log one
+  line tall at the minimum and was cut down to one row because of it. The
+  tray icon was drawn at 64 px and downscaled to 16 px and looked at; the "G"
+  was too thin at 16 px until it was stroked. Everything that reaches
+  Windows -- pystray's win32 backend, `winreg`, the named mutex -- is behind
+  an interface and was driven through a fake; see *Not verified here*.
+* **pystray, measured rather than read.** Under Xvfb with no tray manager,
+  pystray 0.19.5's X11 backend logs "Failed to dock icon" and then runs the
+  setup callback with the icon marked visible anyway, which is why the tray is
+  Windows-only. With no `DISPLAY` at all, `import pystray` raises
+  `Xlib.error.DisplayNameError`, not `ImportError`. Its real `MenuItem`
+  refuses a callback with a third (defaulted) parameter, which a test pins.
+  `main -c broken.toml gui` exits 1 or 2 with no window, which is why the
+  login entry runs `-m glasslinkxp.gui` instead.
 * The tests cover this without a display too: over 690 of them, most of which
   need Tk and skip themselves when there is no display. Several are there to
   stop the GUI drifting from the daemon -- every argv the GUI can build is
@@ -547,6 +572,39 @@ have **never been executed**:
   it without a console, `CREATE_NEW_PROCESS_GROUP` + `CTRL_BREAK_EVENT` as
   the way Stop reaches the daemon, and `os.startfile` behind the "Open
   folder" buttons have never run.
+* **Running in the background on Windows** -- none of it has run there:
+  * **pystray's win32 icon**: that it appears, that a left click opens the
+    window and a right click shows the menu, that the menu rebuilt from the
+    Tk thread (`Icon.menu = ...`, which creates an HMENU on that thread while
+    pystray's thread shows it) behaves, that the tooltip and colour follow the
+    Run tab, and that the balloon notifications show. pystray's own source
+    says its icon is re-added when Explorer restarts (`WM_TASKBARCREATED`) and
+    that `Shell_NotifyIcon` failures are silent -- read, not run. If the
+    shell is not up yet at login, the icon may be added late or not at all;
+    the window comes back after ten seconds without a ready signal, but a
+    ready signal with no visible icon cannot be detected.
+  * **The `winreg` Run entry**: writing, reading back and deleting it, and
+    that Windows runs it at login with the quoting `autostart.quote`
+    produces. The quoting is checked against Microsoft's documented examples
+    by a splitter written to the same rules, not by Windows itself.
+  * **That uv's venv has `Scripts\pythonw.exe`**, which the entry points at
+    (`glasslinkxp-gui.cmd` already assumes the same and falls back to
+    `python.exe`; the entry falls back the same way, which would show a
+    console at login).
+  * **The named mutex** (`CreateMutexW`, `Local\GlassLinkXP.gui`), and the
+    loopback listener under Windows Firewall -- loopback is not expected to
+    prompt, but that is not checked.
+  * **Focus.** Bringing the window forward from the tray or from a second
+    launch uses `deiconify`/`lift`/`focus_force`; Windows' foreground-lock
+    rules may leave it behind other windows, flashing on the taskbar.
+  * **Stop under `pythonw.exe`.** Not new, but it matters more now that the
+    daemon runs unattended: the GUI under `pythonw.exe` has no console, and
+    `GenerateConsoleCtrlEvent` -- what `CTRL_BREAK_EVENT` goes through --
+    reaches only processes sharing the caller's console, while the daemon is
+    started with `CREATE_NO_WINDOW` into a console of its own. Read from the
+    Win32 documentation, not measured: if it holds, Stop and Quit fall
+    through to `terminate()` after the four-second grace, and the daemon's
+    `finally` block does not run.
 * **That Tk is present in the venv the installer builds.** uv's
   python-build-standalone Windows builds do ship the tcl/tk files; this has
   not been confirmed on Windows here, so both the installer and

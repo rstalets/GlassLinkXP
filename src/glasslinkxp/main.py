@@ -725,7 +725,7 @@ def cmd_gui(args: argparse.Namespace, config: AppConfig) -> int:
     """
     from .gui import launch
 
-    return launch(getattr(args, "config", None))
+    return launch(getattr(args, "config", None), tray=bool(getattr(args, "tray", False)))
 
 
 def cmd_migrate_config(args: argparse.Namespace, config: AppConfig) -> int:
@@ -889,6 +889,11 @@ def build_parser() -> argparse.ArgumentParser:
     # that is not there: creating that file is one of the things it does. It
     # gets no more licence than that -- a file that exists and is broken is an
     # error for `gui` exactly as for the rest.
+    gui.add_argument(
+        "--tray", action="store_true",
+        help="start hidden in the notification area and start monitoring with the Run "
+             "tab's saved settings (Windows; elsewhere the window opens and monitors)",
+    )
     gui.set_defaults(func=cmd_gui, tolerate_missing_config=True)
 
     windows = sub.add_parser("list-windows", help="list top-level windows (Windows only)", parents=[common])

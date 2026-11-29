@@ -24,7 +24,7 @@ from dataclasses import replace
 
 from ..color import BACKGROUND_NAMES, BLACK
 from ..config import StripGeometry
-from . import checks, commands, configio, geometry, schema, wizard
+from . import autostart, checks, commands, configio, geometry, schema, wizard
 from .logparse import (
     classify,
     parse_calibration,
@@ -229,9 +229,12 @@ class RunTab(Tab):
         # disagree about one setting would be worse than none -- the same
         # reasoning as the two debug-output checkboxes below.
         self.publisher = app.publisher
-        self.hz = tk.StringVar(value="")
+        # The rate and the timings switch are the app's too, for the same
+        # reason, and because a daemon started from the tray or at login goes
+        # through this tab's start() and must use what the tab shows.
+        self.hz = app.run_hz
         self.once = tk.BooleanVar(value=False)
-        self.timing = tk.BooleanVar(value=False)
+        self.timing = app.run_timing
         self.state_text = tk.StringVar(value="Stopped")
         self._boards: dict[str, LabelBoard] = {}
         self._health: dict[str, bool] = {}
@@ -281,10 +284,116 @@ class RunTab(Tab):
         self.boards = ttk.Frame(self)
         self.boards.pack(fill="x")
 
-        self.output = OutputPane(self, height=13)
-        self.output.pack(fill="both", expand=True, pady=(10, 0))
+        self._build_background()
+
+        # Asks for fewer lines than it used to (13): it expands into whatever
+        # the window has, and a smaller request is what lets the section
+        # above fit at the window's minimum size without squeezing it out.
+        self.output = OutputPane(self, height=6)
+        self.output.pack(fill="both", expand=True, pady=(8, 0))
 
         app.on_config_changed(self.refresh)
+        app.on_config_changed(self.refresh_autostart)
+        self.refresh_autostart()
+
+    # -- running in the background -------------------------------------------
+
+    def _build_background(self) -> None:
+        """Closing to the tray, starting on open, and starting at login.
+
+        On this tab because all three are about when the daemon runs, which
+        is what this tab is for -- and Start, which every one of them ends up
+        pressing, is the button at the top of it.
+
+        One row, plus a line of notes only when there is something to say,
+        and kept that short on purpose: it is packed before the output pane,
+        and pack gives space in packing order, so every line here is a line
+        the log loses at the window's minimum size. A first version with a
+        row per checkbox and a permanent note left the log one line tall at
+        940x640 (seen under Xvfb).
+        """
+        frame = ttk.LabelFrame(self, text="In the background", padding=(8, 0, 8, 2))
+        frame.pack(fill="x", pady=(6, 0))
+        self.close_to_tray_box = ttk.Checkbutton(
+            frame, text="Close to the tray", variable=self.app.close_to_tray,
+            command=self._background_changed)
+        self.close_to_tray_box.grid(row=0, column=0, sticky="w")
+        self.start_on_open_box = ttk.Checkbutton(
+            frame, text="Start monitoring when opened", variable=self.app.start_on_open,
+            command=self._background_changed)
+        self.start_on_open_box.grid(row=0, column=1, sticky="w", padx=(16, 0))
+        #: Not a preference: whether this is ticked is read back from the
+        #: registry every time (see autostart.py), and this variable only
+        #: mirrors it.
+        self.autostart = tk.BooleanVar(value=False)
+        self.autostart_box = ttk.Checkbutton(
+            frame, text="Start with Windows, in the tray, monitoring", variable=self.autostart,
+            command=self._autostart_toggled)
+        self.autostart_box.grid(row=0, column=2, sticky="w", padx=(16, 0))
+        self.autostart_fix = ttk.Button(frame, text="Point it at this install",
+                                        command=self._autostart_fix)
+        self.autostart_note = ttk.Label(frame, text="", foreground=HELP_COLOR,
+                                        wraplength=880, justify="left")
+        if self.app.tray is None:
+            self.close_to_tray_box.configure(state="disabled")
+
+    def _background_changed(self) -> None:
+        # Saved at once rather than on close: a window that is closed to the
+        # tray and then ended by a Windows logoff never reaches on_close.
+        self.app.save_prefs()
+
+    def autostart_command(self) -> str:
+        """What we would register for this install and the open config file."""
+        return autostart.build_command(autostart.windowless_interpreter(),
+                                       self.app.config_argument())
+
+    def autostart_status(self) -> autostart.Status:
+        return autostart.status(self.app.registry, self.autostart_command())
+
+    def refresh_autostart(self) -> None:
+        current = self.autostart_status()
+        self.autostart.set(current.enabled)
+        self.autostart_box.configure(
+            state="disabled" if current.state == autostart.UNAVAILABLE else "normal")
+        notes = []
+        if current.state in (autostart.STALE, autostart.UNAVAILABLE):
+            # ON and OFF are what the tick says; only these need words.
+            notes.append(current.describe())
+        if self.app.tray is None:
+            notes.append("The tray icon is only used on Windows, so here closing the "
+                         "window always quits.")
+        self.autostart_note.configure(
+            text=" ".join(notes),
+            foreground=WARN_COLOR if current.state == autostart.STALE else HELP_COLOR)
+        if notes:
+            self.autostart_note.grid(row=1, column=0, columnspan=4, sticky="w")
+        else:
+            self.autostart_note.grid_remove()
+        if current.state == autostart.STALE:
+            self.autostart_fix.grid(row=0, column=3, sticky="w", padx=(12, 0))
+        else:
+            self.autostart_fix.grid_remove()
+
+    def _autostart_toggled(self) -> None:
+        registry = self.app.registry
+        if registry is None:
+            self.refresh_autostart()
+            return
+        try:
+            if self.autostart.get():
+                autostart.enable(registry, self.autostart_command())
+                self.app.set_status("GlassLinkXP will start in the notification area when you "
+                                    "log in.")
+            else:
+                autostart.disable(registry)
+                self.app.set_status("GlassLinkXP will no longer start when you log in.")
+        except OSError as exc:
+            self.app.set_status(f"Could not change the startup entry: {exc}", "error")
+        self.refresh_autostart()
+
+    def _autostart_fix(self) -> None:
+        self.autostart.set(True)
+        self._autostart_toggled()
 
     # -- boards --------------------------------------------------------------
 
@@ -322,6 +431,9 @@ class RunTab(Tab):
             # The daemon would refuse this config on startup anyway; saying so
             # here means the reason is on screen next to the settings that
             # caused it, rather than in a log the user has to go and find.
+            # Started from the tray or at login, that screen is hidden: bring
+            # it back first, or the dialog has nothing to sit on.
+            self.app.show_window()
             messagebox.showerror(
                 "GlassLinkXP",
                 f"The configuration will not load:\n\n{problem}\n\nFix it on the Settings tab.",
@@ -357,6 +469,7 @@ class RunTab(Tab):
         self.stop_button.configure(state="normal" if running else "disabled")
         self.state_text.set("Running" if running else "Stopped")
         self.state_label.configure(foreground="#14670f" if running else HELP_COLOR)
+        self.app.monitoring_changed(running)
 
     def on_event(self, event: Event) -> None:
         if isinstance(event, Started):
@@ -368,6 +481,7 @@ class RunTab(Tab):
             self.output.append(event.message, "error")
             self.app.set_status(event.message, "error")
             self._set_running(False)
+            self.app.monitoring_ended(None, event.message)
             return
         if isinstance(event, Finished):
             self.output.append(f"-- daemon stopped, exit code {event.returncode} --",
@@ -380,6 +494,7 @@ class RunTab(Tab):
                 else f"The daemon exited with code {event.returncode}. The output says why.",
                 "info" if event.returncode in (0, 130) else "error",
             )
+            self.app.monitoring_ended(event.returncode)
             return
         if not isinstance(event, Line):
             return
@@ -409,6 +524,9 @@ class RunTab(Tab):
         else:
             self.state_text.set("Running")
             self.state_label.configure(foreground="#14670f")
+        # The icon shows the same line this label does, so the tray and the
+        # tab cannot describe the daemon differently.
+        self.app.monitoring_changed(True, healthy=not starved, detail=self.state_text.get())
 
 
 # ---------------------------------------------------------------------------
