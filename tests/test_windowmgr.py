@@ -226,6 +226,37 @@ def test_a_command_that_opens_nothing_says_so():
     assert report.managed == frozenset()
 
 
+def test_without_waiting_the_command_is_fired_and_nothing_sleeps():
+    """While another display is being captured, a pass must not hold the loop.
+
+    The waiting daemon asks for this when a display is live: waiting up to
+    OPEN_TIMEOUT for the other's window ran on the capture loop and froze the
+    live display's labels for every retry. The command still goes out, and the
+    window is left for the monitor's next look to attach.
+    """
+    ops = FakeOps([main_window(), window(2, "G1000 PFD")])
+    commander = FakeCommander(ops)  # the window would appear later, or never
+    naps: list[float] = []
+    report = manage_windows(config(), ops=ops, commander=commander, sleep=naps.append,
+                            wait_for_open=False)
+
+    assert commander.fired == [POPOUT_COMMANDS["mfd"]]
+    assert naps == [], "not one sleep: the loop is not held"
+    outcomes = {o.key: o for o in report.outcomes}
+    assert outcomes["pfd"].action == "already"
+    assert outcomes["mfd"].action == "requested"
+    assert not outcomes["mfd"].ok, "requested is not on screen yet"
+    assert report.managed == frozenset({"pfd"})
+
+
+def test_by_default_a_pass_still_waits_for_the_window():
+    ops = FakeOps([main_window()])
+    commander = FakeCommander(ops)
+    naps: list[float] = []
+    manage_windows(config(), ops=ops, commander=commander, sleep=naps.append)
+    assert naps and sum(naps) == pytest.approx(2 * 5.0), "OPEN_TIMEOUT per missing display"
+
+
 # -- where things get put --------------------------------------------------
 
 

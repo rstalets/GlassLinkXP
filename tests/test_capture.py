@@ -187,3 +187,50 @@ def test_a_source_with_no_window_to_lose_never_reports_one_lost(frames_dir):
     from glasslinkxp import capture
 
     assert capture.window_lost(ImageCapture(frames_dir)) is False
+
+
+# -- an absent window is its own kind of failure ------------------------------
+
+
+def _windows(*titles):
+    from glasslinkxp.capture import WindowInfo
+
+    return [WindowInfo(hwnd=i + 1, title=t, class_name="X-System", width=1280,
+                       height=960, pid=1) for i, t in enumerate(titles)]
+
+
+def test_no_matching_window_raises_window_not_found(monkeypatch):
+    """The waiting daemon reads this one as "not popped out yet" and says so
+    at INFO; every other CaptureError is a warning with its reason. So it has
+    to be raised where the window is looked for, and still be a CaptureError
+    for everything that only knows about those."""
+    from glasslinkxp import capture
+    from glasslinkxp.capture import CaptureError, WindowNotFound, find_window
+
+    monkeypatch.setattr(capture, "list_windows", lambda: _windows("X-System", "Notepad"))
+    with pytest.raises(WindowNotFound) as raised:
+        find_window("G1000 PFD")
+    assert isinstance(raised.value, CaptureError)
+    assert "list-windows" in str(raised.value)
+
+
+def test_a_matching_window_is_found_case_insensitively(monkeypatch):
+    from glasslinkxp import capture
+    from glasslinkxp.capture import find_window
+
+    monkeypatch.setattr(capture, "list_windows", lambda: _windows("X-System", "G1000 PFD"))
+    assert find_window("g1000 pfd").title == "G1000 PFD"
+
+
+def test_a_desktop_that_cannot_be_listed_is_not_a_missing_window(monkeypatch):
+    """Not being able to look is not the same as looking and finding nothing."""
+    from glasslinkxp import capture
+    from glasslinkxp.capture import CaptureError, WindowNotFound, find_window
+
+    def refuse():
+        raise CaptureError("EnumWindows failed")
+
+    monkeypatch.setattr(capture, "list_windows", refuse)
+    with pytest.raises(CaptureError) as raised:
+        find_window("G1000 PFD")
+    assert not isinstance(raised.value, WindowNotFound)

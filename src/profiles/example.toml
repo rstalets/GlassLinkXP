@@ -22,8 +22,9 @@
 #      screen-template --display mfd --name mfd-main` prints a block from
 #      whatever is on screen right now.
 #   4. Check it:  glasslinkxp profiles --icao E55P --acf Phenom300.acf
-#   5. Reload the aircraft in X-Plane (or restart GlassLinkXP). Profiles are
-#      re-read each time the aircraft changes.
+#   5. Save it. While GlassLinkXP runs it checks this folder every few
+#      seconds and applies a new, edited or deleted profile to the aircraft
+#      already loaded -- no need to reload the aircraft or restart anything.
 #
 # Optionally, where this aircraft draws its NAV and COM frequency boxes, in
 # exactly config.toml's [radios] format (see config.example.toml). A profile

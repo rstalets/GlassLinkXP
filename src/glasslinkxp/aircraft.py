@@ -12,7 +12,8 @@ Two parts, kept apart so each is tested without the other:
 
 :class:`ProfileTracker`
     Polls the reader every :data:`IDENTITY_INTERVAL` while X-Plane is up, and
-    on a change re-reads the profile folder, picks a profile
+    on a change -- of the aircraft, or of the files in the profile folder or
+    the default pages file -- re-reads the profile folder, picks a profile
     (``profiles.select``), and hands the pages it selects to every display
     pipeline -- which drops its change-gating cache as it takes them, because
     the cache holds results *after* page lookup and the old aircraft's
@@ -23,7 +24,11 @@ Two parts, kept apart so each is tested without the other:
 Both run on the capture loop, so both are built to be cheap and to give up
 fast: a short timeout, nothing at all while the monitor says X-Plane is not
 there, and a poll that failed backs off rather than stalling the loop every
-few seconds against a sim that is not answering.
+few seconds against a sim that is not answering. The backoff is dropped when
+the monitor reports X-Plane appearing or a pop-out being captured
+(:meth:`ProfileTracker.wake`): X-Plane's window is up long before its web
+server answers, and without that a profile could be read a minute late, with
+the pop-outs meanwhile read on the default pages.
 
 The lines logged on a change are the module-level format constants below.
 They are a contract: ``gui/logparse.parse_profile_line`` reads them, and its
@@ -306,6 +311,9 @@ class ProfileTracker:
         self._selection: Selection | None = None
         self._default: list[Screen] | None = None
         self._reported: frozenset[tuple[str, str]] = frozenset()
+        #: What the profile folder and the default pages looked like when
+        #: they were last read (see :meth:`_files`).
+        self._files_seen: tuple | None = None
 
     @property
     def selection(self) -> Selection | None:
@@ -331,8 +339,55 @@ class ProfileTracker:
             LOG.warning("skipping a profile that does not load: %s", reason)
         self._reported = errors
 
+    def _files(self) -> tuple:
+        """A cheap fingerprint of everything :meth:`apply` reads from disk.
+
+        The name, modification time and size of every ``*.toml`` in the
+        profile folder, and the same for the default pages file: one directory
+        listing and a few ``stat`` calls, nothing parsed. Taken on every
+        identity read, so a profile saved -- created, edited, renamed or
+        deleted -- is picked up within one :data:`IDENTITY_INTERVAL` for the
+        aircraft already loaded, rather than at the next aircraft change.
+        """
+        entries: list[tuple[str, int, int]] = []
+        try:
+            for path in self._profiles_dir.glob("*.toml"):
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue  # deleted between the listing and here
+                entries.append((path.name, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            pass  # no folder, or not readable: load_profiles says so itself
+        screens: tuple[int, int] | None = None
+        if self._screens_file:
+            try:
+                stat = Path(self._screens_file).stat()
+                screens = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pass
+        return tuple(sorted(entries)), screens
+
+    def wake(self) -> None:
+        """Read the identity at the next poll, and forget any backoff.
+
+        The monitor calls this when X-Plane appears and when a display moves
+        to capturing -- the moments the aircraft starts to matter. Without
+        it, reads that failed while X-Plane was still starting (its window is
+        on the desktop well before its web server answers) would have backed
+        off to a minute, and the pop-outs captured meanwhile would be read on
+        the default pages until the next retry came round.
+        """
+        self._next = 0.0
+        self._wait = self._interval
+
     def poll(self, xplane_up: bool = True) -> None:
-        """Read the identity if it is due, and switch pages if it changed."""
+        """Read the identity if it is due, and switch pages if it changed.
+
+        Also switches -- to the same aircraft's possibly different pages --
+        when the profile folder or the default pages file changed on disk
+        since they were last read.
+        """
         if self._reader is None or not xplane_up:
             return
         now = self._clock()
@@ -354,6 +409,9 @@ class ProfileTracker:
             identity = None
         if identity != self._identity or self._selection is None:
             self.apply(identity)
+        elif self._files() != self._files_seen:
+            LOG.info("aircraft profiles changed on disk; selecting again")
+            self.apply(identity)
 
     def forget(self) -> None:
         """X-Plane has gone: forget its session, and go back to the default pages."""
@@ -369,9 +427,14 @@ class ProfileTracker:
         """Select a profile for ``identity`` and put every pipeline on its pages.
 
         The folder and the default pages are re-read every time, which is a
-        handful of small files once per aircraft change -- so an edited
-        profile takes effect on the next aircraft load, without a restart.
+        handful of small files. :meth:`poll` calls this when the aircraft
+        changes and when those files change, so a saved profile takes effect
+        within one identity read, without reloading the aircraft or
+        restarting anything.
         """
+        # Before reading, so a save that lands while this runs is a change
+        # the next poll still sees.
+        self._files_seen = self._files()
         found = load_profiles(self._profiles_dir, self._displays)
         self._report(found)
         try:

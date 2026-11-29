@@ -34,7 +34,7 @@ flowchart TD
 
     READY --> LOOP{{"Every 1 / loop_hz seconds"}}
     LOOP --> POLL["Bring each display's state up to date:<br/>drop a capture whose window closed,<br/>look for X-Plane and waiting windows when due<br/>see Waiting for X-Plane below"]
-    POLL --> ACFT["Read the aircraft when due, every 5 s while X-Plane is up;<br/>a different aircraft swaps every display's pages<br/>see Per-aircraft profiles below"]
+    POLL --> ACFT["Read the aircraft when due: every 5 s while X-Plane is up,<br/>and at once when X-Plane appears or a pop-out is captured;<br/>a different aircraft, or a saved profile, swaps every display's pages<br/>see Per-aircraft profiles below"]
     ACFT --> GRAB[Grab a frame per capturing display]
     GRAB --> GOT{"Did a frame arrive?"}
     GOT -->|yes| PROC["Process the frame<br/>see below"]
@@ -46,6 +46,8 @@ flowchart TD
     DIFF -->|yes| SEND["Publish what changed"]
     SEND --> SLEEP[Sleep the rest of the cycle]
     SLEEP --> LOOP
+    LOOP -.->|"anything in a cycle raises"| GUARD["Skip the cycle and carry on: the first failure<br/>logged in full, then a count at most every 5 min<br/>--once: the run fails instead"]
+    GUARD --> SLEEP
 
     LOOP -->|"stdin closed (--stop-on-eof),<br/>SIGINT, SIGTERM, SIGBREAK"| STOP([Close socket, Tesseract, captures])
 ```
@@ -80,18 +82,26 @@ flowchart TD
     DUE -->|yes| XP{"X-Plane on the desktop?<br/>an X-System window, or a pop-out title"}
     XP -->|no| NOXP["waiting for X-Plane, once<br/>and if a sim was there, the publisher<br/>forgets that session's dataref ids,<br/>and the pages go back to the default"]
     NOXP --> OUT
-    XP -->|yes| FOUND["X-Plane found, once per session"]
+    XP -->|yes| FOUND["X-Plane found, once per session<br/>the aircraft is read now"]
     FOUND --> MDUE{"window_management on,<br/>and a pass due?"}
-    MDUE -->|yes| MANAGE["One management pass<br/>see below"]
+    MDUE -->|yes| LIVE{"Is any display<br/>capturing already?"}
+    LIVE -->|no| MANAGE["One management pass,<br/>waiting up to 5 s for each window it opens<br/>see below"]
+    LIVE -->|yes| NOWAIT["One management pass that fires the<br/>pop-out commands and does not wait,<br/>so the live display keeps updating;<br/>look every 0.25 s for the next 5 s"]
     MDUE -->|no| EACH
-    MANAGE --> EACH{{"For each waiting display"}}
-    EACH --> TRY{"Can a capture be built<br/>on its window?"}
-    TRY -->|yes| CAP["pfd capturing"]
-    TRY -->|no| MISS["mfd window not found, waiting<br/>once per wait"]
-    CAP --> BACK{"Did a pass run and still<br/>leave a display waiting?"}
+    MANAGE --> EACH
+    NOWAIT --> EACH
+    EACH{{"For each waiting display"}} --> TRY{"Can a capture be built<br/>on its window?"}
+    TRY -->|yes| CAP["pfd capturing<br/>the aircraft is read now"]
+    TRY -->|"no window matches"| MISS["mfd window not found, waiting<br/>INFO, once per wait"]
+    TRY -->|"it failed some other way"| UNCAP["mfd window cannot be captured,<br/>waiting: the reason<br/>WARNING, once per wait"]
+    CAP --> BACK{"Did a pass run in this look?"}
     MISS --> BACK
-    BACK -->|yes| LATER["Next pass in 5 s, then 10, 20,<br/>then every 30 s"]
-    BACK -->|no| OUT
+    UNCAP --> BACK
+    BACK -->|"yes, and a display<br/>is still waiting"| LATER["Next pass in 5 s, then 10, 20,<br/>then every 30 s"]
+    BACK -->|"yes, and all captured"| OUT
+    BACK -->|"no, but a display<br/>was just captured"| SIZE["One routine pass, to size and place<br/>a window that appeared between passes"]
+    BACK -->|"no, nothing new"| OUT
+    SIZE --> OUT
     LATER --> OUT
 ```
 
@@ -118,15 +128,40 @@ no X-System window is open. "Is X-Plane there" has one answer,
 `windowmgr.xplane_running`, used by both.
 
 **Management backs off; looking does not.** X-Plane up with no pop-out is
-normal: the main menu, a loading screen, an aircraft with no G1000. Each pass
-fires the pop-out commands and waits up to five seconds per missing display for
-a window, during which the loop is held -- a PFD already captured stops
-updating while it waits. So passes that leave a display waiting come further
-apart, up to every 30 s, and a failure repeated word for word is logged at
-DEBUG rather than as a warning each time. A new reason to look -- X-Plane
-appearing, a window closing -- starts again from five seconds. These numbers
-are judgement, not measurement: nothing here has watched what a pop-out
-command does to a sim sitting in its menu.
+normal: the main menu, a loading screen, an aircraft with no G1000. So passes
+that leave a display waiting come further apart, up to every 30 s, and a
+failure repeated word for word is logged at DEBUG rather than as a warning
+each time. A new reason to look -- X-Plane appearing, a window closing --
+starts again from five seconds. These numbers are judgement, not measurement:
+nothing here has watched what a pop-out command does to a sim sitting in its
+menu.
+
+**A pass never freezes a live display.** A pass that opens a window waits up
+to five seconds for it, and that wait runs on the capture loop. With nothing
+captured that costs nothing -- there are no labels to hold up -- and the pass
+made as X-Plane appears still waits, so it can size what it opened. But once
+one display is captured, a retry for the other used to hold the live one's
+labels and radio rows for the whole wait, every retry, for the session: an
+MFD whose `window_title` never matches stalled the PFD five seconds in every
+thirty. So while anything is captured a pass fires its commands and moves on
+(`windowmgr.manage_windows(wait_for_open=False)`, reported as `requested`),
+and the monitor looks every 0.25 s for the next five seconds instead -- the
+wait's own poll and bound, without the blocking.
+
+**A window that turns up between passes is still sized.** Passes run on
+their own schedule, and once every display is captured nothing runs one. So a
+pop-out that appeared by itself -- popped out by hand, or requested by a pass
+that did not wait for it -- used to be captured as it lay and never sized or
+placed. Now a display that is captured in a look that made no pass gets one
+routine pass of its own; a pass is idempotent and its "already" lines go to
+DEBUG, so over windows that are right it costs one enumeration.
+
+**Capturing tells the aircraft reader to look.** The identity read backs off
+while X-Plane is not answering, and X-Plane's window is on the desktop well
+before its web server answers -- measured by the reviewer at 40 s on one
+start, with the profile then applied at 75 s. So X-Plane appearing and a
+display being captured each drop that backoff (`ProfileTracker.wake`), and
+the pages are chosen before the first frame is read.
 
 **A new X-Plane session is a new set of datarefs.** Dataref ids are scoped to
 a session, and the plugin's datarefs start empty in each. The daemon stops
@@ -137,10 +172,13 @@ changed. When a look finds X-Plane gone, the publisher is told to forget the
 session (ids, what it last wrote, the API version, the websocket), and the
 next publish resolves afresh.
 
-**What waiting cannot fix still fails.** Every capture error while waiting
-means "not there yet", which is wrong for a machine that will never capture --
-not Windows, or no `windows-capture` package. Those are checked once, before
-the loop, and end the run with their own message.
+**What waiting cannot fix still fails.** A machine that will never capture
+-- not Windows, or no `windows-capture` package -- is checked once, before the
+loop, and ends the run with its own message. While waiting, only a window
+that is not there (`capture.WindowNotFound`) reads as "not found"; any other
+failure to build a capture keeps the display waiting but is a warning with
+its reason, once per wait, so a window the capture library refuses does not
+pass for one that was never popped out.
 
 **`--image` and `--once` do not wait.** A PNG has no window to wait for, and a
 single pass that waited would not be a single pass; both open everything up
@@ -167,10 +205,12 @@ flowchart TD
     DUE([Every cycle, after the capture states]) --> UP{"X-Plane up, per the monitor,<br/>and a read due?"}
     UP -->|no| SKIP([Carry on, pages unchanged])
     UP -->|yes| READ["GET acf_ICAO and glasslinkxp/aircraft/acf<br/>REST, 0.5 s timeout"]
-    READ -->|"no answer"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60"]
+    READ -->|"no answer"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60;<br/>at once when X-Plane appears or a pop-out is captured"]
     BACK --> SKIP
     READ -->|answered| SAME{"The same aircraft<br/>as last time?"}
-    SAME -->|yes| SKIP
+    SAME -->|yes| FILES{"Profile files and the default pages<br/>unchanged on disk?<br/>names, sizes and times only"}
+    FILES -->|yes| SKIP
+    FILES -->|"no: a profile was saved"| LOAD
     SAME -->|no| LOAD["Re-read the profiles folder<br/>and the default pages"]
     LOAD --> RANK{"Which enabled profiles match?<br/>acf substring outranks icao exact"}
     RANK -->|"one, at the best rank"| PAGES["Its pages, replacing the default,<br/>or added to it with include_default_screens"]
@@ -220,12 +260,20 @@ therefore resets the gate as it takes the pages, and `tests/test_aircraft.py`
 shows both halves on a synthetic frame: SYSTEM with the reset, ENGINE without
 it. It costs one full read of each strip per aircraft change.
 
-**Re-read on a change, not watched.** The folder and the default pages are
-read again whenever the aircraft changes -- a handful of small files, once per
-aircraft load -- so an edited profile takes effect the next time an aircraft
-loads, or when GlassLinkXP is restarted. Nothing watches the files: editing a
-profile mid-flight changes nothing until then. A file that does not load is
-reported, once, and skipped; the other profiles still load.
+**Re-read on a change, checked on every read.** The folder and the default
+pages are read again whenever the aircraft changes, and also whenever they
+have changed on disk: each identity read also lists the folder and compares
+the names, sizes and modification times of its `*.toml` files and of the
+default pages file with what was last read -- a listing and a few `stat`
+calls, nothing parsed. So a profile saved, created, renamed or deleted takes
+effect within one identity read (about five seconds) for the aircraft already
+loaded. It used to wait for the next aircraft change, which made "save it"
+do nothing at all for the aircraft being flown. There is no file watcher: the
+read that was happening anyway is the trigger, so nothing new runs and
+nothing happens while X-Plane is not up. A file that does not load is
+reported, once, and skipped; the other profiles still load. Re-applying the
+same aircraft's pages resets the change gate like any switch, which costs one
+full read of each strip.
 
 **Cheap, and never in the way.** Two small GETs every five seconds while the
 sim is up, each allowed half a second at most whatever `publish.timeout`
@@ -233,7 +281,10 @@ says, and nothing at all while the monitor says X-Plane is not there -- a
 daemon started before the sim does not knock on a port nobody is listening
 on. A read that fails keeps the pages already in use (flipping to the default
 and back would cost two cache resets and say nothing about the aircraft) and
-backs off to once a minute. Both intervals are judgement, not measurement. An
+backs off to once a minute -- until the monitor reports X-Plane appearing or a
+pop-out being captured, which makes the next read immediate (see *Capturing
+tells the aircraft reader to look*). Both intervals are judgement, not
+measurement. An
 `--image` run has no aircraft and keeps the default pages throughout.
 
 **Radio boxes go with the pages.** A profile's `[radios]` -- where the
@@ -257,10 +308,13 @@ says so. Adding one is a name in `profiles.SECTIONS` and a field on
 
 On unless you turn it off. A pass runs when X-Plane appears on the desktop
 (for `--once`, before the sources are opened), another whenever a capture
-reports that its window has closed, and -- while X-Plane is up with a pop-out
-still missing -- again on the backing-off schedule above. It is idempotent:
-over a pair of windows that are already right it enumerates the desktop once
-and touches nothing.
+reports that its window has closed, another when a display is captured in a
+look that made no pass (a window that appeared on its own, so it gets sized
+too), and -- while X-Plane is up with a pop-out still missing -- again on the
+backing-off schedule above. It is idempotent: over a pair of windows that are
+already right it enumerates the desktop once and touches nothing. While some
+display is already being captured, a pass does not wait for the windows it
+opens (see *A pass never freezes a live display*).
 
 ```mermaid
 flowchart TD
@@ -273,7 +327,9 @@ flowchart TD
     EACH --> FOUND{"A window whose title<br/>contains window_title?"}
     FOUND -->|yes| SIZE
     FOUND -->|no| FIRE["POST the pop-out command<br/>sim/GPS/g1000n1_popout, g1000n3_popout"]
-    FIRE --> POLL{"Did the window appear<br/>within 5 s?"}
+    FIRE --> WAITQ{"wait_for_open?<br/>false while another display<br/>is being captured"}
+    WAITQ -->|no| REQ(["requested: fired, not waited for;<br/>the monitor attaches it and<br/>a later pass sizes it"])
+    WAITQ -->|yes| POLL{"Did the window appear<br/>within 5 s?"}
     POLL -->|no| MISSING(["missing: the command was taken<br/>but the title does not match"])
     POLL -->|yes| RELIST["Re-read the window list, so the<br/>next display sees what just opened"]
     RELIST --> SIZE
@@ -328,8 +384,10 @@ quietly ignored rather than one that does what it says.
 
 **A closed window is a signal, not something to poll for.** Windows Graphics
 Capture calls `on_closed` when the window it was capturing goes away, so the
-daemon reopens the pop-out on the next cycle -- within about 36 ms at 28 Hz --
-rather than on a timer. Nothing reconnects: a WGC session does not outlive its
+daemon notices on the next cycle -- within about 36 ms at 28 Hz -- and fires
+the pop-out command then, rather than on a timer. With the other display
+still captured it does not wait for the window, so the new one is attached at
+the next quick look, a quarter of a second later, and sized by its own pass. Nothing reconnects: a WGC session does not outlive its
 window, so the source is replaced rather than repaired. The intervals involved
 only pace what happens when the window does *not* come back -- the two-second
 look, and the backing-off management pass -- so that a sim which has shut down
@@ -592,7 +650,8 @@ without `-v`:
 | `waiting for X-Plane` | no X-Plane window on the desktop. Normal for a daemon started first; it looks again every 2 s. Logged again each time the sim goes away. |
 | `X-Plane found` | X-Plane has appeared. Window management, if on, runs now. |
 | `<display> capturing` | a capture is attached to that display's window; labels follow. |
-| `<display> window not found, waiting` | X-Plane is up but that window is not -- not popped out yet, or `window_title` does not match it. `-v` shows why on each look. |
+| `<display> window not found, waiting` | X-Plane is up but no window title matches that display's -- not popped out yet, or `window_title` does not match it. |
+| `<display> window cannot be captured, waiting: <reason>` | a WARNING: a window may well be there, but building a capture on it failed for the reason given. It keeps trying, and says this once per wait. |
 | `<display> window lost, waiting` | the window closed under its capture. With window management on it is reopened straight away. |
 
 The wording is a contract: the format strings are constants in `monitor.py`,
@@ -611,9 +670,20 @@ and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
 | `caught signal N, shutting down` | Ctrl-C, SIGTERM, or the GUI's fallback CTRL_BREAK_EVENT (SIGBREAK). |
 | `stopped: publisher, OCR and capture closed` | the run's `finally` finished -- after a stop, after `--once`, or after an error. A log that ends without it was cut off: killed, not stopped. |
 
+A cycle that raises does not end a long-running `run`:
+
+| line | what it means |
+| --- | --- |
+| `a cycle failed and was skipped; carrying on with the next one ...` | a WARNING with the traceback: something no stage anticipated went wrong in one cycle. The next cycle runs as normal. |
+| `N cycle(s) failed and were skipped since the last report; the latest` | the same failure kept happening: at most one of these every 5 minutes, with the latest traceback, and once more when the run ends if any are uncounted. |
+
+Under `--once` there is no next cycle, so the failure ends the run with a
+non-zero exit code instead.
+
 ### Which aircraft, and which pages
 
-Also at INFO, once at startup and then once per aircraft change:
+Also at INFO, once at startup and then once per aircraft change, or when a
+saved profile changes which pages apply:
 
 ```
 20:26:11 INFO    glasslinkxp.aircraft: 1 aircraft profile(s) in C:\Users\me\AppData\Roaming\GlassLinkXP\profiles
@@ -631,6 +701,7 @@ Also at INFO, once at startup and then once per aircraft change:
 | `aircraft unknown, using the default pages` | X-Plane has gone, or reported no aircraft yet. |
 | `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once. |
 | `skipping a profile that does not load: ...` | a WARNING naming the file and the problem; the other profiles still load. |
+| `aircraft profiles changed on disk; selecting again` | a profile, or the default pages file, was saved, created or deleted; the profile line that follows says what applies now. |
 
 `glasslinkxp profiles --icao <code> --acf <name>` prints the same line for an
 aircraft of your choosing, and `--live` for the one X-Plane has loaded. The

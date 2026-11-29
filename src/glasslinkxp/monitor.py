@@ -15,7 +15,9 @@ them:
     X-Plane is up at all; when it is, window management runs (if it is on)
     and a source is built for each waiting display whose window is there.
     A display that cannot be captured yet stays waiting; the others do not
-    wait for it.
+    wait for it. A window that turns up between management passes -- popped
+    out by hand, or by a pass that did not wait for it -- gets a pass of its
+    own as it is attached, so it is sized and placed like any other.
 
 ``capturing``
     A live source. The capture backend reports its window closing (WGC's
@@ -45,7 +47,8 @@ import logging
 import time
 from typing import Callable, Iterable
 
-from .capture import CaptureError, FrameSource, window_lost
+from .capture import CaptureError, FrameSource, WindowNotFound, window_lost
+from .windowmgr import OPEN_POLL, OPEN_TIMEOUT
 
 LOG = logging.getLogger(__name__)
 
@@ -58,8 +61,9 @@ PROBE_INTERVAL = 2.0
 
 #: How long after a management pass that left a display without a window to
 #: run another, doubling each time up to :data:`MANAGE_RETRY_MAX`. A pass fires
-#: pop-out commands and then waits up to ``windowmgr.OPEN_TIMEOUT`` per missing
-#: display, so it is not free -- and "X-Plane is up but there is no pop-out" is
+#: pop-out commands and, while nothing is captured, then waits up to
+#: ``windowmgr.OPEN_TIMEOUT`` per missing display, so it is not free -- and
+#: "X-Plane is up but there is no pop-out" is
 #: the normal state of a sim sitting in its main menu, or flying an aircraft
 #: that has no G1000. Backing off keeps that from costing a command and a
 #: stalled loop every few seconds for the whole session; the cap keeps a G1000
@@ -68,6 +72,15 @@ PROBE_INTERVAL = 2.0
 #: -- X-Plane appearing, a window closing -- starts again from the bottom.
 MANAGE_RETRY_INTERVAL = 5.0
 MANAGE_RETRY_MAX = 30.0
+
+# While a display is being captured, a management pass fires pop-out commands
+# without waiting for the windows (``windowmgr.manage_windows(...,
+# wait_for_open=False)``): the wait runs on the capture loop, and it would
+# freeze the live display for up to ``OPEN_TIMEOUT`` per missing window, every
+# retry, for as long as that window never matches. Instead the looking speeds
+# up to ``OPEN_POLL`` for ``OPEN_TIMEOUT`` after such a pass -- the same poll
+# and the same bound as the wait it replaces, without blocking -- and the
+# window is attached, and then sized by a pass of its own, when it appears.
 
 # -- the lines a transition logs ---------------------------------------------
 #
@@ -83,22 +96,34 @@ XPLANE_FOUND = "X-Plane found"
 CAPTURING = "%s capturing"
 #: A display's window closed under its capture. ``%s`` is the display key.
 WINDOW_LOST = "%s window lost, waiting"
-#: X-Plane is up but a display's window could not be captured. Logged once per
-#: wait, not once per look. ``%s`` is the display key.
+#: X-Plane is up but no window matches a display's ``window_title``. Logged
+#: once per wait, not once per look. ``%s`` is the display key.
 WINDOW_MISSING = "%s window not found, waiting"
+#: X-Plane is up and building a capture failed for some other reason than the
+#: window being absent -- the capture library refusing a window that is there,
+#: say. A WARNING, once per wait. The first ``%s`` is the display key, the
+#: second the reason.
+WINDOW_UNCAPTURABLE = "%s window cannot be captured, waiting: %s"
 
 
 class CaptureMonitor:
     """One small state machine per display: waiting, or capturing.
 
-    ``open_source(display)`` builds a source or raises :class:`CaptureError`
-    when the window is not there; None means sources are never (re)built,
-    which is what an ``--image`` run wants. ``xplane_running()`` answers
-    whether there is a sim to wait for at all. ``manage(routine)`` runs one
-    window-management pass -- ``routine`` is False only for the pass made
-    because X-Plane has just appeared, which is the one worth reporting in
-    full. ``on_xplane_lost()`` is told when a sim that was there has gone, so
-    whatever it learned about that session (dataref ids) can be forgotten.
+    ``open_source(display)`` builds a source, or raises
+    :class:`~glasslinkxp.capture.WindowNotFound` when the window is not there
+    and any other :class:`CaptureError` when it could not be captured for
+    another reason; None means sources are never (re)built, which is what an
+    ``--image`` run wants. ``xplane_running()`` answers whether there is a sim
+    to wait for at all. ``manage(routine, wait)`` runs one window-management
+    pass -- ``routine`` is False only for the pass made because X-Plane has
+    just appeared, which is the one worth reporting in full, and ``wait`` is
+    False while some display is being captured, so the pass does not hold the
+    loop waiting for a pop-out to appear. ``on_xplane_lost()`` is told when a
+    sim that was there has gone, so whatever it learned about that session
+    (dataref ids) can be forgotten. ``on_attached()`` is told when X-Plane
+    appears and when a display moves to capturing, so whatever paces its own
+    reads of the sim -- the aircraft identity -- can stop backing off and look
+    now, while it matters most.
 
     ``sources`` are displays already being captured, for a run that opened
     them itself before starting -- ``--image`` and ``--once`` do.
@@ -109,8 +134,9 @@ class CaptureMonitor:
         displays: Iterable,
         open_source: Callable[[object], FrameSource] | None,
         xplane_running: Callable[[], bool] | None = None,
-        manage: Callable[[bool], None] | None = None,
+        manage: Callable[[bool, bool], None] | None = None,
         on_xplane_lost: Callable[[], None] | None = None,
+        on_attached: Callable[[], None] | None = None,
         sources: dict[str, FrameSource] | None = None,
         clock: Callable[[], float] = time.monotonic,
         probe_interval: float | None = None,
@@ -120,17 +146,22 @@ class CaptureMonitor:
         self._xplane_running = xplane_running
         self._manage = manage
         self._on_xplane_lost = on_xplane_lost
+        self._on_attached = on_attached
         self._clock = clock
         self._probe_interval = PROBE_INTERVAL if probe_interval is None else probe_interval
         self._sources: dict[str, FrameSource] = dict(sources or {})
-        #: Displays whose current wait has already been announced, so a
-        #: display that stays missing says so once rather than every probe.
-        self._announced: set[str] = set()
+        #: Per display, which kinds of wait ("missing", "error") its current
+        #: wait has already announced, so a display that stays missing says so
+        #: once rather than every probe.
+        self._announced: dict[str, set[str]] = {}
         #: None until the first look; then whether X-Plane was there.
         self._xplane: bool | None = True if self._sources else None
         self._next_probe = 0.0
         self._next_manage = 0.0
         self._manage_wait = MANAGE_RETRY_INTERVAL
+        #: Until when looks come every OPEN_POLL rather than every probe
+        #: interval: after a pass that fired a command and did not wait.
+        self._quick_until = 0.0
 
     # -- reading ------------------------------------------------------------
 
@@ -168,7 +199,8 @@ class CaptureMonitor:
             if source is None or not window_lost(source):
                 continue
             self._drop(display.key)
-            self._announced.add(display.key)
+            # Lost says it; "not found" on the next look would repeat it.
+            self._announced[display.key] = {"missing"}
             LOG.info(WINDOW_LOST, display.key)
             # A signal, not a guess: act on it now rather than at the next
             # probe, and give management a fresh start at it.
@@ -180,7 +212,11 @@ class CaptureMonitor:
                 and len(self._sources) < len(self._displays)
                 and now >= self._next_probe):
             self._attach(now)
-            self._next_probe = self._clock() + self._probe_interval
+            after = self._clock()
+            interval = self._probe_interval
+            if after < self._quick_until:
+                interval = min(interval, OPEN_POLL)
+            self._next_probe = after + interval
         return dict(self._sources)
 
     def close(self) -> None:
@@ -219,6 +255,7 @@ class CaptureMonitor:
                 # A sim that comes back is a new session: each display's wait
                 # in it is worth announcing again.
                 self._announced.clear()
+                self._quick_until = 0.0
             return
 
         arrived = self._xplane is not True
@@ -232,23 +269,30 @@ class CaptureMonitor:
         if self._manage is not None and now >= self._next_manage:
             # Before the sources: a pop-out that has to be opened has to be
             # opened before anything can be built on it.
-            self._manage(not arrived)
+            self._run_pass(routine=not arrived)
             managed = True
 
+        attached = False
         for display in self._displays:
             if display.key in self._sources:
                 continue
             try:
                 source = self._open_source(display)  # type: ignore[misc]
-            except CaptureError as exc:
+            except WindowNotFound as exc:
                 LOG.debug("%s cannot be captured yet: %s", display.key, exc)
-                if display.key not in self._announced:
-                    self._announced.add(display.key)
+                if self._announce(display.key, "missing"):
                     LOG.info(WINDOW_MISSING, display.key)
                 continue
+            except CaptureError as exc:
+                if self._announce(display.key, "error"):
+                    LOG.warning(WINDOW_UNCAPTURABLE, display.key, exc)
+                else:
+                    LOG.debug("%s cannot be captured yet: %s", display.key, exc)
+                continue
             self._sources[display.key] = source
-            self._announced.discard(display.key)
+            self._announced.pop(display.key, None)
             LOG.info(CAPTURING, display.key)
+            attached = True
 
         if managed:
             if len(self._sources) < len(self._displays):
@@ -257,3 +301,31 @@ class CaptureMonitor:
                 self._manage_wait = min(self._manage_wait * 2, MANAGE_RETRY_MAX)
             else:
                 self._manage_wait = MANAGE_RETRY_INTERVAL
+        elif attached and self._manage is not None:
+            # A window that appeared between passes -- popped out by hand, or
+            # requested by a pass that did not wait for it -- would otherwise
+            # be captured as it lies and never sized or placed: passes run on
+            # their own schedule, and once every display is capturing nothing
+            # comes back here to run one. A pass is idempotent, and its
+            # "already" outcomes go to DEBUG as routine, so one now costs a
+            # desktop enumeration over windows that are already right. It
+            # leaves the retry schedule alone: it was not a retry.
+            self._run_pass(routine=True)
+
+        if (arrived or attached) and self._on_attached is not None:
+            self._on_attached()
+
+    def _run_pass(self, routine: bool) -> None:
+        """One management pass; it waits for windows only if nothing is live."""
+        wait = not self._sources
+        self._manage(routine, wait)  # type: ignore[misc]
+        if not wait:
+            self._quick_until = self._clock() + OPEN_TIMEOUT
+
+    def _announce(self, key: str, kind: str) -> bool:
+        """Whether this kind of wait is news for ``key`` -- and note that it was."""
+        seen = self._announced.setdefault(key, set())
+        if kind in seen:
+            return False
+        seen.add(kind)
+        return True

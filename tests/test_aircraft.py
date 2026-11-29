@@ -354,6 +354,103 @@ def test_an_edited_profile_takes_effect_on_the_next_aircraft_change(setup):
     assert pipelines[0].labels == [{1: "SYSTEMS"}]
 
 
+def _touch_later(path, seconds=10):
+    """Move a file's mtime on, so a test does not depend on the clock's grain."""
+    import os
+
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + seconds * 1_000_000_000))
+
+
+def test_an_edited_profile_takes_effect_for_the_aircraft_already_loaded(setup, caplog):
+    """README says save, and the change applies. It used to apply only at the
+    next aircraft change -- the folder was re-read only when the identity
+    changed -- so for the aircraft being flown, saving did nothing at all."""
+    tracker, pipelines, reader, now, folder = setup
+    tracker.poll()
+    assert pipelines[0].labels == [{1: "SYSTEM"}]
+    edited = folder / "phenom300.toml"
+    edited.write_text(PHENOM.replace('"SYSTEM"', '"SYSTEMS"'))
+    _touch_later(edited)
+    now[0] = IDENTITY_INTERVAL
+    with caplog.at_level(logging.INFO, logger="glasslinkxp.aircraft"):
+        tracker.poll()
+    assert pipelines[0].labels == [{1: "SYSTEMS"}], "the same aircraft, its new pages"
+    assert reader.reads == 2, "found on the identity read it was due anyway"
+    assert "aircraft profiles changed on disk; selecting again" in caplog.text
+
+
+def test_a_profile_created_for_the_loaded_aircraft_applies_without_reloading_it(setup):
+    tracker, pipelines, reader, now, folder = setup
+    reader.identity = AircraftIdentity(icao="SR22", acf="Cirrus_SR22.acf")
+    tracker.poll()
+    assert tracker.selection.outcome == "default"
+    (folder / "sr22.toml").write_text(
+        '[aircraft]\nicao = ["SR22"]\n[[screen]]\nname = "s"\ndisplay = "pfd"\n'
+        'match = { 2 = "MAP" }\nlabels = { 1 = "FUEL" }\n', encoding="utf-8")
+    now[0] = IDENTITY_INTERVAL
+    tracker.poll()
+    assert tracker.selection.profile.key == "sr22"
+    assert pipelines[0].labels == [{1: "FUEL"}]
+
+
+def test_a_deleted_profile_stops_applying_without_reloading_the_aircraft(setup):
+    tracker, pipelines, _reader, now, folder = setup
+    tracker.poll()
+    (folder / "phenom300.toml").unlink()
+    now[0] = IDENTITY_INTERVAL
+    tracker.poll()
+    assert tracker.selection.outcome == "default"
+    assert pipelines[0].labels == [{1: "ENGINE"}]
+
+
+def test_an_edited_default_pages_file_applies_too(tmp_path):
+    screens = tmp_path / "screens.toml"
+    screens.write_text(DEFAULT_PAGES, encoding="utf-8")
+    now = [0.0]
+    pipeline = FakePipeline()
+    reader = FakeReader(AircraftIdentity(icao="SR22"))
+    tracker = ProfileTracker([pipeline], screens, tmp_path / "none", reader=reader,
+                             clock=lambda: now[0])
+    tracker.poll()
+    screens.write_text(DEFAULT_PAGES.replace('"ENGINE"', '"ENGINES"'), encoding="utf-8")
+    _touch_later(screens)
+    now[0] = IDENTITY_INTERVAL
+    tracker.poll()
+    assert pipeline.labels == [{1: "ENGINES"}]
+
+
+def test_files_that_did_not_change_cost_no_swap(setup):
+    """Checking costs a listing; swapping costs a full read of every strip."""
+    tracker, pipelines, _reader, now, _folder = setup
+    for step in range(10):
+        now[0] = step * IDENTITY_INTERVAL
+        tracker.poll()
+    assert len(pipelines[0].libraries) == 1
+
+
+def test_wake_drops_the_backoff_so_the_aircraft_is_read_as_its_pop_out_is_captured(setup):
+    """The reviewer's timeline: X-Plane's window is up at t=0 and its web
+    server at t=40. Reads failing from t=0 backed off to 5, 10, 20, 40 s, so
+    the next one fell at t=75 and the profile applied over half a minute
+    after the server could have answered -- with the pop-outs captured in
+    between read on the default pages. The monitor now says when X-Plane is
+    found and when a display is captured, and the read happens then."""
+    tracker, pipelines, reader, now, _folder = setup
+    reader.identity = None
+    tracker.wake()                         # X-Plane found, at t=0
+    while now[0] < 45.0:
+        tracker.poll()
+        now[0] += 0.5
+    assert pipelines[0].libraries == [], "no answer yet, nothing swapped"
+    reader.identity = AircraftIdentity(icao="E55P", acf="Phenom300.acf")  # up at t=40
+    tracker.poll()
+    assert pipelines[0].libraries == [], "still backing off: the next read is not due"
+    tracker.wake()                         # the pfd is captured, at t=45
+    tracker.poll()
+    assert pipelines[0].labels == [{1: "SYSTEM"}], "read, and applied, at once"
+
+
 def test_a_broken_profile_is_reported_once_and_does_not_stop_the_others(setup, caplog):
     tracker, pipelines, reader, now, folder = setup
     (folder / "broken.toml").write_text("[aircraft\n", encoding="utf-8")

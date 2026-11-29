@@ -366,7 +366,10 @@ def test_output_with_no_block_in_it_gives_nothing():
 def _monitor_log_lines(display_keys=("pfd", "mfd")):
     import logging
 
-    from glasslinkxp.capture import CaptureError
+    # WindowNotFound, not a bare CaptureError: only an absent window is
+    # announced with the "not found" line this reads; any other capture
+    # failure is a warning with its reason (see monitor.WINDOW_UNCAPTURABLE).
+    from glasslinkxp.capture import WindowNotFound
     from glasslinkxp.config import DisplayConfig
     from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
     from glasslinkxp.monitor import CaptureMonitor
@@ -386,7 +389,7 @@ def _monitor_log_lines(display_keys=("pfd", "mfd")):
 
     def open_source(display):
         if display.key not in world["windows"]:
-            raise CaptureError("not there")
+            raise WindowNotFound("not there")
         built[display.key] = Source()
         return built[display.key]
 

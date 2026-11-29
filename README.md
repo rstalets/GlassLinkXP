@@ -167,8 +167,8 @@ loaded and the pop-outs open:
 4. Choose where to **Save** it: *Default (config.toml)* for every aircraft
    without boxes of its own, or one aircraft's profile (see *A profile for
    your aircraft*), which then replaces the default for that aircraft.
-   config.toml is read when the daemon starts; a profile when the aircraft
-   changes.
+   config.toml is read when the daemon starts; a profile within a few seconds
+   of being saved.
 
 From a prompt, the same rectangles go under `[radios]` in `config.toml` or a
 profile (`config.example.toml` shows the shape), and
@@ -214,9 +214,11 @@ On the **Aircraft** tab, with the aircraft loaded in X-Plane:
    **Read it in**: the page is added to the profile in the editor. Check its
    labels -- it is what a shaky key will be corrected to -- then **Save**.
    **Validate** checks the file exactly as GlassLinkXP will read it.
-3. Reload the aircraft (or restart GlassLinkXP): profiles are re-read whenever
-   the aircraft changes. *In use now* at the top of the tab, and the Run tab,
-   then say `E55P (Phenom300.acf): profile 'phenom300'`.
+3. That is all: while GlassLinkXP runs it notices a saved, new or deleted
+   profile within about five seconds and applies it to the aircraft already
+   loaded -- no need to reload the aircraft or restart anything. *In use now*
+   at the top of the tab, and the Run tab, then say
+   `E55P (Phenom300.acf): profile 'phenom300'`.
 
 **Draw its NAV/COM boxes** opens the NAV/COM tab saving into that profile.
 By hand instead: copy `profiles\example.toml` and follow its comments;
@@ -235,10 +237,12 @@ re-run `scripts\install-xplane-plugin.ps1` to update it.
 | `no visible window title contains ...` | A one-off command (Calibrate, Cells, `run --once`) found no pop-out: it is not popped out, or the title differs. Use Find windows. |
 | Find windows lists nothing | Only X-Plane's own windows are listed by default. Tick *Show every window*. |
 | A pop-out ends up smaller than expected | X-Plane enforces a minimum size; the log says what it settled at. Recalibrate against that size. |
-| Labels froze and stopped following the sim | The pop-out was closed. It is reopened automatically within a cycle unless window management is off. |
+| Labels froze and stopped following the sim | The pop-out was closed. It is reopened automatically within about a second unless window management is off. |
 | `could not initialise Tesseract` | The OCR language data was not found. Re-run `install.cmd`, or point `ocr.tessdata_path` at the folder holding `eng.traineddata`. |
 | `X-Plane Web API unreachable` | X-Plane is not running, is older than 12.1.1, or its web server is off (Settings -> Network). |
 | `N of 50 datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, or failed to load. Check `Log.txt` and `XPPython3.log` in the X-Plane folder, or re-run `scripts\install-xplane-plugin.ps1` from your install folder. |
+| `<display> window cannot be captured, waiting: ...` | A window matching the title is there, but capturing it failed for the reason given. It keeps trying; restarting X-Plane or GlassLinkXP usually clears it. |
+| `a cycle failed and was skipped` | Something unexpected went wrong reading or publishing one frame. GlassLinkXP carries on, and repeats are only counted (one line every 5 minutes). Please report it with the log. |
 | Labels are garbage or empty | Almost always geometry. Open the Calibrate tab and check the boxes, or the Cells tab to see exactly what is being read. |
 | One cell is always wrong | A missing entry in `labels.txt`, or a label the sim draws on two lines (not supported -- see known limitations). |
 | A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. The Aircraft tab (or `profiles --live`) says which profile, if any, is in use. |

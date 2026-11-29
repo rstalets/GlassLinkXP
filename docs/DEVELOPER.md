@@ -365,14 +365,16 @@ than there really are.
   difference that motivated them was reported from a live display; no page of
   either has been captured here, so writing one would be the guessing this
   project keeps paying for.
-* Profiles are re-read when the aircraft changes, not watched: an edited
-  profile takes effect on the next aircraft load or restart.
-* A window-management pass runs on the capture loop. While it waits for a
-  pop-out that has not appeared (up to 5 s per missing display), a display
-  that *is* captured stops updating. Passes that leave a display missing back
-  off to one every 30 s, so this costs at most a few seconds in thirty while
-  X-Plane is up without a G1000 pop-out; with window management off it never
-  happens.
+* Profiles are not watched: a saved profile is noticed on the next identity
+  read, about every five seconds, and only while X-Plane is up. A file
+  caught half written loads as broken for one read (a warning), and the next
+  read, seeing it change again, loads the finished file.
+* A window-management pass runs on the capture loop. The one made as X-Plane
+  appears, with nothing captured yet, still waits up to 5 s per window it
+  opens; nothing is live to freeze then. Once a display is captured, passes
+  fire their commands without waiting, so the live display no longer stalls;
+  the cost is that a reopened pop-out is attached at the next quick look
+  (every 0.25 s for 5 s after the command) rather than inside the pass.
 
 ## Verified offline
 
@@ -523,6 +525,23 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   leaves ENGINE, which is the bug the reset prevents. The `run` lifecycle test
   shows the profile line logged after `X-Plane found` and the
   `aircraft unknown` line after the sim quits.
+
+* The waiting daemon's fixes from review, offline only, each with a test that
+  fails without it (`tests/test_monitor.py`, `test_aircraft.py`,
+  `test_windowmgr.py`, `test_capture.py`, `test_main.py`): a pop-out that appears between management passes is
+  sized by a pass of its own as it is captured (the reviewer's timeline:
+  passes at 0 and 5 s, windows at 9 s, nothing ever sized them); with a
+  display live a retry pass does not sleep at all, and the window it
+  requested is attached within 0.25 s by the quick looks; a capture failure
+  other than an absent window is a WARNING with its reason, once per wait,
+  and `find_window` raises `WindowNotFound` for the absent one; a profile
+  saved, created or deleted -- or an edited default pages file -- applies
+  to the loaded aircraft at the next identity read; the identity read's
+  backoff is dropped when X-Plane appears and when a display is captured
+  (the reviewer's timeline: web server up at 40 s, profile applied at 75 s
+  before, at the capture after); a cycle that raises is logged and skipped,
+  at most one report every 5 minutes, with `--once` still failing the run
+  and Ctrl-C still ending it.
 
 * The NAV/COM tuning box, offline only (`tests/test_radios.py`, and its
   rows in `test_profiles.py`, `test_aircraft.py`, `test_main.py`,

@@ -11,7 +11,9 @@ wrong. So the daemon does it.
 Three things, in this order, per display:
 
 1. **Open it.** If no window matches the display's ``window_title``, fire the
-   sim command that pops it out and wait for the window to appear.
+   sim command that pops it out and wait for the window to appear -- or, with
+   ``wait_for_open=False``, fire it and move on, leaving the window to be
+   picked up when it appears (see :func:`manage_windows`).
 2. **Size it.** The client area goes to ``window_management.size``, which must
    be 4:3 -- see :class:`~glasslinkxp.config.WindowManagementConfig`.
 3. **Place it.** Top-left of the monitor X-Plane is running on. The taskbar
@@ -106,7 +108,11 @@ class DisplayOutcome:
     """What happened to one display's window."""
 
     key: str
-    #: opened | placed | already | missing | failed
+    #: opened | placed | already | requested | missing | failed
+    #:
+    #: ``requested``: the pop-out command was fired and the pass did not wait
+    #: to see the window (``wait_for_open=False``). Not a failure, and not
+    #: ``ok`` either -- nothing is on screen yet.
     action: str
     detail: str
     window: WindowInfo | None = None
@@ -239,6 +245,7 @@ def manage_windows(
     ops: WindowOps | None = None,
     commander: CommandClient | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    wait_for_open: bool = True,
 ) -> Report:
     """Open, size and place the G1000 pop-outs. Never raises.
 
@@ -246,6 +253,14 @@ def manage_windows(
     correct pair of windows enumerates the desktop once and touches nothing.
     That is what lets the daemon call it again whenever X-Plane appears or a
     display's window closes, while another display is captured undisturbed.
+
+    ``wait_for_open=False`` fires the pop-out command for a missing window and
+    reports it ``requested`` without waiting up to :data:`OPEN_TIMEOUT` for
+    it. The wait runs on whatever thread called this -- in the daemon, the
+    capture loop -- so while one display is being captured, waiting for the
+    other's window freezes the live one's labels for as long as it takes. A
+    window that was requested and not waited for is sized and placed by a
+    later pass, once it is there to size.
     """
     settings = config.window_management
     if not settings.enabled:
@@ -280,7 +295,7 @@ def manage_windows(
                 if commander is None:
                     commander = CommandClient(config.publish)
                     owned.append(commander)
-                outcome, window = _open(display, commander, ops, sleep)
+                outcome, window = _open(display, commander, ops, sleep, wait_for_open)
                 if window is None:
                     outcomes.append(outcome)
                     continue
@@ -299,15 +314,25 @@ def manage_windows(
 
 
 def _open(
-    display, commander: CommandClient, ops: WindowOps, sleep: Callable[[float], None]
+    display,
+    commander: CommandClient,
+    ops: WindowOps,
+    sleep: Callable[[float], None],
+    wait: bool = True,
 ) -> tuple[DisplayOutcome, WindowInfo | None]:
-    """Fire the pop-out command and wait for the window to turn up."""
+    """Fire the pop-out command and, if ``wait``, wait for the window to turn up."""
     command = POPOUT_COMMANDS[display.key]
     LOG.info("%s is not open; firing %s", display.key, command)
     try:
         commander.trigger(command)
     except CommandError as exc:
         return DisplayOutcome(display.key, "failed", str(exc)), None
+    if not wait:
+        return DisplayOutcome(
+            display.key, "requested",
+            f"fired {command}; not waiting for the window, which is sized and placed "
+            "once it appears",
+        ), None
 
     # Counted rather than clock-driven so that the waiting is entirely in the
     # injected sleep: a test can hand in a no-op and get the same number of

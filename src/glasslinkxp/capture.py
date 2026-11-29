@@ -34,6 +34,20 @@ class CaptureError(Exception):
     """Capture could not be set up (bad platform, missing dep, no window)."""
 
 
+class WindowNotFound(CaptureError):
+    """No visible window matches the title: the one failure waiting can fix.
+
+    Raised by :func:`find_window`, which is where :class:`WgcCapture` resolves
+    its window, and nowhere else. The waiting daemon reads it as "not popped
+    out yet" and says so once at INFO; any other :class:`CaptureError` from
+    building a source is something else going wrong -- the capture library
+    refusing a window that *is* there, say -- and is reported as a warning
+    with its reason (``monitor.CaptureMonitor``). Before this subclass
+    existed both read as "window not found", and the real reason was only at
+    DEBUG.
+    """
+
+
 class FrameSource(Protocol):
     """Anything that can hand out the most recent frame of a display."""
 
@@ -205,12 +219,15 @@ def list_windows(visible_only: bool = True) -> list[WindowInfo]:
     return results  # pragma: no cover
 
 
-def find_window(title_substring: str) -> WindowInfo:  # pragma: no cover - Windows only
-    """First visible window whose title contains ``title_substring`` (ci)."""
+def find_window(title_substring: str) -> WindowInfo:
+    """First visible window whose title contains ``title_substring`` (ci).
+
+    :class:`WindowNotFound` when there is none.
+    """
     needle = title_substring.casefold()
     matches = [w for w in list_windows() if needle in w.title.casefold()]
     if not matches:
-        raise CaptureError(
+        raise WindowNotFound(
             f"no visible window title contains {title_substring!r}. "
             "Run 'python -m glasslinkxp.main list-windows' to see what is open, and check "
             "that the G1000 display is popped out into its own window."
@@ -447,8 +464,10 @@ class WgcCapture:
             )
         except Exception as exc:  # noqa: BLE001 - whatever the Rust layer raises
             # The window can close between find_window above and here -- X-Plane
-            # shutting down, say. The daemon waits for a window it gets a
-            # CaptureError for, so anything else would end it instead.
+            # shutting down, say. A CaptureError keeps the daemon waiting rather
+            # than ending it; being a plain one and not WindowNotFound, it is
+            # reported as a warning with this reason, once per wait, because a
+            # window that was found and then refused is not "not popped out".
             raise CaptureError(f"could not start capturing {window.title!r}: {exc}") from exc
 
         @capture.event  # pragma: no cover - Windows only

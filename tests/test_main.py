@@ -464,7 +464,7 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
     import signal
 
     from glasslinkxp import monitor as monitor_module
-    from glasslinkxp.capture import CaptureError
+    from glasslinkxp.capture import WindowNotFound
     from glasslinkxp.windowmgr import Report
 
     class World:
@@ -482,7 +482,7 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
 
         def sources_for(self, displays, image):
             if not self.up:
-                raise CaptureError("no window")
+                raise WindowNotFound("no window")
             built = {d.key: _WindowedImage(frames / "pfd_top.png") for d in displays}
             self.built.extend(built.values())
             return built
@@ -867,3 +867,146 @@ def test_profiles_lists_each_profiles_radio_boxes(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert "radio boxes: com on pfd" in printed
     assert "default radio boxes: none configured" in printed
+
+
+# ---------------------------------------------------------------------------
+# one failed cycle does not end an unattended daemon
+# ---------------------------------------------------------------------------
+
+
+class _FlakyStage:
+    """DisplayPipeline.process, failing for the first ``failures`` calls."""
+
+    def __init__(self, real, failures, exc=RuntimeError("a stage nobody expected to fail")):
+        self.real = real
+        self.failures = failures
+        self.exc = exc
+        self.calls = 0
+
+    def install(self, monkeypatch):
+        # A function, not this object: only a function binds as a method.
+        monkeypatch.setattr(main_module.DisplayPipeline, "process",
+                            lambda pipeline, frame: self(pipeline, frame))
+        return self
+
+    def __call__(self, pipeline, frame):
+        self.calls += 1
+        if self.calls > 200:  # a test that went wrong ends rather than hangs
+            raise KeyboardInterrupt
+        if self.calls <= self.failures:
+            raise self.exc
+        return self.real(pipeline, frame)
+
+
+def test_a_cycle_that_raises_is_logged_and_the_daemon_carries_on(
+    frames, monkeypatch, caplog, signals
+):
+    """Nothing caught an exception in the loop, so one bad frame -- or one bug
+    in any stage -- ended a daemon started at login, mid-flight, with the deck
+    frozen on its last labels and nobody watching."""
+    import signal
+
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=3).install(monkeypatch)
+
+    class StopOnLabels(RecordingPublisher):
+        def publish(self, values):
+            super().publish(values)
+            signal.raise_signal(signal.SIGINT)
+
+    publisher = StopOnLabels()
+    monkeypatch.setattr(main_module, "create_publisher", lambda *a, **k: publisher)
+
+    with caplog.at_level(logging.INFO, logger="glasslinkxp"):
+        assert main(["run", "--image", str(frames / "pfd_top.png"), "--hz", "500"]) == 0
+
+    # Both displays read the same PNG: three cycles failed at the first
+    # display, then one read both.
+    assert flaky.calls == 3 + 2, "three failed cycles, then one that worked"
+    assert publisher.values["glasslinkxp/softkey/pfd/1"] == "INSET"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING
+                and r.module == "main" and "cycle" in r.getMessage()]
+    assert len(warnings) == 2, "the first in full, the other two counted at the end"
+    assert warnings[0].exc_info and warnings[0].exc_info[0] is RuntimeError
+    assert "2 cycle(s) failed" in warnings[1].getMessage()
+    assert publisher.closed, "and it still ends through finally"
+
+
+def test_once_still_fails_the_run_when_its_one_cycle_fails(frames, monkeypatch, published):
+    """A single pass has nothing to carry on to: its failure is the run's."""
+    from glasslinkxp.capture import CaptureError
+
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=1,
+                        exc=CaptureError("frame went away")).install(monkeypatch)
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--once"]) == 2
+
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=1).install(monkeypatch)
+    with pytest.raises(RuntimeError):
+        main(["run", "--image", str(frames / "pfd_top.png"), "--once"])
+
+
+def test_an_interrupt_is_not_swallowed_by_the_cycle_guard(frames, monkeypatch, published):
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=1,
+                        exc=KeyboardInterrupt()).install(monkeypatch)
+    # main() turns a KeyboardInterrupt into 130; the guard must let it get there.
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--hz", "500"]) == 130
+
+
+def test_a_persistent_failure_is_reported_at_most_every_few_minutes(caplog):
+    now = [0.0]
+    guard = main_module._CycleGuard(clock=lambda: now[0])
+    period = guard.REPORT_EVERY
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp"):
+        # An hour of failing at 28 Hz, in one-second steps of 28 failures.
+        for second in range(3600):
+            now[0] = float(second)
+            for _ in range(28):
+                guard.failed(ValueError("same thing again"))
+        guard.close()
+    reports = [r for r in caplog.records if r.module == "main"]
+    assert len(reports) == pytest.approx(3600 / period + 1, abs=1)
+    assert reports[0].exc_info, "the first one carries the traceback"
+    total = 1 + sum(int(r.getMessage().split()[0]) for r in reports[1:])
+    assert total == 3600 * 28, "every failure is counted somewhere"
+
+
+def test_a_flapping_failure_cannot_flood_either(caplog):
+    """Fail, work, fail, work: one report per window, not two lines a cycle."""
+    now = [0.0]
+    guard = main_module._CycleGuard(clock=lambda: now[0])
+    with caplog.at_level(logging.INFO, logger="glasslinkxp"):
+        for step in range(2000):
+            now[0] = step * 0.1
+            guard.failed(OSError("flap")) if step % 2 else guard.succeeded()
+    lines = [r for r in caplog.records if r.module == "main"]
+    assert len(lines) <= 2000 * 0.1 / guard.REPORT_EVERY + 2
+
+
+# ---------------------------------------------------------------------------
+# window management as the waiting daemon calls it
+# ---------------------------------------------------------------------------
+
+
+def test_the_daemons_manager_passes_the_monitors_wait_through(monkeypatch):
+    from glasslinkxp.config import AppConfig
+    from glasslinkxp.windowmgr import Report
+
+    seen = []
+    monkeypatch.setattr(main_module.windowmgr, "manage_windows",
+                        lambda config, **kw: seen.append(kw) or Report(xplane_running=True))
+    manager = main_module._WindowManager(AppConfig(), stopping=lambda: False)
+    manager(True, False)
+    manager(False, True)
+    assert [kw["wait_for_open"] for kw in seen] == [False, True]
+
+
+def test_a_command_fired_without_waiting_is_not_reported_as_a_failure(caplog):
+    from glasslinkxp.windowmgr import DisplayOutcome, Report
+
+    report = Report(xplane_running=True, outcomes=(
+        DisplayOutcome("pfd", "already", "already 1280x960 at 0,0"),
+        DisplayOutcome("mfd", "requested", "fired sim/GPS/g1000n3_popout; not waiting"),
+    ))
+    with caplog.at_level(logging.DEBUG, logger="glasslinkxp"):
+        failed = main_module._log_report(report, routine=True)
+    assert failed == frozenset()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

@@ -114,7 +114,12 @@ def _log_report(
         return frozenset()
     failed: set[str] = set()
     for outcome in report.outcomes:
-        if not outcome.ok:
+        if outcome.action == "requested":
+            # A command fired without waiting for its window. windowmgr has
+            # already said it fired one; whether the window came is said by
+            # the monitor when it is captured, or keeps waiting.
+            LOG.debug("window management: %s", outcome)
+        elif not outcome.ok:
             failed.add(str(outcome))
             (LOG.debug if str(outcome) in repeated else LOG.warning)(
                 "window management: %s", outcome
@@ -143,7 +148,7 @@ def _manage_windows(
 
 
 class _WindowManager:
-    """Window management as the waiting daemon invokes it: ``manage(routine)``.
+    """Window management as the waiting daemon invokes it: ``manage(routine, wait)``.
 
     Two things the one-shot :func:`_manage_windows` does not need. A failure
     repeated from the previous pass is logged quietly (see :func:`_log_report`).
@@ -151,7 +156,8 @@ class _WindowManager:
     ``windowmgr.OPEN_TIMEOUT`` per display, in short sleeps -- stops sleeping
     once the daemon has been asked to stop (a signal, or stdin closing under
     ``--stop-on-eof``), so Stop is never held up by a window that is not
-    coming.
+    coming. ``wait`` False skips that wait altogether -- the monitor asks for
+    that while a display is being captured, so the live one is not frozen.
     """
 
     def __init__(self, config: AppConfig, stopping: Callable[[], bool]) -> None:
@@ -163,8 +169,9 @@ class _WindowManager:
         if not self._stopping():
             time.sleep(seconds)
 
-    def __call__(self, routine: bool) -> None:
-        report = windowmgr.manage_windows(self._config, sleep=self._sleep)
+    def __call__(self, routine: bool, wait: bool = True) -> None:
+        report = windowmgr.manage_windows(self._config, sleep=self._sleep,
+                                          wait_for_open=wait)
         self._failed = _log_report(report, routine, self._failed)
 
 
@@ -634,6 +641,70 @@ def cmd_synth(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+class _CycleGuard:
+    """Keep one failed cycle from ending a daemon nobody is watching.
+
+    ``run`` is started at login and left alone, so an exception nobody
+    anticipated -- in OCR, a publisher, a profile that parses but breaks
+    something downstream -- would otherwise end it in the middle of a flight,
+    silently, with the deck frozen on its last labels. One cycle's work is
+    cheap to lose: the next frame is 36 ms away. So the loop catches
+    ``Exception`` around a cycle (never ``BaseException``: Ctrl-C and
+    ``SystemExit`` still end the run) and carries on.
+
+    What it must not do is flood the log, because a failure that happens once
+    usually happens every cycle. So the first failure is logged at WARNING with
+    its traceback straight away, and after that at most one report every
+    :data:`REPORT_EVERY` seconds, counting the failures since the last one and
+    showing the latest's traceback. A count still outstanding is reported when
+    the run ends. Five minutes is judgement: long enough that a failure at the
+    loop rate costs a line rather than a screen, short enough that a log read
+    after a flight still shows it was happening.
+    """
+
+    REPORT_EVERY = 300.0
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._pending = 0
+        self._latest: BaseException | None = None
+        self._next_report = 0.0
+        self._reported_any = False
+
+    def failed(self, exc: BaseException) -> None:
+        self._pending += 1
+        self._latest = exc
+        self._report_if_due()
+
+    def succeeded(self) -> None:
+        if self._pending:
+            self._report_if_due()
+
+    def close(self) -> None:
+        if self._pending:
+            self._report()
+
+    def _report_if_due(self) -> None:
+        if self._clock() >= self._next_report:
+            self._report()
+
+    def _report(self) -> None:
+        exc = self._latest
+        if not self._reported_any:
+            LOG.warning(
+                "a cycle failed and was skipped; carrying on with the next one. Further "
+                "failures are counted and reported at most every %.0f min",
+                self.REPORT_EVERY / 60, exc_info=exc,
+            )
+        else:
+            LOG.warning(
+                "%d cycle(s) failed and were skipped since the last report; the latest",
+                self._pending, exc_info=exc,
+            )
+        self._reported_any = True
+        self._pending = 0
+        self._next_report = self._clock() + self.REPORT_EVERY
+
 def _stop_when_stdin_closes(stopping: threading.Event) -> None:
     """``run --stop-on-eof``: end the run when stdin reaches end of file.
 
@@ -764,6 +835,10 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         manage=(_WindowManager(config, stopping.is_set)
                 if live and config.window_management.enabled else None),
         on_xplane_lost=_xplane_lost,
+        # X-Plane appearing, or a pop-out being captured, is when the aircraft
+        # matters: whatever backoff the identity read is in -- X-Plane's
+        # window is up long before its web server answers -- it reads now.
+        on_attached=tracker.wake,
         sources=sources,
     )
 
@@ -771,6 +846,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     previous: dict[str, tuple[list[str], list[int]]] = {}
     starved: dict[str, float] = {}
     warned_starved: set[str] = set()
+    guard = _CycleGuard()
     LOG.info(
         "running at %.1f Hz, gating=%s, publisher=%s",
         config.loop_hz, config.change_gating, publisher.name,
@@ -778,96 +854,106 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     try:
         while not stopping.is_set():
             cycle_start = time.perf_counter()
-            values: dict[str, Value] = {}
-            last_results = {}
-            changed_this_cycle = False
-            # Every display's state, brought up to date: a closed window is
-            # dropped the cycle the capture reports it, and a waiting display
-            # is looked for when its probe falls due. Nearly always just a
-            # few comparisons.
-            poll_start = time.perf_counter()
-            live_sources = monitor.poll()
-            # Before any frame is read, so a cycle that finds a new aircraft
-            # reads its first frame on that aircraft's pages. Cheap: nothing
-            # at all until a read falls due, every few seconds.
-            tracker.poll(monitor.xplane_up)
-            poll_s = time.perf_counter() - poll_start
-            for display in config.active_displays:
-                source = live_sources.get(display.key)
-                if source is None:
-                    # Waiting has its own log lines (see monitor.py). A display
-                    # with no source is not starved; its clock starts again
-                    # when it has one.
+            poll_s = 0.0
+            try:
+                values: dict[str, Value] = {}
+                last_results = {}
+                changed_this_cycle = False
+                # Every display's state, brought up to date: a closed window is
+                # dropped the cycle the capture reports it, and a waiting display
+                # is looked for when its probe falls due. Nearly always just a
+                # few comparisons.
+                poll_start = time.perf_counter()
+                live_sources = monitor.poll()
+                # Before any frame is read, so a cycle that finds a new aircraft
+                # reads its first frame on that aircraft's pages. Cheap: nothing
+                # at all until a read falls due, every few seconds.
+                tracker.poll(monitor.xplane_up)
+                poll_s = time.perf_counter() - poll_start
+                for display in config.active_displays:
+                    source = live_sources.get(display.key)
+                    if source is None:
+                        # Waiting has its own log lines (see monitor.py). A display
+                        # with no source is not starved; its clock starts again
+                        # when it has one.
+                        starved.pop(display.key, None)
+                        continue
+                    frame = source.grab()
+                    if frame is None:
+                        # A display that never delivers is a setup problem, not a
+                        # transient. Say so once, loudly, instead of a debug line
+                        # per cycle that scrolls the real output away.
+                        first = starved.setdefault(display.key, time.monotonic())
+                        waited = time.monotonic() - first
+                        if waited > 3.0 and display.key not in warned_starved:
+                            warned_starved.add(display.key)
+                            LOG.warning(
+                                "no frames from %s after %.0fs. The window must exist and be "
+                                "rendering: check it is still popped out, not minimised, and "
+                                "that window_title %r still matches. 'list-windows' shows what "
+                                "is open.",
+                                display.key, waited, display.window_title,
+                            )
+                        continue
                     starved.pop(display.key, None)
-                    continue
-                frame = source.grab()
-                if frame is None:
-                    # A display that never delivers is a setup problem, not a
-                    # transient. Say so once, loudly, instead of a debug line
-                    # per cycle that scrolls the real output away.
-                    first = starved.setdefault(display.key, time.monotonic())
-                    waited = time.monotonic() - first
-                    if waited > 3.0 and display.key not in warned_starved:
-                        warned_starved.add(display.key)
-                        LOG.warning(
-                            "no frames from %s after %.0fs. The window must exist and be "
-                            "rendering: check it is still popped out, not minimised, and "
-                            "that window_title %r still matches. 'list-windows' shows what "
-                            "is open.",
-                            display.key, waited, display.window_title,
+                    if display.key in warned_starved:
+                        warned_starved.discard(display.key)
+                        LOG.info("%s is delivering frames again", display.key)
+                    result = pipelines[display.key].process(frame)
+                    last_results[display.key] = result
+                    values.update(_values(display, result))
+                    # Compared against labels *and* backgrounds: a softkey
+                    # becoming selected changes only the colour, and a log line
+                    # that ignores that reports nothing happened while the
+                    # published datarefs change underneath it.
+                    snapshot = (result.labels, result.backgrounds)
+                    if previous.get(display.key) != snapshot:
+                        previous[display.key] = snapshot
+                        changed_this_cycle = True
+                        LOG.info("%s", _format_row(result))
+                if values:
+                    # Only on a cycle that read something, like the labels: with
+                    # no display delivering there is nothing to say, and a sim
+                    # that is not there is not worth knocking on. Every box's value
+                    # goes in every such cycle, not only on a change -- see
+                    # RadioBoard for why that is what gets them to a restarted
+                    # X-Plane. Taken in configured display order, which is the
+                    # order a box on two displays is answered from.
+                    values.update(radio_board.update(
+                        reading
+                        for display in config.active_displays
+                        if display.key in last_results
+                        for reading in last_results[display.key].radios
+                    ))
+                publish_ms = 0.0
+                if values:
+                    t0 = time.perf_counter()
+                    publisher.publish(values)
+                    publish_ms = (time.perf_counter() - t0) * 1000.0
+                work_ms = (time.perf_counter() - cycle_start) * 1000.0
+                if changed_this_cycle:
+                    # Only report cycles that actually did something; steady-state
+                    # cycles are gated down to a fraction of a millisecond.
+                    stages = {}
+                    for key, res in last_results.items():
+                        for stage, ms in res.timings.items():
+                            stages[stage] = stages.get(stage, 0.0) + ms
+                    if getattr(args, "timing", False):
+                        detail = "  ".join(f"{k}={v:.1f}" for k, v in sorted(stages.items()))
+                        LOG.info(
+                            "cycle %.0f ms (work) + %.0f ms (sleep budget)  publish=%.1f  %s",
+                            work_ms, max(0.0, period * 1000 - work_ms), publish_ms, detail,
                         )
-                    continue
-                starved.pop(display.key, None)
-                if display.key in warned_starved:
-                    warned_starved.discard(display.key)
-                    LOG.info("%s is delivering frames again", display.key)
-                result = pipelines[display.key].process(frame)
-                last_results[display.key] = result
-                values.update(_values(display, result))
-                # Compared against labels *and* backgrounds: a softkey
-                # becoming selected changes only the colour, and a log line
-                # that ignores that reports nothing happened while the
-                # published datarefs change underneath it.
-                snapshot = (result.labels, result.backgrounds)
-                if previous.get(display.key) != snapshot:
-                    previous[display.key] = snapshot
-                    changed_this_cycle = True
-                    LOG.info("%s", _format_row(result))
-            if values:
-                # Only on a cycle that read something, like the labels: with
-                # no display delivering there is nothing to say, and a sim
-                # that is not there is not worth knocking on. Every box's value
-                # goes in every such cycle, not only on a change -- see
-                # RadioBoard for why that is what gets them to a restarted
-                # X-Plane. Taken in configured display order, which is the
-                # order a box on two displays is answered from.
-                values.update(radio_board.update(
-                    reading
-                    for display in config.active_displays
-                    if display.key in last_results
-                    for reading in last_results[display.key].radios
-                ))
-            publish_ms = 0.0
-            if values:
-                t0 = time.perf_counter()
-                publisher.publish(values)
-                publish_ms = (time.perf_counter() - t0) * 1000.0
-            work_ms = (time.perf_counter() - cycle_start) * 1000.0
-            if changed_this_cycle:
-                # Only report cycles that actually did something; steady-state
-                # cycles are gated down to a fraction of a millisecond.
-                stages = {}
-                for key, res in last_results.items():
-                    for stage, ms in res.timings.items():
-                        stages[stage] = stages.get(stage, 0.0) + ms
-                if getattr(args, "timing", False):
-                    detail = "  ".join(f"{k}={v:.1f}" for k, v in sorted(stages.items()))
-                    LOG.info(
-                        "cycle %.0f ms (work) + %.0f ms (sleep budget)  publish=%.1f  %s",
-                        work_ms, max(0.0, period * 1000 - work_ms), publish_ms, detail,
-                    )
-                elif work_ms > period * 1000:
-                    LOG.debug("cycle %.0f ms, publish %.0f ms", work_ms, publish_ms)
+                    elif work_ms > period * 1000:
+                        LOG.debug("cycle %.0f ms, publish %.0f ms", work_ms, publish_ms)
+            except Exception as exc:  # noqa: BLE001 - see _CycleGuard
+                if args.once:
+                    # One pass is all there is, so its failure is the run's:
+                    # main() reports it and exits non-zero, as it always has.
+                    raise
+                guard.failed(exc)
+            else:
+                guard.succeeded()
             if args.once:
                 break
             # One loop period at most, so a signal is acted on within a cycle
@@ -882,6 +968,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                 LOG.warning("loop overran: %.0f ms > %.0f ms budget",
                             (elapsed - poll_s) * 1000, period * 1000)
     finally:
+        guard.close()
         publisher.close()
         reader.close()
         monitor.close()
