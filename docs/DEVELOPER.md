@@ -24,18 +24,34 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                 the real documentation is. The user-facing doc is the
                 repository's root README, which is what they land on
   glasslinkxp/
-    main.py       CLI: run | gui | list-windows | manage-windows | calibrate
-                       | dump-cells | dump-colors | bench | screen-template
-                       | tune | synth | migrate-config
+    main.py       CLI: run | gui [--tray] | list-windows | manage-windows | calibrate
+                       | dump-cells | dump-colors | dump-radios | bench
+                       | screen-template | profiles | tune | synth | migrate-config
     gui/          the window: one tab per command, over the same CLI, plus the
-                  setup wizard bar (wizard.py) -- see docs/GUI.md
+                  setup wizard bar (wizard.py), and the tray icon, start at
+                  login and one-window-per-session (tray.py, autostart.py,
+                  instance.py), what the running daemon has said (status.py),
+                  and aircraft profiles edited keeping their comments
+                  (profileio.py) -- see docs/GUI.md
     capture.py    WGC backend (Windows) + PNG backend (offline dev/test)
     windowmgr.py  opens, sizes and places the PFD/MFD pop-outs
+    monitor.py    per-display waiting/capturing state for a long-running
+                  `run`: waits for X-Plane and each window, and logs the
+                  state lines the GUI reads (see docs/PIPELINE.md)
     command.py    fires X-Plane commands over the web API (the pop-out commands)
+    profiles.py   per-aircraft profile files: loading, and which profile an
+                  aircraft selects (no I/O beyond reading the folder)
+    aircraft.py   reads the loaded aircraft over the web API and swaps every
+                  pipeline onto its profile's pages and radio boxes; logs the
+                  profile lines the GUI reads (see docs/PIPELINE.md)
     strip.py      strip crop, 12-cell split, per-cell preprocessing, auto-detect
     ocr.py        persistent Tesseract API, char whitelist, vocabulary snapping
     color.py      cell background -> black / white / yellow / red, + text colour
-    pipeline.py   frame -> cells -> change gating -> labels + colours
+    radios.py     which row of the NAV/COM frequency boxes is selected: cyan
+                  per half of a configured rectangle, decided relatively;
+                  the radio datarefs and the log lines the GUI reads
+    pipeline.py   frame -> cells -> change gating -> labels + colours, and
+                  the radio boxes, outside the gate
     configmigrate.py  brings a config.toml kept across an update in line
                   with the settings this version has (the migrate-config
                   subcommand, which install.ps1 runs)
@@ -43,7 +59,11 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     synth.py      synthetic G1000 softkey frames for offline work
     labels.txt    the softkey vocabulary (edit this)
     screens.toml  known softkey pages (see PagesTab, hidden from the GUI for now)
-  xppython3/PI_GlassLinkXP.py   creates the 48 datarefs (24 labels + 24 colours)
+  xppython3/PI_GlassLinkXP.py   creates the 50 writable datarefs (24 labels +
+                                24 colours + glasslinkxp/radio/com and /nav)
+                                plus read-only glasslinkxp/aircraft/acf
+  profiles/example.toml   a commented, disabled aircraft profile to copy; the
+                only file in profiles/ that ships (tools/make_zip.py)
   scripts/install-xplane-plugin.ps1   installs XPPython3 + the dataref plugin
   glasslinkxp.cmd, glasslinkxp-gui.cmd   run any command / open the window
                                           without activating a venv
@@ -171,8 +191,16 @@ synthetic frame generator, so the whole pipeline runs anywhere:
 python -m glasslinkxp.main synth --out frames
 python -m glasslinkxp.main run --image frames/pfd_top.png --publisher console --once
 python -m glasslinkxp.main dump-colors --image frames/alerts.png
+python -m glasslinkxp.main -c radios.toml dump-radios --image frames/radios.png
+python -m glasslinkxp.main dump-radios --image frames/radios.png --region pfd:com:0.77,0.012,0.11,0.088
 python -m glasslinkxp.main bench --image frames/pfd_menu.png -n 50
 ```
+
+`radios.toml` there is any config with a `[radios]` table; the rectangles
+`frames/radios.png` is drawn for are `synth.RADIO_REGIONS`
+(`synth.radio_region_tables("pfd")` gives them as the table). `--region`
+measures a rectangle given on the command line instead, which needs no
+config at all -- it is what the GUI's NAV/COM tab runs before a box is saved.
 
 `--image` accepts a PNG or a directory of PNGs (a directory is cycled, one
 frame per loop iteration; a file named `<display>.png` in it is used for that
@@ -330,7 +358,23 @@ than there really are.
 * One `tesserocr` API instance is shared by both displays and used serially.
   That is fine at typical loop rates; it is not thread safe.
 * The screen/page-lookup mechanism (`screens.toml`, `PagesTab`) exists and is
-  tested but is deliberately not exposed in the GUI yet.
+  tested but is deliberately not exposed in the GUI yet. Nor are aircraft
+  profiles: the `profiles` subcommand and the log lines are the interface
+  for now.
+* No aircraft profile ships for a real aircraft. The Phenom 300 / SR22
+  difference that motivated them was reported from a live display; no page of
+  either has been captured here, so writing one would be the guessing this
+  project keeps paying for.
+* Profiles are not watched: a saved profile is noticed on the next identity
+  read, about every five seconds, and only while X-Plane is up. A file
+  caught half written loads as broken for one read (a warning), and the next
+  read, seeing it change again, loads the finished file.
+* A window-management pass runs on the capture loop. The one made as X-Plane
+  appears, with nothing captured yet, still waits up to 5 s per window it
+  opens; nothing is live to freeze then. Once a display is captured, passes
+  fire their commands without waiting, so the live display no longer stalls;
+  the cost is that a reopened pop-out is attached at the next quick look
+  (every 0.25 s for 5 s after the command) rather than inside the pass.
 
 ## Verified offline
 
@@ -435,10 +479,26 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   closed has no frame to give even though one was captured -- permanently,
   because a WGC session does not outlive its window. Shutting down is kept
   distinct from losing the window: both stop frames, only one invalidates the
-  last one. Plus the reopen decision itself (`tests/test_main.py`): a lost
-  capture is replaced whether management reopened the window or found it
-  already back, nothing is rebuilt when the window could not be brought back,
-  and neither `--image` nor window management switched off reopens anything.
+  last one.
+* The waiting daemon's state machine (`tests/test_monitor.py`, over a fake
+  desktop and clock): with no X-Plane it says so once, looks every 2 s rather
+  than every cycle, looks for no window and fires no command; when X-Plane
+  appears it manages first and then captures; displays wait independently,
+  and a display that stays missing says so once; a closed window is dropped
+  and rebuilt in the same cycle; X-Plane quitting sends everything back to
+  waiting and tells the publisher once, and a restart is picked up; management
+  passes over a missing pop-out back off 5 -> 10 -> 20 -> 30 s and stop once
+  everything is captured; `--image`/`--once` sources are served without
+  looking. And through `main` (`tests/test_main.py`): a whole session --
+  no X-Plane, found, real labels read off synthetic frames and published,
+  X-Plane gone, publisher reset -- ended by a real SIGINT through `finally`;
+  and a live `run` on a machine that cannot capture still exits 2 rather than
+  waiting.
+* An X-Plane restart under a running daemon (`tests/test_publish.py`, stub
+  session): without `reset()` a new session showing the same labels is sent
+  nothing -- the failure the method exists for, kept as a test -- and with it
+  the new ids are resolved at once and every value re-sent, over REST and
+  over a fresh websocket.
 * Vocabulary snapping fixed 1 of 49 labels in the offline corpus
   (`TMRIREF` -> `TMR/REF`), and is unit-tested against the usual confusions
   (`lNSET`, `DCLTP`, `0BS`, `STDBARO`).
@@ -451,6 +511,68 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   corpus with real Tesseract: the search of ~7,200 candidate ladders across
   32 psm/threshold/upscale combinations took a few seconds.
 
+* Aircraft profiles, offline: loading, the matching rules (an `acf` match
+  outranking an `icao` one, two at one rank selecting neither, a disabled
+  profile never matching, unknown aircraft and no X-Plane falling back to the
+  default pages), `include_default_screens`, malformed files being skipped
+  with the rest still loading, and unknown sections being warned about
+  (`tests/test_profiles.py`). The identity reader against a stub of the Web
+  API endpoints as documented, including a 404 for a dataref the plugin does
+  not have, stale ids and a dead server (`tests/test_aircraft.py`). Switching
+  at runtime with real `DisplayPipeline`s and real Tesseract over a synthetic
+  frame: under the default pages SYSTEM is corrected to ENGINE; after a switch
+  with the cache reset it reads SYSTEM; swapping the pages *without* the reset
+  leaves ENGINE, which is the bug the reset prevents. The `run` lifecycle test
+  shows the profile line logged after `X-Plane found` and the
+  `aircraft unknown` line after the sim quits.
+
+* The waiting daemon's fixes from review, offline only, each with a test that
+  fails without it (`tests/test_monitor.py`, `test_aircraft.py`,
+  `test_windowmgr.py`, `test_capture.py`, `test_main.py`, `test_publish.py`,
+  `test_packaging.py`): a pop-out that appears between management passes is
+  sized by a pass of its own as it is captured (the reviewer's timeline:
+  passes at 0 and 5 s, windows at 9 s, nothing ever sized them); with a
+  display live a retry pass does not sleep at all, and the window it
+  requested is attached within 0.25 s by the quick looks; a capture failure
+  other than an absent window is a WARNING with its reason, once per wait,
+  and `find_window` raises `WindowNotFound` for the absent one; a profile
+  saved, created or deleted -- or an edited default pages file -- applies
+  to the loaded aircraft at the next identity read; the identity read's
+  backoff is dropped when X-Plane appears and when a display is captured
+  (the reviewer's timeline: web server up at 40 s, profile applied at 75 s
+  before, at the capture after); a cycle that raises is logged and skipped,
+  at most one report every 5 minutes, with `--once` still failing the run
+  and Ctrl-C still ending it; the websocket publisher reads X-Plane's
+  replies without blocking and logs a refused write at DEBUG, against a stub
+  socket that raises `BlockingIOError` as a non-blocking one does. That
+  websocket-client keeps a half-read frame across `BlockingIOError` was read
+  in its source (1.9.2, `frame_buffer.recv_strict`), not exercised against a
+  real server.
+
+* The NAV/COM tuning box, offline only (`tests/test_radios.py`, and its
+  rows in `test_profiles.py`, `test_aircraft.py`, `test_main.py`,
+  `test_gui_logparse.py`, `test_gui_configio.py`, `test_plugin.py`). On
+  synthetic frames that draw the boxes in plausible colours, not X-Plane's:
+  either row selected in either box; neither row cyan and both rows cyan
+  reading as `0`; a rectangle three times too wide, over the label, the
+  green active frequency, the transfer arrow and the sky below, still
+  reading correctly; the display dimmed to 60% still reading, and dimmed
+  further reading as `0` and never as the other row; a frame with no box on
+  it reading `0`. `[radios]` parsing and every validation; a profile's
+  `[radios]` replacing the default and a profile without one, no match and a
+  tie keeping it; a runtime aircraft switch handing every pipeline the new
+  boxes and back; the box moving on a frame the change gate serves from
+  cache; `run --once` publishing Python ints, and a `WebApiPublisher` over a
+  stubbed session writing them as bare JSON numbers and writing them again
+  after `reset()`; the plugin registering both as writable Int datarefs
+  under the names the daemon uses; a `[radios]` table surviving a save from
+  the Settings form and an update's `migrate-config`; the log lines and
+  `dump-radios` output read back by `gui/logparse` from the real producers.
+
+  The numbers the defaults came from were measured, but from one JPEG
+  screenshot (`docs/images/pfd-mfd.jpg`), not from a capture -- see *NAV/COM
+  tuning box* in `docs/PIPELINE.md` for them.
+
 ### The GUI, offline
 
 On the same container, with Tk 8.6 under Xvfb and the synthetic frames as the
@@ -462,6 +584,21 @@ says:
   them; **Run** started the daemon with the console publisher and the softkey
   board filled in, with the selected cell drawn white; **Stop** ended it
   cleanly (exit code 0, through the daemon's own SIGINT handler, not a kill).
+  That was before Stop became closing the daemon's stdin; the stdin path has
+  been checked through `CommandRunner` -- the class the window uses -- rather
+  than by clicking the window again (see the next item).
+* **Stop as closing stdin, and the orphan case** (`tests/test_gui_runner.py`,
+  real child processes on Linux). A real `run --image ... --stop-on-eof`
+  child, held by `CommandRunner("daemon", stop_by_closing_stdin=True)` and
+  stopped by its `stop()`, logs `stdin closed, shutting down` and then the
+  `finally`'s `stopped:` line, exits 0, and never reaches the signal step
+  (no `caught signal` line, and well inside the first four-second grace). A
+  parent holding the daemon's stdin pipe, killed with SIGKILL so it calls
+  nothing, leaves the daemon to read end of file and log the same two lines.
+  Without the flag, closing stdin leaves the daemon running; a SIGINT then
+  still stops it through `finally`. Bytes written to the pipe before it closes
+  are ignored (checked by hand: `(sleep 3; echo hello) | ... run --stop-on-eof`
+  ran three seconds and exited 0).
 * **Calibrate** produced the picture; a simulated mouse drag from frame pixel
   (60, 725) to (1219, 781) produced exactly that rectangle in the config, the
   six numbers followed the drag, nudging the left edge moved it by one frame
@@ -480,6 +617,48 @@ says:
   `config.toml` and read back the same values.
 * **Find windows** failed as it must on Linux, and the tab showed the command
   that failed and the daemon's own explanation of why.
+* **Running in the background**, as far as Linux can take it.
+  `python -m glasslinkxp.gui -c config.toml --tray` with the synthetic frames
+  as the frame source, launched from `/tmp`: the process changed to the
+  install folder (read from `/proc/<pid>/cwd`), there is no tray off Windows so
+  the window opened on the Run tab, and exactly one daemon started. A second
+  `--tray` launch exited 0 without a window and without a second daemon; a
+  by-hand `main gui` launch asked the first to come forward over the loopback
+  channel and exited 0 ("already open"). The Run tab's *In the background*
+  row was screenshotted at 1200x900 and at the 940x640 minimum, with a fake
+  registry holding a stale entry; the first layout tried left the log one
+  line tall at the minimum and was cut down to one row because of it. The
+  tray icon was drawn at 64 px and downscaled to 16 px and looked at; the "G"
+  was too thin at 16 px until it was stroked. Everything that reaches
+  Windows -- pystray's win32 backend, `winreg`, the named mutex -- is behind
+  an interface and was driven through a fake; see *Not verified here*.
+* **pystray, measured rather than read.** Under Xvfb with no tray manager,
+  pystray 0.19.5's X11 backend logs "Failed to dock icon" and then runs the
+  setup callback with the icon marked visible anyway, which is why the tray is
+  Windows-only. With no `DISPLAY` at all, `import pystray` raises
+  `Xlib.error.DisplayNameError`, not `ImportError`. Its real `MenuItem`
+  refuses a callback with a third (defaulted) parameter, which a test pins.
+  `main -c broken.toml gui` exits 1 or 2 with no window, which is why the
+  login entry runs `-m glasslinkxp.gui` instead.
+* **Aircraft profiles and the NAV/COM boxes, in the window.** With
+  `/tmp/frames/radios.png` (synthetic) as the frame source, at the 940x640
+  minimum: on the Aircraft tab a profile was created from a typed ICAO and
+  `.acf` name, a page recorded with **Read it in** (a real `screen-template`
+  over the synthetic PFD strip) landed in the editor with its "CHECK THESE"
+  notes, validated, and saved; on the NAV/COM tab a picture was taken (real
+  `calibrate`), COM and NAV boxes were put on `synth.RADIO_REGIONS`, **Check**
+  ran a real `dump-radios --region ...` and tinted row 1 of COM, with the crop
+  and the cyan mask at 1:1, and **Save** to that profile wrote `[radios]`
+  under the untouched commented text and re-checked with `--profile`. The
+  Run tab, fed the lines a real `CaptureMonitor`, `ProfileTracker` and
+  `RadioBoard` log, showed the aircraft and rows and the tooltip read
+  `GlassLinkXP: monitoring · E55P (phenom300) · COM1 NAV2`. Each tab was
+  screenshotted and looked at; the first NAV/COM layout squeezed its output
+  pane to nothing and cut the verdict off at the minimum size, and the first
+  Run tab row overflowed and left the log one line tall, and each was changed
+  because of it. The arrow drawn beside the profile in use came out blank in
+  Xvfb's font and became `> `. tomlkit 0.13.3 round-trips the shipped example
+  byte for byte, and switching it on changes one line (both are tests).
 * The tests cover this without a display too: over 690 of them, most of which
   need Tk and skip themselves when there is no display. Several are there to
   stop the GUI drifting from the daemon -- every argv the GUI can build is
@@ -494,6 +673,29 @@ This project is developed in a Linux container with no Windows and no
 X-Plane. The following code paths are written from the documented APIs but
 have **never been executed**:
 
+* **The NAV/COM tuning box against anything X-Plane drew.** The cyan
+  window (`radio_hue_*`, `radio_saturation_min`, `radio_value_min`) and the
+  decision thresholds (`radio_min_fraction`, `radio_ratio`) come from one
+  JPEG screenshot; JPEG smears colour and a capture does not. Unverified:
+  that a live capture's selected standby digits fall inside H 80-100; that
+  the unselected row has no cyan in it on every aircraft; that the tuning box
+  in X-Plane's G1000 is drawn as cyan standby text at all in every aircraft
+  (the SR22, the C172 and the Phenom 300 were named, none was captured); how
+  the display's own brightness setting moves V; and whether anything else
+  cyan is drawn inside a box -- a cyan outline round the selected standby
+  frequency, say, would only help, but a cyan element on the *other* row
+  would read as unknown. No rectangle has been measured on a real pop-out,
+  which is why none ships. `dump-radios` against a live capture is the check.
+* **The GUI's new tabs on Windows, and against a live sim.** The Aircraft
+  tab's **Ask X-Plane** is `profiles --live`, which has only ever been run
+  against a stub of the Web API. The NAV/COM editor has only seen synthetic
+  frames, whose boxes are drawn in plausible colours, so neither a box drawn
+  on a real pop-out nor the verdict on one has been seen. The stippled tint
+  over the selected half is a Tk canvas `stipple`, which works under X11;
+  whether Tk on Windows draws a stippled rectangle as a stipple, solid, or
+  not at all has not been checked -- the verdict sentence says the row either
+  way. The tooltip's `·` separator is passed to `Shell_NotifyIconW` as a
+  WCHAR string by pystray, which should show it; nobody has hovered over it.
 * **Windows Graphics Capture** (`WgcCapture`). The `windows-capture` callback
   wiring, the BGRA frame layout, `draw_border=False` behaviour on Windows 10
   vs 11, and capture of an occluded X-Plane pop-out are all unexercised.
@@ -511,10 +713,62 @@ have **never been executed**:
   * **The reopen path end to end** -- `on_closed` firing on a real run is
     confirmed; the pop-out command going out, the window coming back, and a
     new capture attaching to it are not.
+  * **What a pop-out command does to a sim that cannot show one** -- at the
+    main menu, while loading, or with an aircraft that has no G1000. A
+    waiting daemon fires them there (backing off to every 30 s); whether that
+    does nothing, opens an empty window, or something else, is unknown.
+* **Starting before X-Plane, on Windows.** The waiting state machine is tested
+  only over fakes. Unexercised: `run` started with no X-Plane, the
+  `windows-capture` constructor failing mid-start because a window closed
+  between being found and being captured (wrapped into `CaptureError` on the
+  assumption that it raises at all), and the order in which X-Plane's main
+  window, its web server and the plugin's datarefs appear on a real start.
 * **The details of the X-Plane API clients.** Both the WebSocket and the REST
   publisher have been seen updating the plugin's datarefs against a running
-  X-Plane. Id resolution, re-resolving on a 404, and the X-Plane-not-running
-  paths are only tested against a stub session.
+  X-Plane. Id resolution, re-resolving on a 404, the X-Plane-not-running
+  paths, and recovering across an X-Plane restart are only tested against a
+  stub session. In particular, that a restarted X-Plane really numbers its
+  datarefs differently is the documented session scoping, not an
+  observation.
+* **Reading the aircraft identity from a real X-Plane.** The `filter[name]`
+  lookup, the 404 for an unknown name, and byte-array values coming back as
+  base64 are taken from X-Plane's Web API documentation and tested against a
+  stub of it. Unexercised: that `sim/aircraft/view/acf_ICAO` reads back as
+  documented (NUL-padded, 40 bytes), what it holds while an aircraft is
+  loading, how promptly it changes on an aircraft switch, and what the extra
+  two GETs every five seconds cost the capture loop on a real machine.
+* **`glasslinkxp/aircraft/acf` in X-Plane.** The plugin's read callback
+  calls `xp.getNthAircraftModel(0)` and expects `(file name, full path)`,
+  per the XPPython3 documentation; it is tested against a stubbed SDK only.
+  Unverified: that call's behaviour inside a dataref read callback, that
+  `registerDataAccessor` accepts a read-only (`writable=0`) `Type_Data`
+  dataref with no write callback, and that the Web API reads a
+  plugin-created byte array at all (writing one is confirmed; reading one is
+  not).
+* **The installer over a running copy.** `install.ps1` now looks for
+  processes running from `%APPDATA%\GlassLinkXP` (`Win32_Process`
+  `ExecutablePath` and `CommandLine`, and their descendants, never itself or
+  its ancestors), asks the user to close them or offers `Stop-Process`, and
+  wraps the removal in `try`/`catch` with three attempts, copying the kept
+  files back and naming the set-aside folder if it still fails. Only its text
+  is tested (`tests/test_packaging.py`); there is no PowerShell here to run it
+  or even parse it. Unverified in particular: that the venv's `python.exe`
+  launcher starts the base interpreter as a child process (so taking
+  descendants catches the one holding the `.pyd` files), that
+  `Get-CimInstance` reports `CommandLine` for the user's own processes
+  without elevation, and that `Copy-Item -Recurse` merges the kept
+  `profiles` folder into a half-deleted one as it does into a fresh one.
+* **Whether X-Plane's unread websocket replies would ever have filled the
+  receive buffer.** The publisher used to send without reading anything back;
+  over an all-day session the replies could only accumulate. Whether they
+  would have reached the buffer's limit, or what X-Plane does then, was not
+  measured -- the replies are now read because reading them is cheap and
+  says when a write was refused, not because a failure was seen.
+* **The installer keeping the profiles folder.** `install.ps1` now copies
+  `profiles` aside and back with `-Recurse`; no PowerShell was available in
+  this container to even parse it, and the merge of a kept folder over the
+  shipped one (expected: the shipped example, then the user's files over it)
+  is how `Copy-Item -Recurse` is documented to behave, not something run.
 * **The XPPython3 plugin inside X-Plane.** Its buffer handling is tested
   against a stubbed `XPPython3` module; `registerDataAccessor` argument names
   and the `Type_Data` read/write callback contract have not been validated
@@ -544,9 +798,61 @@ have **never been executed**:
   label in `labels.txt` through `encode_field` at the plugin's `FIELD_WIDTH`.
 * **The GUI on Windows.** It is plain Tk and was exercised under Xvfb on
   Linux, but nothing here has opened it on Windows. `pythonw.exe` launching
-  it without a console, `CREATE_NEW_PROCESS_GROUP` + `CTRL_BREAK_EVENT` as
-  the way Stop reaches the daemon, and `os.startfile` behind the "Open
-  folder" buttons have never run.
+  it without a console, and `os.startfile` behind the "Open folder" buttons,
+  have never run. Neither has Stop there -- see the next item.
+* **Stop on Windows.** Stop closes the daemon's stdin pipe first and sends
+  `CTRL_BREAK_EVENT` only if that has not worked within four seconds (see
+  *Stopping the daemon* in [GUI.md](GUI.md)). Why the pipe comes first is
+  read from the Win32 documentation, not measured: the GUI under
+  `pythonw.exe` has no console, `GenerateConsoleCtrlEvent` reaches only
+  processes sharing the caller's console, and the daemon is started with
+  `CREATE_NO_WINDOW` into one of its own -- so the signal most likely never
+  arrives, and before the pipe Stop and Quit most likely fell through to
+  `terminate()` with the daemon's `finally` skipped. Unexercised on Windows:
+  that a `pythonw.exe` parent's `subprocess.PIPE` reaches the console
+  `python.exe` child as a readable stdin; that `os.read` on it returns end of
+  file (rather than raising, which is also handled) when the GUI closes it;
+  that the pipe's write end is not inherited by the one-shot children the
+  GUI starts alongside (CPython restricts inheritance to the standard handles
+  it passes, which is what should make it so); and that a GUI killed from
+  Task Manager has its handles closed so the daemon sees end of file. The
+  same orphan case is a test on Linux.
+* **Running in the background on Windows** -- none of it has run there:
+  * **pystray's win32 icon**: that it appears, that a left click opens the
+    window and a right click shows the menu, that the menu rebuilt from the
+    Tk thread (`Icon.menu = ...`, which creates an HMENU on that thread while
+    pystray's thread shows it) behaves, that the tooltip and colour follow the
+    Run tab, and that the balloon notifications show. pystray's own source
+    says its icon is re-added when Explorer restarts (`WM_TASKBARCREATED`) and
+    that `Shell_NotifyIcon` failures are silent -- read, not run. So is
+    the reason `PystrayBackend` treats `Icon.run` returning without `stop()`
+    as a failure: pystray 0.19.5's win32 `_mainloop` catches what its message
+    loop raises and returns normally, which is read from its source; the
+    handling is tested over a fake icon whose `run` returns. If the
+    shell is not up yet at login, the icon may be added late or not at all;
+    the window comes back after ten seconds without a ready signal, but a
+    ready signal with no visible icon cannot be detected.
+  * **The `winreg` Run entry**: writing, reading back and deleting it, and
+    that Windows runs it at login with the quoting `autostart.quote`
+    produces. The quoting is checked against Microsoft's documented examples
+    by a splitter written to the same rules, not by Windows itself.
+  * **That uv's venv has `Scripts\pythonw.exe`**, which the entry points at
+    (`glasslinkxp-gui.cmd` already assumes the same and falls back to
+    `python.exe`; the entry falls back the same way, which would show a
+    console at login).
+  * **The named mutex** (`CreateMutexW`, `Local\GlassLinkXP.gui`), and the
+    loopback listener under Windows Firewall -- loopback is not expected to
+    prompt, but that is not checked. What `instance.WindowsMutex` decides
+    over each result (created, `ERROR_ALREADY_EXISTS`, and no handle with
+    `ERROR_ACCESS_DENIED` from a first window running elevated) is tested
+    over a fake; that Windows returns exactly that for an elevated first
+    window is from Microsoft's documentation, not run.
+  * **Focus.** Bringing the window forward from the tray or from a second
+    launch uses `deiconify`/`lift`/`focus_force`; Windows' foreground-lock
+    rules may leave it behind other windows, flashing on the taskbar.
+  * **Stop from the tray, or at Quit, with the daemon unattended.** That is
+    the stdin-pipe Stop described under *Stop on Windows* above, unverified
+    there for the same reasons.
 * **That Tk is present in the venv the installer builds.** uv's
   python-build-standalone Windows builds do ship the tcl/tk files; this has
   not been confirmed on Windows here, so both the installer and

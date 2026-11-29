@@ -34,6 +34,22 @@ DEFAULTS: dict[str, Any] = {
     #: written before this existed, with a second display calibrated
     #: separately, is not silently overwritten the first time the GUI opens it.
     "follow_first_display": None,
+    #: The Run tab's rate and stage-timings switches. Kept with the publisher
+    #: so that a daemon started without anyone pressing Start -- from the
+    #: tray, at login, or on opening -- runs with what the Run tab shows,
+    #: rather than with whatever the boxes defaulted to. "Single pass" is
+    #: deliberately not kept: it is a one-off check, and remembered it would
+    #: make every background start read one frame and stop.
+    "hz": "",
+    "timing": False,
+    #: Closing the window hides it in the notification area instead of
+    #: quitting, and monitoring carries on. Off by default: the close button
+    #: has always quit, and a window that silently stopped doing so would be a
+    #: surprise. Ignored when the tray is not available.
+    "close_to_tray": False,
+    #: Start the daemon as soon as the window opens, as if Start had been
+    #: pressed. `gui --tray` does this regardless.
+    "start_monitoring_on_open": False,
 }
 
 

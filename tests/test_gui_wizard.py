@@ -93,3 +93,15 @@ def test_the_checks_survive_a_document_that_is_not_shaped_like_one():
     for document in ({}, {"display": "nonsense"}, {"display": {"pfd": 3}}):
         assert wizard.windows_chosen(document) == ""
         assert wizard.calibrated(document) == ""
+
+
+def test_the_nav_com_step_is_optional_and_asks_nothing():
+    """Not drawing the boxes is a finished answer for anyone who does not want
+    the radio datarefs, so there is nothing for a check to ask about."""
+    keys = [step.key for step in wizard.STEPS]
+    radios = wizard.STEPS[keys.index("radios")]
+    assert radios.check is None
+    assert radios.tab == "RadiosTab"
+    assert "Optional" in radios.title
+    # After Cells, whose instruction sends people Back to the strip.
+    assert keys.index("cells") + 1 == keys.index("radios")

@@ -214,6 +214,28 @@ def test_a_stray_version_file_in_a_working_tree_never_ships(tmp_path, monkeypatc
         stray.unlink()
 
 
+def test_only_the_example_profile_ships():
+    """A developer's own aircraft profiles stay out of the zip.
+
+    The profiles folder ships, so a new install has the example to copy -- but
+    any other profile in src/profiles/ was written for the aircraft on the
+    machine that built the zip, and its pages applied to a stranger's aircraft
+    are exactly the miscorrection profiles exist to prevent.
+    """
+    assert make_zip.should_include(Path("profiles/example.toml"))
+    assert not make_zip.should_include(Path("profiles/phenom300.toml"))
+    assert not make_zip.should_include(Path("profiles/sub/example.toml"))
+    mine = ROOT / "src" / "profiles" / "my-own-aircraft.toml"
+    mine.write_text('[aircraft]\nicao = ["E55P"]\n', encoding="utf-8")
+    try:
+        with zipfile.ZipFile(make_zip.build(Path(tempfile.mkdtemp()))) as zf:
+            names = zf.namelist()
+        assert "profiles/example.toml" in names
+        assert "profiles/my-own-aircraft.toml" not in names
+    finally:
+        mine.unlink()
+
+
 # ---------------------------------------------------------------------------
 # The workflow, which is the only caller that matters
 # ---------------------------------------------------------------------------

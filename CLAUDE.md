@@ -51,38 +51,64 @@ Plus a third, optional one: **the GUI** (`src/glasslinkxp/gui/`), which is a Tk
 window over the same CLI. It implements no part of the pipeline -- every button
 spawns `python -m glasslinkxp.main <subcommand>` and shows what it said, so
 it cannot drift into doing something the documentation does not describe, and
-so a crash in capture or OCR takes down a child rather than the window. It is
-also the only way to stop the daemon with a signal it handles: `cmd_run` calls
-`signal.signal`, which only works on the main thread, and Tk owns that.
+so a crash in capture or OCR takes down a child rather than the window. It
+could not be otherwise: `cmd_run` calls `signal.signal`, which only works on
+the main thread, and Tk owns that. The GUI stops that child by closing its
+stdin (`run --stop-on-eof`), with a signal only as the fallback -- see *Stop
+is closing a pipe* below.
 
 ```
 src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
-                   .python-version, README.md, LICENSE, config.example.toml
+                   .python-version, README.md, LICENSE, config.example.toml,
+                   profiles/example.toml (the only profile that ships)
 src/glasslinkxp/
-  main.py       CLI: run, gui, list-windows, manage-windows, calibrate,
-                     dump-cells, dump-colors, bench, screen-template, tune,
-                     synth, migrate-config
+  main.py       CLI: run [--stop-on-eof], gui [--tray], list-windows,
+                     manage-windows, calibrate, dump-cells, dump-colors,
+                     dump-radios [--profile] [--region], bench,
+                     screen-template, profiles, tune, synth, migrate-config
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
                 are injectable, so the policy is tested without Windows
+  monitor.py    per-display waiting/capturing state machine: lets `run` start
+                before X-Plane, attach as pop-outs appear, and outlive the sim
   command.py    fires X-Plane commands over the web API (the pop-out commands)
   strip.py      strip crop, 12-cell split, per-cell preprocessing
   ocr.py        Tesseract, label vocabulary, CellResult
   color.py      border-ring sampling, HSV background classification
-  pipeline.py   DisplayPipeline.process(): one frame -> 12 CellResults
+  radios.py     which row of the NAV/COM frequency boxes is selected: cyan
+                counted per half of a [radios] rectangle, decided relatively
+                (0 rather than a guess); the glasslinkxp/radio/* datarefs
+  pipeline.py   DisplayPipeline.process(): one frame -> 12 CellResults, plus
+                a RadioReading per configured box, outside the gate
   publish.py    WebSocket / REST / console publishers
-  screens.py    softkey page definitions (screens.toml)
+  screens.py    softkey page definitions (screens.toml), and the one parser
+                of the [[screen]] format that profiles reuse
+  profiles.py   per-aircraft profile files and which one an aircraft selects
+                (acf beats icao, a tie selects nothing, no match = default)
+  aircraft.py   reads the loaded aircraft over the web API (acf_ICAO, and the
+                plugin's glasslinkxp/aircraft/acf) and swaps every pipeline
+                onto its profile's pages, resetting the change gate, and its
+                radio boxes ([radios]), which need no reset
   config.py     frozen dataclasses + TOML loader (reading only; the GUI
-                writes with tomli-w)
+                writes config.toml with tomli-w, and profiles with tomlkit)
   version.py    reads the VERSION file the release build stamps; logged on the
                 first line of every command
   configmigrate.py  reconciles a kept config.toml with the settings this
                 version has, on update (see migrate-config)
   gui/          the window (see docs/GUI.md), including the calibration editor
                 where the strip is drawn on the frame with the mouse, and the
-                setup wizard (wizard.py: the steps, no Tk in it). Only app.py,
-                tabs.py and widgets.py import Tk; the rest, geometry.py and
-                wizard.py included, is tested without a display
+                setup wizard (wizard.py: the steps, no Tk in it), and running
+                in the background: the tray icon (tray.py), start at Windows
+                login (autostart.py) and one window per session
+                (instance.py); the NAV/COM box editor (a RegionCanvas over the
+                strip editor's drawing code), the Aircraft tab (profileio.py:
+                profiles listed and checked with the daemon's own parser,
+                edited with tomlkit so their comments survive), and
+                status.py, the one place the daemon's state lines are kept
+                for the Run tab, those two tabs and the tray. Only app.py,
+                tabs.py and widgets.py import Tk; the rest, geometry.py,
+                wizard.py, status.py, profileio.py and the three above
+                included, is tested without a display
 ```
 
 `src/` and an installed copy are the same shape: `uv sync` runs *in* `src/`
@@ -248,6 +274,27 @@ wrong label and blaming the polarity in the debug line for a cell whose
 polarity was fine. Both stages default the same way: ambiguous means the
 common case, which is black. Do not put the centre test back.
 
+**Softkey pages belong to an aircraft, and swapping them resets the gate.**
+`ocr.screens_file` is only the *default* profile; a file in `profiles/` naming
+the loaded aircraft replaces its pages (`aircraft.py`, `profiles.py`). Page
+lookup "corrects" a shaky cell to its page's label, so the wrong aircraft's
+page turns a right reading wrong -- the SR22's ENGINE over the Phenom's
+SYSTEM is the report that made this. Any code that changes which pages a
+pipeline uses must go through `DisplayPipeline.use_screens`, which drops the
+change-gating cache: the cache holds post-lookup results, so the old
+aircraft's corrections would otherwise survive until a softkey was pressed.
+
+**The radio boxes answer 0 rather than guess, and ship no rectangles.**
+`radios.decide` lets a row win only by beating a floor *and* the other row
+by a ratio, so anything that makes both rows cyan or neither -- dimming, a
+stray rectangle, an aircraft that draws the box differently -- publishes 0,
+never the wrong row. Do not "fix" a report of 0 by lowering
+`radio_min_fraction` or `radio_ratio` toward 1: ask for `dump-radios` output
+first, which prints both halves' fractions and the median hue of the text.
+The thresholds came from one JPEG, and no `[radios]` rectangle ships because
+any would be a guess about somebody else's pop-out. Like colour, the boxes
+are measured outside the change gate.
+
 **A label missing from `labels.txt` costs more than a wrong reading.** It is
 reported raw, which is usually right, so it looks harmless -- but it can never
 score an exact match, so it never stops the ladder early and walks every
@@ -269,8 +316,31 @@ instrument, and `list-windows` reports the client size capture really gets.
 
 **Windows-only paths cannot be tested here**: capture, window enumeration,
 resizing and placement, the installer scripts, anything touching a live
-X-Plane, and three things in the GUI -- `pythonw.exe`, `CTRL_BREAK_EVENT` as
-the way Stop reaches the daemon, and `os.startfile`.
+X-Plane, and these in the GUI -- `pythonw.exe`, the daemon reading end of
+file on its stdin pipe when the GUI closes it or dies (and the
+`CTRL_BREAK_EVENT` fallback behind it), `os.startfile`, the pystray icon itself,
+the `winreg` Run entry, and the named mutex. The tray's decisions, the
+login command line and the single-instance hand-over are tested against
+fakes; the calls that reach Windows are not.
+
+**Stop is closing a pipe, not sending a signal.** The GUI runs under
+`pythonw.exe`, which has no console, and `CTRL_BREAK_EVENT` goes through
+`GenerateConsoleCtrlEvent`, which only reaches processes sharing the sender's
+console -- so a signal-only Stop would, by the Win32 documentation, fall
+through to `terminate()` and skip the daemon's `finally`. Instead the daemon
+runs with `--stop-on-eof` and the GUI holds its stdin open
+(`CommandRunner(stop_by_closing_stdin=True)`); closing it is Stop, and the OS
+closes it when the GUI dies, so the daemon is never orphaned. The signal stays
+as the second step. The flag is opt-in on purpose -- `run < /dev/null` would
+otherwise exit at once -- and for the same reason only the daemon's runner
+gets a pipe: a one-shot child's stdin is `DEVNULL`, which a `--stop-on-eof`
+child would read as "stop now".
+
+**Nothing on the tray's thread may touch Tk -- `root.after` included.**
+pystray calls its menu callbacks on its own thread, and the single-instance
+listener has another. Both only ever `put` an action name on `app.actions`,
+which `app._poll` drains on the Tk thread with the children's output. If you
+find yourself calling into the window from a callback, put it on the queue.
 
 **Only `[window_management]` sizes or moves a window, and nothing else does at
 all.** Opening a capture finds its window and changes nothing about it. There
@@ -322,6 +392,19 @@ None of these couplings is visible to the type checker:
 | `clipped_edges` or `CLIP_MARGIN` | `test_gui_checks.py` -- the margin is 0 because the ink extents were measured across the corpus, and a test keeps that measurement true; the calibration editor and `run -v` share the function |
 | a tab class name, or the setup steps | `test_gui_wizard.py` -- every step in `gui/wizard.py` names its tab by class name, and the test resolves each through `tabs.tab_index` |
 | a flag `tools/make_zip.py` takes, or how the version is stamped | `test_release.py` -- the workflow's own `python tools/make_zip.py ...` line is parsed by `build_parser()`, and the manifest and the lock are checked to agree about the version |
+| the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
+| the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
+| the radio lines in `radios.py` (`RADIO_SELECTED`, `RADIO_UNKNOWN`, `RADIO_DETAIL`) | `test_gui_logparse.py` -- `parse_radio_line` / `parse_radio_detail` are fed the records a real `RadioBoard` and a real `DisplayPipeline` log over synthetic frames |
+| what `dump-radios` prints (`radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`) | `test_gui_logparse.py` -- `parse_radio_dump` is fed the real command's output over a synthetic frame with boxes on two displays; `test_gui_nav_com.py` hands the NAV/COM tab the real command's output for the argv the tab built |
+| `dump-radios --region` (`config.region_argument` / `parse_region_arguments`) | `test_main.py` -- the GUI's argv, built from `region_argument`s, is run through the real command; `test_gui_nav_com.py` reads the tab's own `--region` values back through the parser |
+| `radios.region_rect` or `half_rects` | `test_gui_geometry.py` -- `geometry.region_geometry` / `half_pixels` (what the NAV/COM editor draws) are compared with them over several frame sizes; `test_gui_nav_com.py` reads the box and its midline back off the canvas |
+| any state, profile or radio line the Run tab shows | `test_gui_status.py` -- `DaemonStatus` is fed the real producers' lines; `test_gui_background.py` takes them through the Run tab to the tray tooltip |
+| `profiles.parse_profile` / `load_profiles`, or the profile format | `test_gui_profileio.py` -- every file the window writes (new, switched on, `[radios]` added or removed) is read back with `profiles.load_profile`, and the shipped commented example must survive an edit byte for byte outside the part changed |
+| the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
+| the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a save from the Settings form, and `document_from_config` writes one back through `radios_document`; `test_config_migrate.py` -- an update keeps it as written |
+| which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |
+| the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
+| `--stop-on-eof`, or which runner holds its child's stdin | `test_gui_app.py` -- the argv `start_daemon` builds carries the flag *and* the daemon's runner holds a pipe; `test_gui_runner.py` stops a real `run --stop-on-eof` that way, and kills its parent to show it is not orphaned |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
 
 Fix the GUI in the same commit; do not weaken the test. A GUI that has drifted
@@ -382,6 +465,8 @@ commit, not afterwards.
 | what has been tested on real hardware | the *Verified offline* / *Not verified here* sections of `docs/DEVELOPER.md` |
 | how a release is built, versioned or published | the *Releasing* section of `docs/DEVELOPER.md`, and the short version in `README.md` |
 | what every command prints before it starts | the *Reading the debug output* section of `docs/PIPELINE.md` |
+| the aircraft profile format or its matching rules | the `profiles.py` docstring, `src/profiles/example.toml` (users copy it), the *Per-aircraft profiles* section of `docs/PIPELINE.md`, and `README.md`'s *A profile for your aircraft* |
+| the radio box detector, `[radios]`, or its datarefs | the *NAV/COM tuning box* section of `docs/PIPELINE.md` (and its debug-output table), `README.md`'s *Which COM and NAV row the knobs tune*, the `[radios]` block in `src/config.example.toml` and `src/profiles/example.toml`, the plugin docstring |
 | what either installer asks the user, or installs for them | `README.md`'s install steps, and the script's own comment-based help (`.DESCRIPTION`) |
 
 **The Mermaid diagrams in `docs/` must be re-rendered to confirm they still

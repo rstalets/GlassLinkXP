@@ -68,6 +68,12 @@ EXCLUDED_FILES = frozenset({
 
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".bak")
 
+#: The aircraft profiles folder ships with exactly these files in it. Any other
+#: profile in a developer's src/profiles/ is a profile for *their* aircraft,
+#: and a zip that carried it would apply their pages to a stranger's aircraft.
+PROFILES_DIR = "profiles"
+SHIPPED_PROFILES = frozenset({"example.toml"})
+
 #: A release number, PEP 440's common shapes only: 1.2.3, 1.2.3rc1,
 #: 1.2.3.post1, 1.2.3.dev1. Deliberately narrow -- a tag that is not one of
 #: these is a mistake to stop at, not a string to write into the manifest.
@@ -152,6 +158,8 @@ def should_include(relative: Path) -> bool:
         return False
     if len(relative.parts) == 1 and relative.name in EXCLUDED_FILES:
         return False
+    if relative.parts[0] == PROFILES_DIR:
+        return len(relative.parts) == 2 and relative.name in SHIPPED_PROFILES
     if relative.as_posix() == VERSION_MEMBER:
         # Only ever the one this build writes. A VERSION file in a working
         # tree came from somewhere else -- an installed copy copied back, an

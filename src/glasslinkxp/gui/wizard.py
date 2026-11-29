@@ -7,12 +7,18 @@ the "does this look finished?" checks are all testable without a display.
 The wizard is a *bar*, not a tab, and that is the whole design. A tab full of
 "go there" buttons sends somebody off to do a step and then has nothing more
 to say: they finish, and the way back is to remember which tab they came from
-and which of six things they had done. The bar stays on screen while they work
+and which of the steps they had done. The bar stays on screen while they work
 in whichever tab the step needs, so the answer to "where was I?" is always
 in front of them.
 
+One step is optional and says so in its title: the NAV/COM boxes. It has no
+check at all, because "not drawn" is a perfectly finished answer for somebody
+who does not want the radio datarefs -- a question there would only ever be a
+nag. It comes after the Cells step rather than straight after the strip,
+whose Back button the Cells step's instruction relies on.
+
 A check answers "does this look finished?" and never blocks: a "no" becomes a
-question. Two of the six steps are the user looking at a picture and deciding
+question. Two of the steps are the user looking at a picture and deciding
 it is right, which nothing here can see, and the two checks that do exist can
 be fooled by a config that was hand-edited or that happens to match a default.
 A check that cannot tell a finished step from an unusual one, but refuses
@@ -140,6 +146,15 @@ STEPS: tuple[Step, ...] = (
         "background. If a cell is clipped, press Back and fix the box; if it looks "
         "right but reads wrong, type what it should say and run the tuner.",
         "CellsTab",
+    ),
+    Step(
+        "radios",
+        "Optional: mark the NAV and COM boxes",
+        "Only if a Stream Deck button should show which NAV/COM row is selected. "
+        "Pick a display, drag a box over the standby frequencies of both rows, press "
+        "Check, then Save -- to the default, or to one aircraft's profile. Not using "
+        "it? Press Next.",
+        "RadiosTab",
     ),
     Step(
         "watch",

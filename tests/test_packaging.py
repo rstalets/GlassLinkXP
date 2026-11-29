@@ -29,6 +29,7 @@ MUST_SHIP = (
     "glasslinkxp.cmd",                    # the launchers
     "glasslinkxp-gui.cmd",
     "config.example.toml",                # what a new config is seeded from
+    "profiles/example.toml",              # the aircraft profile to copy
     "xppython3/PI_GlassLinkXP.py",        # the X-Plane side
     "scripts/install-xplane-plugin.ps1",
     "README.md",
@@ -148,3 +149,96 @@ def test_the_version_file_is_package_data():
     match = re.search(r"(?m)^glasslinkxp = \[([^\]]*)\]", manifest)
     assert match, "no package-data entry for glasslinkxp"
     assert "VERSION" in match.group(1)
+
+
+def test_the_installer_keeps_the_users_aircraft_profiles():
+    """Profiles are the user's files, one per aircraft, in a folder.
+
+    So the folder has to be in the list kept across an update, and copied
+    with -Recurse both ways: Copy-Item copies a folder without it as an empty
+    folder, which would put back a profiles directory with nothing in it.
+    """
+    text = (SHIPPED / "install.ps1").read_text(encoding="utf-8")
+    keep = re.search(r"\$Keep = ((?:'[^']+',?\s*)+)", text)
+    assert keep, "could not find the installer's list of files to keep"
+    assert "profiles" in re.findall(r"'([^']+)'", keep.group(1))
+    set_aside = re.search(r"Copy-Item \$from \(Join-Path \$kept \$name\)([^;]*);", text)
+    assert set_aside and "-Recurse" in set_aside.group(1)
+    put_back = re.search(r"Copy-Item \(Join-Path \$kept '\*'\) \$Target([^\n]*)", text)
+    assert put_back and "-Recurse" in put_back.group(1)
+
+
+def test_the_example_profile_loads_and_can_never_apply():
+    """It ships into the folder the daemon reads, so it must be inert there."""
+    from glasslinkxp.profiles import AircraftIdentity, load_profile, select
+
+    example = load_profile(SHIPPED / "profiles" / "example.toml")
+    assert example.enabled is False
+    assert example.screens, "an example with no page in it shows nothing"
+    # Even switched on, nothing real is called this: ICAO type codes are at
+    # most four characters.
+    enabled = type(example)(**{**example.__dict__, "enabled": True})
+    for code in example.icao:
+        assert len(code) > 4
+    assert select([example], AircraftIdentity(icao=example.icao[0])).profile is None
+    assert select([enabled], AircraftIdentity(icao=example.icao[0])).profile is enabled
+
+
+# ---------------------------------------------------------------------------
+# Updating over a running copy
+# ---------------------------------------------------------------------------
+#
+# With start at login the app is normally running from %APPDATA%\GlassLinkXP
+# while an update replaces it, and Windows will not delete an open file. These
+# read the script as text: there is no PowerShell here, so whether the checks
+# work on a real desktop is in docs/DEVELOPER.md's *Not verified here*.
+
+
+def _installer() -> str:
+    return (SHIPPED / "install.ps1").read_text(encoding="utf-8")
+
+
+def test_the_installer_looks_for_a_running_copy_before_it_touches_anything():
+    text = _installer()
+    check = text.index("Get-InstalledProcesses $Target")
+    assert check < text.index("Write-Step 'Setting your configuration aside'"), \
+        "a cancel at the running-copy question must leave nothing behind"
+    assert check < text.index("Remove-Item -Recurse -Force $Target")
+
+
+def test_a_running_copy_is_found_by_its_path_and_its_children_are_taken_too():
+    """The venv's python.exe is a launcher; the interpreter holding the venv's
+    files open is its child, running from uv's own Python folder."""
+    text = _installer()
+    body = text[text.index("function Get-InstalledProcesses"):]
+    body = body[:body.index("\n}\n")]
+    assert "Win32_Process" in body
+    assert "ExecutablePath" in body and "CommandLine" in body
+    assert "ParentProcessId" in body, "descendants of a match are included"
+    assert "$PID" in body, "and the installer never counts itself"
+
+
+def test_the_user_is_asked_to_close_it_and_offered_a_stop():
+    text = _installer()
+    assert "Stop-Process" in text
+    assert re.search(r"Read-Host '[^']*stop it now[^']*'", text)
+
+
+def test_a_failed_removal_puts_the_users_files_back_and_says_where_they_are():
+    text = _installer()
+    removal = text[text.index("Write-Step 'Removing the installed app'"):]
+    removal = removal[:removal.index("New-Item -ItemType Directory -Force -Path $Target | Out-Null\n\n")]
+    assert "try {" in removal and "catch {" in removal
+    assert "Remove-Item -Recurse -Force $Target -ErrorAction Stop" in removal
+    failed = removal[removal.index("if (-not $removed)"):]
+    assert "Copy-Item (Join-Path $kept '*') $Target -Recurse" in failed
+    assert 'Write-Host "    $kept"' in failed, "the set-aside copy is named, not lost in %TEMP%"
+    assert "Fail " in failed
+
+
+def test_the_installers_help_says_what_happens_to_a_running_copy():
+    help_text = _installer().split("#>", 1)[0]
+    description = help_text[help_text.index(".DESCRIPTION"):help_text.index(".PARAMETER")]
+    assert "running" in description and "close it" in description
+    force = help_text[help_text.index(".PARAMETER Force"):]
+    assert "stopping" in force.split(".PARAMETER", 2)[1]

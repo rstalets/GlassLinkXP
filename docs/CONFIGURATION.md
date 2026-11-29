@@ -40,6 +40,12 @@ Compare each cell against the previous frame and only re-read the ones whose pix
 
 How much a pixel has to move (0-255) to count as changed. Too low and anti-aliasing noise re-reads every frame; too high and a real change is missed.
 
+### `profiles_dir`
+
+*Aircraft profiles folder* — text (a path or a name). Default: `'profiles'`.
+
+The folder of aircraft profiles: one TOML file per aircraft, holding the softkey pages that are right for that aircraft and no other. While X-Plane is running the loaded aircraft is read every few seconds, and the profile naming it -- by ICAO code, or by part of its .acf file name -- replaces the default pages from the Pages file. With no profile matching, the default pages apply exactly as before. A relative path is relative to config.toml. While monitoring, a saved edit takes effect within a few seconds. The profiles command (glasslinkxp profiles) lists them and says which one an aircraft would get.
+
 
 ## Pop-out windows — `[window_management]`
 
@@ -49,7 +55,7 @@ Whether GlassLinkXP opens, sizes and positions the PFD and MFD pop-outs itself, 
 
 *Manage the pop-out windows* — true or false. Default: `true`.
 
-Pops out the PFD and MFD if they are not already open, sizes them, and puts them in the top-left corner of the monitor X-Plane is on. Also reopens a pop-out you close while running. Turn off to place the windows yourself -- the right call if a pop-out feeds avionics hardware whose size and position must not change.
+Pops out the PFD and MFD if they are not already open, sizes them, and puts them in the top-left corner of the monitor X-Plane is on -- as soon as X-Plane appears, if GlassLinkXP was started first. Also reopens a pop-out you close while running. Turn off to place the windows yourself -- the right call if a pop-out feeds avionics hardware whose size and position must not change.
 
 ### `size`
 
@@ -231,7 +237,7 @@ How far a pixel has to sit from the cell's dominant tone to count as ink. Lower 
 
 ## Background colour — `[color]`
 
-Each cell's background is classified black / white / yellow / red and published next to the label, so a button can show that a softkey is selected or that the sim is warning about something. Check these against your own display with the Colours tab and move them to fit what it prints -- the shipped defaults have not been checked against a real G1000 frame.
+Each cell's background is classified black / white / yellow / red and published next to the label, so a button can show that a softkey is selected or that the sim is warning about something. Check these against your own display with the Colours tab and move them to fit what it prints -- the shipped defaults have not been checked against a real G1000 frame. The radio_ settings below are the same kind of question asked of the NAV and COM frequency boxes: which row's standby frequency is drawn in cyan, which is the row the tuning box is on.
 
 ### `enabled`
 
@@ -280,6 +286,42 @@ Start of the yellow window.
 *Yellow hue, to* — a whole number. Default: `40`.
 
 End of the yellow window.
+
+### `radio_hue_min`
+
+*Radio cyan hue, from* — a whole number. Default: `80`.
+
+Start of the hue window (OpenCV 0-179) that counts as the cyan of the selected row's standby frequency in a NAV or COM box. The default comes from one JPEG screenshot, where those digits measured 89-91, the sky beside the PFD's box about 115 and the green active frequency about 60 -- not from a capture. Check it with dump-radios, which prints the median hue of each row's coloured text. These settings apply only to boxes given a rectangle under [radios]; with none, nothing is measured.
+
+### `radio_hue_max`
+
+*Radio cyan hue, to* — a whole number. Default: `100`.
+
+End of that hue window.
+
+### `radio_saturation_min`
+
+*Radio cyan saturation, from* — a whole number. Default: `100`.
+
+A pixel must be at least this saturated to count as cyan. White digits -- the row that is not selected -- are unsaturated; the cyan ones measured 179 and up in the screenshot.
+
+### `radio_value_min`
+
+*Radio cyan brightness, from* — a whole number. Default: `80`.
+
+A pixel must be at least this bright to count as cyan: the hue of a near-black pixel is noise. Between the box background (about 32 in the screenshot) and the anti-aliased edges of the cyan digits (114 and up). A display dimmed below it reads as unknown, never as the wrong row.
+
+### `radio_min_fraction`
+
+*Radio row needs at least* — a number. Default: `0.02`.
+
+The fraction of a row's half of the rectangle that has to be cyan before that row can be the selected one. A rectangle drawn tightly round the standby digits measured about 0.2 in the screenshot, a sloppy one taking in the active frequency as well about 0.05, the unselected row 0.
+
+### `radio_ratio`
+
+*Radio row must beat the other by* — a number. Default: `3.0`.
+
+...and at least this many times the other row's fraction. Anything else publishes 0, unknown. A selected row has a whole frequency in cyan and the other has none, so the real ratio is enormous; this only keeps a few stray pixels from deciding. Must be above 1.
 
 
 ## Publishing — `[publish]`

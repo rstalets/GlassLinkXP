@@ -13,6 +13,12 @@
 #
 # `g1000 screen-template --display pfd` prints a starting block from whatever is
 # on screen right now.
+#
+# These are the DEFAULT pages: they apply whenever no aircraft profile matches
+# the loaded aircraft. A page that is only right for one aircraft -- most of
+# them; the SR22 has ENGINE where the Phenom 300 has SYSTEM -- belongs in that
+# aircraft's profile instead (profiles/example.toml beside config.toml), where
+# the same [[screen]] blocks work unchanged.
 
 [[screen]]
 name = "xpdr-code"

@@ -35,10 +35,17 @@ NOT_IN_THE_FORM: dict[str, str] = {
     "DisplayConfig.key": "the display's name is the TOML table name, edited with the tab itself",
     "DisplayConfig.geometry": "a subsection, shown as its own group of fields",
     "AppConfig.displays": "the list of displays, shown as one tab per display",
+    "AppConfig.config_dir": "where the config file was read from -- not a setting, and not "
+                            "read from the file",
     "AppConfig.ocr": "a subsection",
     "AppConfig.color": "a subsection",
     "AppConfig.publish": "a subsection",
     "AppConfig.window_management": "a subsection",
+    "AppConfig.radios": "the NAV/COM frequency box rectangles, [radios.<display>]: "
+                        "rectangles on a picture of the display, so they are drawn on a "
+                        "frame rather than typed as numbers (the NAV/COM tab), and "
+                        "an aircraft profile can replace them -- a form of four numbers "
+                        "per box would offer the wrong tool for both",
 }
 
 
@@ -104,6 +111,16 @@ APP = Group(
         Setting("change_tolerance", "int", "Change tolerance",
                 "How much a pixel has to move (0-255) to count as changed. Too low and "
                 "anti-aliasing noise re-reads every frame; too high and a real change is missed."),
+        Setting("profiles_dir", "path", "Aircraft profiles folder",
+                "The folder of aircraft profiles: one TOML file per aircraft, holding the "
+                "softkey pages that are right for that aircraft and no other. While X-Plane "
+                "is running the loaded aircraft is read every few seconds, and the profile "
+                "naming it -- by ICAO code, or by part of its .acf file name -- replaces "
+                "the default pages from the Pages file. With no profile matching, the "
+                "default pages apply exactly as before. A relative path is relative to "
+                "config.toml. While monitoring, a saved edit takes effect within a few seconds. "
+                "The profiles command (glasslinkxp profiles) lists them and says which one an "
+                "aircraft would get."),
     ),
 )
 
@@ -130,8 +147,9 @@ WINDOW_MANAGEMENT = Group(
     (
         Setting("enabled", "bool", "Manage the pop-out windows",
                 "Pops out the PFD and MFD if they are not already open, sizes them, and "
-                "puts them in the top-left corner of the monitor X-Plane is on. Also "
-                "reopens a pop-out you close while running. Turn off to place the windows "
+                "puts them in the top-left corner of the monitor X-Plane is on -- as soon "
+                "as X-Plane appears, if GlassLinkXP was started first. Also reopens a "
+                "pop-out you close while running. Turn off to place the windows "
                 "yourself -- the right call if a pop-out feeds avionics hardware whose size "
                 "and position must not change."),
         Setting("size", "toml", "Pop-out size",
@@ -226,7 +244,9 @@ COLOR = Group(
     "next to the label, so a button can show that a softkey is selected or that the "
     "sim is warning about something. Check these against your own display with the "
     "Colours tab and move them to fit what it prints -- the shipped defaults have not "
-    "been checked against a real G1000 frame.",
+    "been checked against a real G1000 frame. The radio_ settings below are the same "
+    "kind of question asked of the NAV and COM frequency boxes: which row's standby "
+    "frequency is drawn in cyan, which is the row the tuning box is on.",
     (
         Setting("enabled", "bool", "Classify backgrounds", "Turn off to publish labels only."),
         Setting("ring_fraction", "float", "Sample ring",
@@ -246,6 +266,35 @@ COLOR = Group(
                 "the wrap."),
         Setting("yellow_hue_min", "int", "Yellow hue, from", "Start of the yellow window."),
         Setting("yellow_hue_max", "int", "Yellow hue, to", "End of the yellow window."),
+        Setting("radio_hue_min", "int", "Radio cyan hue, from",
+                "Start of the hue window (OpenCV 0-179) that counts as the cyan of the "
+                "selected row's standby frequency in a NAV or COM box. The default comes "
+                "from one JPEG screenshot, where those digits measured 89-91, the sky "
+                "beside the PFD's box about 115 and the green active frequency about 60 "
+                "-- not from a capture. Check it with dump-radios, which prints the "
+                "median hue of each row's coloured text. These settings apply only to "
+                "boxes given a rectangle under [radios]; with none, nothing is measured."),
+        Setting("radio_hue_max", "int", "Radio cyan hue, to",
+                "End of that hue window."),
+        Setting("radio_saturation_min", "int", "Radio cyan saturation, from",
+                "A pixel must be at least this saturated to count as cyan. White digits -- "
+                "the row that is not selected -- are unsaturated; the cyan ones measured "
+                "179 and up in the screenshot."),
+        Setting("radio_value_min", "int", "Radio cyan brightness, from",
+                "A pixel must be at least this bright to count as cyan: the hue of a "
+                "near-black pixel is noise. Between the box background (about 32 in the "
+                "screenshot) and the anti-aliased edges of the cyan digits (114 and up). "
+                "A display dimmed below it reads as unknown, never as the wrong row."),
+        Setting("radio_min_fraction", "float", "Radio row needs at least",
+                "The fraction of a row's half of the rectangle that has to be cyan before "
+                "that row can be the selected one. A rectangle drawn tightly round the "
+                "standby digits measured about 0.2 in the screenshot, a sloppy one taking "
+                "in the active frequency as well about 0.05, the unselected row 0."),
+        Setting("radio_ratio", "float", "Radio row must beat the other by",
+                "...and at least this many times the other row's fraction. Anything else "
+                "publishes 0, unknown. A selected row has a whole frequency in cyan and the "
+                "other has none, so the real ratio is enormous; this only keeps a few "
+                "stray pixels from deciding. Must be above 1."),
     ),
 )
 

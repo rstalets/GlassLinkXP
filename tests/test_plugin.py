@@ -25,22 +25,33 @@ class FakeXP:
         self.messages = []
         self.logs = []
         self.flight_loops = []
+        #: What getNthAircraftModel returns for index 0: (file name, full
+        #: path), as XPPython3 documents it -- or an exception to raise.
+        self.user_aircraft = ("Cessna_172SP.acf", "/X-Plane 12/Aircraft/Cessna_172SP.acf")
+        self.model_calls = []
+
+    def getNthAircraftModel(self, index):
+        self.model_calls.append(index)
+        if isinstance(self.user_aircraft, Exception):
+            raise self.user_aircraft
+        return self.user_aircraft
 
     def log(self, message):
         self.logs.append(message)
 
     def registerDataAccessor(self, name, dataType, writable, **kwargs):
-        assert dataType in (self.Type_Data, self.Type_Int) and writable == 1
+        assert dataType in (self.Type_Data, self.Type_Int) and writable in (0, 1)
         # An Int dataref must be registered with the int callbacks and a Data
         # dataref with the data ones: X-Plane types the dataref here, and a
-        # mismatch is a dataref that reads as 0 forever.
-        if dataType == self.Type_Int:
-            assert set(kwargs) >= {"readInt", "writeInt"}, kwargs
-            assert "readData" not in kwargs and "writeData" not in kwargs
-        else:
-            assert set(kwargs) >= {"readData", "writeData"}, kwargs
-            assert "readInt" not in kwargs and "writeInt" not in kwargs
-        self.accessors[name] = dict(kwargs, dataType=dataType)
+        # mismatch is a dataref that reads as 0 forever. A read-only one has
+        # no write callback, and a writable one must have one.
+        read, write = ("readInt", "writeInt") if dataType == self.Type_Int else (
+            "readData", "writeData")
+        other = {"readInt", "writeInt", "readData", "writeData"} - {read, write}
+        assert read in kwargs, kwargs
+        assert (write in kwargs) == (writable == 1), kwargs
+        assert not other & set(kwargs), kwargs
+        self.accessors[name] = dict(kwargs, dataType=dataType, writable=writable)
         return f"accessor:{name}"
 
     def unregisterDataAccessor(self, accessor):
@@ -77,12 +88,13 @@ def plugin(monkeypatch):
 
 def test_creates_a_label_and_a_colour_dataref_per_cell(plugin):
     instance, fake_xp = plugin
-    assert len(fake_xp.accessors) == 48  # 24 labels + 24 backgrounds
+    # 24 labels + 24 backgrounds + 2 radio rows + the aircraft
+    assert len(fake_xp.accessors) == 51
     assert "glasslinkxp/softkey/pfd/1" in fake_xp.accessors
     assert "glasslinkxp/softkey/mfd/12" in fake_xp.accessors
     assert "glasslinkxp/softkey/pfd/1/bg" in fake_xp.accessors
     assert "glasslinkxp/softkey/mfd/12/bg" in fake_xp.accessors
-    assert len(instance.buffers) == 24 and len(instance.ints) == 24
+    assert len(instance.buffers) == 24 and len(instance.ints) == 26
     assert fake_xp.accessors["glasslinkxp/softkey/pfd/1"]["dataType"] == fake_xp.Type_Data
     assert fake_xp.accessors["glasslinkxp/softkey/pfd/1/bg"]["dataType"] == fake_xp.Type_Int
     assert fake_xp.messages, "custom datarefs should be announced to DataRefEditor"
@@ -168,3 +180,96 @@ def test_the_plugin_does_no_per_frame_work(plugin):
     assert not fake_xp.flight_loops
     instance.XPluginStop()
     assert not fake_xp.accessors
+
+
+# ---------------------------------------------------------------------------
+# glasslinkxp/aircraft/acf: the daemon reads it to pick an aircraft profile
+# ---------------------------------------------------------------------------
+
+
+def _read_acf(instance):
+    """Read the dataref the way X-Plane does: the length, then the bytes."""
+    name = "glasslinkxp/aircraft/acf"
+    length = instance.read_acf(name, None, 0, 0)
+    out = bytearray(length)
+    got = instance.read_acf(name, out, 0, length)
+    return bytes(out[:got])
+
+
+def test_the_aircraft_dataref_is_read_only_data(plugin):
+    _instance, fake_xp = plugin
+    entry = fake_xp.accessors["glasslinkxp/aircraft/acf"]
+    assert entry["dataType"] == fake_xp.Type_Data
+    assert entry["writable"] == 0
+    assert "writeData" not in entry
+    assert any(m[2] == "glasslinkxp/aircraft/acf" for m in fake_xp.messages)
+
+
+def test_the_aircraft_dataref_reads_the_user_aircraft_file_name(plugin):
+    instance, fake_xp = plugin
+    assert _read_acf(instance) == b"Cessna_172SP.acf"
+    assert set(fake_xp.model_calls) == {0}, "index 0 is the user's aircraft"
+
+
+def test_the_aircraft_dataref_follows_an_aircraft_change_with_no_message(plugin):
+    """Read lazily, so a new aircraft is simply the next answer."""
+    instance, fake_xp = plugin
+    assert _read_acf(instance) == b"Cessna_172SP.acf"
+    fake_xp.user_aircraft = ("Phenom 300 (G1000).acf", "/Aircraft/Phenom/Phenom 300 (G1000).acf")
+    assert _read_acf(instance) == "Phenom 300 (G1000).acf".encode()
+
+
+def test_the_aircraft_dataref_reads_through_the_daemons_decoder(plugin):
+    """The plugin writes, the daemon decodes: the two ends of one dataref.
+
+    X-Plane's Web API hands a byte array over as base64, which is the shape
+    ``aircraft._decode`` is built for. Non-ASCII survives as UTF-8.
+    """
+    import base64
+
+    from glasslinkxp.aircraft import _decode
+
+    instance, fake_xp = plugin
+    fake_xp.user_aircraft = ("Cessna_172_Ünïcode.acf", "/x")
+    wire = base64.b64encode(_read_acf(instance)).decode("ascii")
+    assert _decode(wire) == "Cessna_172_Ünïcode.acf"
+
+
+def test_the_aircraft_dataref_never_raises_out_of_its_callback(plugin):
+    instance, fake_xp = plugin
+    fake_xp.user_aircraft = RuntimeError("no aircraft loaded yet")
+    assert instance.read_acf("glasslinkxp/aircraft/acf", None, 0, 0) == 0
+    assert _read_acf(instance) == b""
+    fake_xp.user_aircraft = None  # not a tuple at all
+    assert _read_acf(instance) == b""
+    # A buffer that cannot be written to is the callback's problem, not X-Plane's.
+    fake_xp.user_aircraft = ("A.acf", "/A.acf")
+    assert instance.read_acf("glasslinkxp/aircraft/acf", object(), 0, 5) == 0
+
+
+def test_the_aircraft_dataref_honours_offset_and_length(plugin):
+    instance, fake_xp = plugin
+    fake_xp.user_aircraft = ("ABCDEFGH.acf", "/x")
+    out = bytearray(3)
+    assert instance.read_acf("glasslinkxp/aircraft/acf", out, 2, 3) == 3
+    assert bytes(out) == b"CDE"
+
+
+def test_the_radio_rows_are_writable_int_datarefs(plugin):
+    """Int, like /bg: the daemon sends a Python int, and an Int dataref takes a
+    bare JSON number. A Data dataref here would reject every write."""
+    from glasslinkxp.radios import DATAREF_NAMES
+
+    instance, fake_xp = plugin
+    for name in DATAREF_NAMES:
+        accessor = fake_xp.accessors[name]
+        assert accessor["dataType"] == fake_xp.Type_Int
+        assert accessor["writable"] == 1
+        assert instance.read_int(name) == 0, "unknown until the daemon says"
+        instance.write_int(name, 2)
+        assert instance.read_int(name) == 2
+        instance.write_int(name, 1.0)
+        assert instance.read_int(name) == 1
+    assert any(name in str(m) for m in fake_xp.messages for name in DATAREF_NAMES), \
+        "announced to DataRefEditor like the rest"
+

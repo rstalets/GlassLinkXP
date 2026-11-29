@@ -42,8 +42,45 @@ class RecordingPublisher:
     def publish(self, values) -> None:
         self.values.update(values)
 
+    def reset(self) -> None:
+        self.resets = getattr(self, "resets", 0) + 1
+
     def close(self) -> None:
         self.closed = True
+
+
+class OfflineIdentity:
+    """Stands in for the aircraft-identity reader: no X-Plane to ask here.
+
+    Autouse, so that no test reaches for localhost:8086 by accident -- a live
+    `run` builds a real reader, and these tests fake the desktop, not the
+    network. A test that wants an aircraft sets ``identity``.
+    """
+
+    identity = None
+    instances: list = []
+
+    def __init__(self, config, session=None):
+        self.resets = 0
+        self.closed = False
+        OfflineIdentity.instances.append(self)
+
+    def read(self):
+        return OfflineIdentity.identity
+
+    def reset(self):
+        self.resets += 1
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def offline_identity(monkeypatch):
+    OfflineIdentity.identity = None
+    OfflineIdentity.instances = []
+    monkeypatch.setattr(main_module, "IdentityReader", OfflineIdentity)
+    return OfflineIdentity
 
 
 @pytest.fixture
@@ -225,7 +262,7 @@ def test_gui_opens_the_window(monkeypatch):
     """The subcommand exists and hands the config path to the GUI."""
     seen = {}
 
-    def fake_launch(config_path=None):
+    def fake_launch(config_path=None, tray=False):
         seen["path"] = config_path
         return 0
 
@@ -237,7 +274,7 @@ def test_gui_opens_the_window(monkeypatch):
 def test_gui_still_opens_when_the_config_file_is_not_there_yet(monkeypatch, tmp_path):
     """Making that file is one of the things the GUI is for, so a missing one
     is not the error it is for every other subcommand."""
-    monkeypatch.setattr("glasslinkxp.gui.launch", lambda config_path=None: 0)
+    monkeypatch.setattr("glasslinkxp.gui.launch", lambda config_path=None, tray=False: 0)
     assert main(["-c", str(tmp_path / "not-yet.toml"), "gui"]) == 0
 
 
@@ -252,7 +289,7 @@ def test_gui_refuses_a_config_file_that_is_broken_rather_than_absent(monkeypatch
     """
     opened = []
     monkeypatch.setattr("glasslinkxp.gui.launch",
-                        lambda config_path=None: opened.append(config_path) or 0)
+                        lambda config_path=None, tray=False: opened.append(config_path) or 0)
 
     broken = tmp_path / "broken.toml"
     broken.write_text("[color]\nvalue_max = 300\n", encoding="utf-8")
@@ -269,12 +306,12 @@ def test_every_other_command_still_refuses_a_missing_config(tmp_path):
     assert main(["-c", str(tmp_path / "nope.toml"), "synth", "--out", str(tmp_path)]) == 2
 
 
-# -- reopening a pop-out the user closed ------------------------------------
+# -- waiting for X-Plane, and for its windows --------------------------------
 #
-# The capture backend reports its window closing, and with window management
-# on that is enough to act on: reopen the window and build a new capture on
-# it. There is no polling for this -- the signal arrives on its own, and the
-# only interval involved paces a reopen that failed.
+# The policy -- which display waits, when to look, when to manage -- is
+# monitor.CaptureMonitor's and is tested in tests/test_monitor.py. What is
+# tested here is the wiring: that `run` actually goes through it, with the
+# real loop, signals and `finally` around it.
 
 
 class _LostSource:
@@ -292,148 +329,286 @@ class _LostSource:
         self.closed = True
 
 
-def _report(managed=("pfd",), opened=()):
-    from glasslinkxp.windowmgr import DisplayOutcome, Report
+@pytest.fixture
+def signals():
+    """`run` installs its own handlers; put pytest's back afterwards."""
+    import signal
 
-    return Report(
-        outcomes=tuple(
-            DisplayOutcome(key, "opened" if key in opened else "already", "detail")
-            for key in managed
-        ),
-        xplane_running=True,
-    )
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in saved.items():
+        signal.signal(number, handler)
 
 
 @pytest.fixture
-def reopening(monkeypatch):
+def rebuilding(monkeypatch):
     """Window management and source building, both stood in for."""
-    calls = {"managed": 0, "built": []}
+    # Only the passes and the sources the *monitor* asks for: the run's own
+    # opening pass, before the loop, is what --once has always done.
+    calls = {"managed": [], "built": []}
 
     def fake_manage(config, *a, **kw):
-        calls["managed"] += 1
-        return calls["report"]
+        if "sleep" in kw:  # the waiting daemon's manager passes its own
+            calls["managed"].append(config)
+        from glasslinkxp.windowmgr import Report
+        return Report(xplane_running=True)
 
-    def fake_sources_for(displays, image, managed=frozenset()):
+    real_sources_for = main_module.sources_for
+
+    def fake_sources_for(displays, image):
+        if image is not None:
+            return real_sources_for(displays, image)
         calls["built"].append([d.key for d in displays])
         return {d.key: _LostSource(name=f"wgc:new-{d.key}", window_closed=False)
                 for d in displays}
 
-    calls["report"] = _report()
     monkeypatch.setattr(main_module.windowmgr, "manage_windows", fake_manage)
     monkeypatch.setattr(main_module, "sources_for", fake_sources_for)
+    monkeypatch.setattr(main_module, "_xplane_running", lambda config: True)
     return calls
 
 
-def _config(enabled=True):
-    from glasslinkxp.config import AppConfig, WindowManagementConfig
-
-    return AppConfig(
-        displays=(DisplayConfig(key="pfd", window_title="G1000 PFD"),),
-        window_management=WindowManagementConfig(enabled=enabled),
-    )
-
-
-def test_a_closed_window_is_reopened_and_captured_again(reopening):
-    config = _config()
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert reopening["managed"] == 1
-    assert sources["pfd"] is not old, "a dead capture cannot be reconnected"
-    assert sources["pfd"].name == "wgc:new-pfd"
-    assert old.closed, "and the old one has to be released"
-
-
-def test_a_window_the_user_reopened_themselves_is_recaptured_too(reopening):
-    """Management finds it already there, so nothing is 'opened' -- but the
-    capture attached to the window that was closed is dead regardless."""
-    reopening["report"] = _report(managed=("pfd",), opened=())
-    config = _config()
-    sources = {"pfd": _LostSource()}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert sources["pfd"].name == "wgc:new-pfd"
-
-
-def test_nothing_is_rebuilt_when_the_window_could_not_be_brought_back(reopening):
-    """X-Plane has gone too, say. The retry interval covers trying again."""
-    reopening["report"] = _report(managed=())
-    config = _config()
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert sources["pfd"] is old
-    assert not old.closed
-    assert reopening["built"] == []
-
-
-def test_window_management_switched_off_reopens_nothing(reopening):
-    config = _config(enabled=False)
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert sources["pfd"] is old
-    assert reopening["managed"] == 0, "not even a look at the desktop"
-
-
-def test_an_image_run_reopens_nothing(reopening):
-    """There is no window behind --image, and no sim to fire commands at."""
-    config = _config()
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, "frames/pfd.png", config.display("pfd"), sources)
-
-    assert sources["pfd"] is old
-    assert reopening["managed"] == 0
-
-
-def test_the_run_loop_acts_on_a_closed_window_without_being_asked_to_look(monkeypatch):
-    """The wiring, not the policy: a lost source reaches _reopen_closed.
+def test_the_run_loop_acts_on_a_closed_window_without_being_asked_to_look(
+    rebuilding, monkeypatch, signals
+):
+    """A lost source is dropped and rebuilt on the path every cycle takes.
 
     Checked through `main` rather than by reading the loop, because what makes
     this feature work is that the check sits on the path every cycle takes --
     a helper nothing calls would pass every test written about the helper.
     """
-    seen = []
-    monkeypatch.setattr(
-        main_module, "_reopen_closed",
-        lambda config, image, display, sources: seen.append(display.key),
-    )
-    monkeypatch.setattr(
-        main_module, "_open_sources",
-        lambda config, image, managed=frozenset(): {
-            d.key: _LostSource(name=f"wgc:{d.key}") for d in config.active_displays
-        },
-    )
+    lost = {d: _LostSource(name=f"wgc:{d}") for d in ("pfd", "mfd")}
+    monkeypatch.setattr(main_module, "_open_sources", lambda config, image: dict(lost))
 
     assert main(["run", "--once", "--publisher", "console"]) == 0
-    assert seen == ["pfd", "mfd"]
+    assert rebuilding["built"] == [["pfd"], ["mfd"]], "a dead capture cannot be reconnected"
+    assert len(rebuilding["managed"]) == 1, "one management pass for the pair"
+    assert all(source.closed for source in lost.values()), "the old ones are released"
 
 
-def test_a_healthy_source_is_left_alone_by_the_run_loop(monkeypatch):
-    seen = []
-    monkeypatch.setattr(
-        main_module, "_reopen_closed",
-        lambda config, image, display, sources: seen.append(display.key),
-    )
+def test_a_healthy_source_is_left_alone_by_the_run_loop(rebuilding, monkeypatch, signals):
     monkeypatch.setattr(
         main_module, "_open_sources",
-        lambda config, image, managed=frozenset(): {
+        lambda config, image: {
             d.key: _LostSource(name=f"wgc:{d.key}", window_closed=False)
             for d in config.active_displays
         },
     )
 
     assert main(["run", "--once", "--publisher", "console"]) == 0
-    assert seen == []
+    assert rebuilding["built"] == []
+    assert rebuilding["managed"] == []
+
+
+def test_an_image_run_rebuilds_nothing(rebuilding, frames, published, signals):
+    """There is no window behind --image, and no sim to fire commands at."""
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--once"]) == 0
+    assert rebuilding["built"] == []
+    assert rebuilding["managed"] == []
+
+
+def test_a_waiting_run_still_refuses_a_machine_that_cannot_capture(caplog):
+    """Waiting is for a window that is not there yet, not for one that never can be."""
+    import sys
+
+    if sys.platform == "win32":  # pragma: no cover
+        pytest.skip("this asserts the non-Windows path")
+    assert main(["run", "--publisher", "console"]) == 2
+    assert "requires Windows" in caplog.text
+
+
+class _WindowedImage:
+    """A PNG standing in for a pop-out: frames until its window is closed."""
+
+    def __init__(self, path):
+        from glasslinkxp.capture import ImageCapture
+
+        self._image = ImageCapture(path)
+        self.name = f"fake:{path}"
+        self.window_closed = False
+        self.closed = False
+
+    def grab(self):
+        return None if self.window_closed else self._image.grab()
+
+    def close(self):
+        self.closed = True
+
+
+def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
+    frames, monkeypatch, caplog, signals, offline_identity, tmp_path
+):
+    """The whole lifecycle through `main`, with only the desktop faked.
+
+    Starts with no X-Plane, finds it on the third look, reads real labels off
+    the captured windows and publishes them; then the sim quits, the windows
+    close, the daemon says it is waiting again and tells the publisher to
+    forget the session -- and a signal ends it through `finally`.
+
+    The aircraft rides along: once X-Plane is found its identity is read and
+    its profile selected, and when the sim quits the tracker is told too, so
+    the next session starts on the default pages and reads the aircraft
+    afresh.
+    """
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "phenom300.toml").write_text(
+        '[aircraft]\nicao = ["E55P"]\n[[screen]]\nname = "p"\ndisplay = "mfd"\n'
+        'match = { 2 = "MAP" }\nlabels = { 1 = "SYSTEM" }\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(main_module, "profiles_directory", lambda config: profiles)
+    from glasslinkxp.profiles import AircraftIdentity
+
+    offline_identity.identity = AircraftIdentity(icao="E55P", acf="Phenom300.acf")
+    import signal
+
+    from glasslinkxp import monitor as monitor_module
+    from glasslinkxp.capture import WindowNotFound
+    from glasslinkxp.windowmgr import Report
+
+    class World:
+        looks = 0
+        up = False
+        quit = False
+        built: list = []
+        managed: list = []
+
+        def xplane_running(self, config):
+            self.looks += 1
+            if self.looks == 3 and not self.quit:
+                self.up = True
+            return self.up
+
+        def sources_for(self, displays, image):
+            if not self.up:
+                raise WindowNotFound("no window")
+            built = {d.key: _WindowedImage(frames / "pfd_top.png") for d in displays}
+            self.built.extend(built.values())
+            return built
+
+        def quit_xplane(self):
+            self.quit, self.up = True, False
+            for source in self.built:
+                source.window_closed = True
+
+    world = World()
+
+    class Publisher(RecordingPublisher):
+        def publish(self, values):
+            super().publish(values)
+            if values.get("glasslinkxp/softkey/pfd/1") == "INSET" and not world.quit:
+                world.quit_xplane()
+
+        def reset(self):
+            super().reset()
+            signal.raise_signal(signal.SIGINT)
+
+    publisher = Publisher()
+    monkeypatch.setattr(main_module, "create_publisher", lambda *a, **k: publisher)
+    monkeypatch.setattr(main_module.capture_module, "require_live_capture", lambda: None)
+    monkeypatch.setattr(main_module, "_xplane_running", world.xplane_running)
+    monkeypatch.setattr(main_module, "sources_for", world.sources_for)
+    monkeypatch.setattr(
+        main_module.windowmgr, "manage_windows",
+        lambda config, **kw: world.managed.append(kw) or Report(xplane_running=True),
+    )
+    monkeypatch.setattr(monitor_module, "PROBE_INTERVAL", 0.0)
+
+    with caplog.at_level(logging.INFO, logger="glasslinkxp"):
+        assert main(["run", "--hz", "500"]) == 0
+
+    messages = [r.getMessage() for r in caplog.records]
+    order = [
+        "waiting for X-Plane", "X-Plane found", "pfd capturing", "mfd capturing",
+        "pfd window lost, waiting", "mfd window lost, waiting", "waiting for X-Plane",
+    ]
+    state_lines = [m for m in messages if m in order]
+    assert state_lines == order
+    assert messages.count("waiting for X-Plane") == 2, "once per wait, not once per look"
+    assert world.looks >= 3
+    assert any(m.startswith("[pfd] 1:INSET") for m in messages)
+    assert publisher.values["glasslinkxp/softkey/pfd/1"] == "INSET"
+    assert publisher.resets == 1, "the publisher is told the session ended"
+    assert publisher.closed, "and the signal still went through finally"
+    assert world.built and all(source.closed for source in world.built)
+    assert len(world.managed) >= 1 and all("sleep" in kw for kw in world.managed)
+    profile_lines = [m for m in messages if m.startswith("aircraft ")]
+    assert profile_lines == [
+        "aircraft E55P (Phenom300.acf): profile 'phenom300'",
+        "aircraft unknown, using the default pages",
+    ]
+    assert messages.index(profile_lines[0]) > messages.index("X-Plane found"), \
+        "nothing is asked of a sim that is not there"
+    (reader,) = offline_identity.instances
+    assert reader.resets == 1, "the identity reader forgets the session with the publisher"
+    assert reader.closed
+
+
+# ---------------------------------------------------------------------------
+# profiles
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def profile_folder(tmp_path):
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "phenom300.toml").write_text(
+        '[aircraft]\nname = "Embraer Phenom 300"\nicao = ["E55P"]\nacf = ["Phenom"]\n'
+        '[[screen]]\nname = "mfd-main"\ndisplay = "mfd"\nmatch = { 2 = "MAP" }\n'
+        'labels = { 1 = "SYSTEM" }\n',
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.toml"
+    config.write_text('[app]\nprofiles_dir = "profiles"\n', encoding="utf-8")
+    return config, folder
+
+
+def test_profiles_lists_what_it_found(profile_folder, capsys):
+    config, folder = profile_folder
+    assert main(["-c", str(config), "profiles"]) == 0
+    out = capsys.readouterr().out
+    assert str(folder.resolve()) in out
+    assert "phenom300: Embraer Phenom 300" in out
+    assert "icao E55P" in out and "acf Phenom" in out and "1 page(s)" in out
+
+
+def test_profiles_says_what_an_aircraft_would_select_in_runs_own_words(profile_folder, capsys):
+    from glasslinkxp.gui.logparse import PROFILE_DEFAULT, PROFILE_SELECTED, parse_profile_line
+
+    config, _folder = profile_folder
+    assert main(["-c", str(config), "profiles", "--icao", "e55p"]) == 0
+    out = capsys.readouterr().out
+    line = next(l for l in out.splitlines() if l.startswith("aircraft "))
+    assert parse_profile_line(line).outcome == PROFILE_SELECTED
+    assert parse_profile_line(line).profile == "phenom300"
+    assert "pages: mfd-main" in out
+
+    assert main(["-c", str(config), "profiles", "--acf", "Cirrus_SR22.acf"]) == 0
+    line = next(l for l in capsys.readouterr().out.splitlines() if l.startswith("aircraft "))
+    assert parse_profile_line(line).outcome == PROFILE_DEFAULT
+
+
+def test_profiles_exits_1_when_a_file_does_not_load(profile_folder, capsys):
+    config, folder = profile_folder
+    (folder / "broken.toml").write_text("[aircraft]\n", encoding="utf-8")
+    assert main(["-c", str(config), "profiles"]) == 1
+    out = capsys.readouterr().out
+    assert "not loaded:" in out and "broken.toml" in out
+    assert "phenom300" in out, "the good one is still listed"
+
+
+def test_profiles_live_asks_x_plane(profile_folder, capsys, offline_identity):
+    from glasslinkxp.profiles import AircraftIdentity
+
+    config, _folder = profile_folder
+    assert main(["-c", str(config), "profiles", "--live"]) == 1
+    assert "did not answer" in capsys.readouterr().out
+    offline_identity.identity = AircraftIdentity(icao="E55P", acf="Phenom300.acf")
+    assert main(["-c", str(config), "profiles", "--live"]) == 0
+    assert "aircraft E55P (Phenom300.acf): profile 'phenom300'" in capsys.readouterr().out
+    assert all(reader.closed for reader in offline_identity.instances)
 
 
 def test_dump_cells_writes_the_picture_the_daemon_actually_uses(tmp_path, monkeypatch):
@@ -521,3 +696,317 @@ def test_the_version_line_is_the_version_file(caplog, frames):
     with caplog.at_level(logging.INFO, logger="glasslinkxp"):
         assert main(["synth", "--out", str(frames)]) == 0
     assert f"GlassLinkXP {read_version(VERSION_FILE)}:" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# the NAV/COM tuning box
+# ---------------------------------------------------------------------------
+
+
+def _radio_config(tmp_path, display="pfd", extra=""):
+    import tomli_w
+
+    path = tmp_path / "config.toml"
+    path.write_text(tomli_w.dumps({"radios": synth.radio_region_tables(display)}) + extra,
+                    encoding="utf-8")
+    return path
+
+
+def test_run_publishes_which_row_each_box_is_on(frames, published, tmp_path):
+    config = _radio_config(tmp_path)
+    assert main(["-c", str(config), "run", "--image", str(frames / "radios.png"),
+                 "--once"]) == 0
+    assert published.values["glasslinkxp/radio/com"] == 1
+    assert published.values["glasslinkxp/radio/nav"] == 2
+    # Int datarefs: publish.py dispatches on the Python type.
+    assert type(published.values["glasslinkxp/radio/com"]) is int
+    assert published.values["glasslinkxp/softkey/pfd/1"] == "INSET", "labels as before"
+
+
+def test_run_with_no_boxes_configured_publishes_unknown(frames, published):
+    assert main(["run", "--image", str(frames / "radios.png"), "--once"]) == 0
+    assert published.values["glasslinkxp/radio/com"] == 0
+    assert published.values["glasslinkxp/radio/nav"] == 0
+
+
+def test_run_registers_the_radio_datarefs_with_the_publisher(frames, monkeypatch):
+    seen = {}
+
+    def capture(config, names):
+        seen["names"] = list(names)
+        return RecordingPublisher()
+
+    monkeypatch.setattr(main_module, "create_publisher", capture)
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--once"]) == 0
+    assert "glasslinkxp/radio/com" in seen["names"]
+    assert "glasslinkxp/radio/nav" in seen["names"]
+
+
+def test_run_logs_the_row_once_in_the_documented_words(frames, tmp_path, caplog):
+    config = _radio_config(tmp_path)
+    with caplog.at_level(logging.INFO):
+        assert main(["-c", str(config), "run", "--image", str(frames / "radios.png"),
+                     "--publisher", "console", "--once"]) == 0
+    assert "radio com: 1 (pfd)" in caplog.text
+    assert "radio nav: 2 (pfd)" in caplog.text
+
+
+def test_dump_radios_measures_every_box_and_writes_its_pictures(frames, tmp_path, capsys):
+    from glasslinkxp.gui import logparse
+
+    config = _radio_config(tmp_path)
+    out = tmp_path / "radios"
+    assert main(["-c", str(config), "dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    dumps = logparse.parse_radio_dump(printed.splitlines())
+    assert [(d.display, d.box, d.verdict) for d in dumps] == [("pfd", "nav", 2),
+                                                              ("pfd", "com", 1)]
+    com = dumps[1]
+    assert com.rows[0].fraction > 0.05 and com.rows[1].fraction == 0.0
+    assert 85 <= com.rows[0].hsv[0] <= 95, "the median hue is the cyan's"
+    assert com.rows[1].hsv is None, "white text is not saturated"
+    assert com.rect == pytest.approx(synth.RADIO_REGIONS["com"])
+    assert com.reason == "row 1 is cyan and row 2 is not"
+    for name in ("pfd_com_crop.png", "pfd_com_mask.png", "pfd_nav_crop.png",
+                 "pfd_nav_mask.png", "pfd_radios_overlay.png"):
+        assert (out / name).is_file(), name
+    assert not (out / "mfd_radios_overlay.png").exists(), "no boxes on the MFD"
+
+
+def test_dump_radios_says_so_when_nothing_is_configured(frames, tmp_path, capsys):
+    assert main(["dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(tmp_path / "r")]) == 0
+    printed = capsys.readouterr().out
+    assert "No radio boxes configured" in printed
+
+
+def test_dump_radios_can_measure_a_profiles_boxes(frames, tmp_path, capsys):
+    import tomli_w
+
+    from glasslinkxp.gui import logparse
+
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "c172.toml").write_text(
+        '[aircraft]\nicao = ["C172"]\n' + tomli_w.dumps({"radios": synth.radio_region_tables()}),
+        encoding="utf-8")
+    config = tmp_path / "config.toml"
+    config.write_text('[app]\nprofiles_dir = "profiles"\n', encoding="utf-8")
+    assert main(["-c", str(config), "dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(tmp_path / "r"), "--profile", "c172"]) == 0
+    printed = capsys.readouterr().out
+    assert "profile 'c172' [radios]" in printed
+    assert {d.box: d.verdict for d in logparse.parse_radio_dump(printed.splitlines())} == {
+        "com": 1, "nav": 2}
+    assert main(["-c", str(config), "dump-radios", "--image", str(frames / "radios.png"),
+                 "--out", str(tmp_path / "r"), "--profile", "nope"]) == 2
+
+
+def test_dump_radios_measures_a_rectangle_it_is_given_instead_of_a_saved_one(
+        frames, tmp_path, capsys):
+    """How the NAV/COM tab checks a box it has drawn and not saved: the GUI
+    writes each rectangle with config.region_argument, and this reads it back
+    through the real parser and command."""
+    from glasslinkxp.config import RadioRegion, region_argument
+    from glasslinkxp.gui import commands, logparse
+
+    drawn = [RadioRegion("pfd", box, *synth.RADIO_REGIONS[box]) for box in ("com", "nav")]
+    argv = commands.build_argv(
+        commands.DUMP_RADIOS,
+        {"image": str(frames / "radios.png"), "out": str(tmp_path / "r"),
+         "region": [region_argument(r) for r in drawn], "profile": "ignored"},
+    )
+    # No config file at all: nothing is saved anywhere, and it still measures.
+    assert main(argv) == 0
+    printed = capsys.readouterr().out
+    assert "as drawn" in printed and "'ignored' is not read" in printed
+    dumps = logparse.parse_radio_dump(printed.splitlines())
+    assert {d.box: d.verdict for d in dumps} == {"com": 1, "nav": 2}
+    assert {d.box: d.rect for d in dumps}["com"] == pytest.approx(synth.RADIO_REGIONS["com"])
+
+
+@pytest.mark.parametrize("bad", [
+    "pfd:com:0.1,0.2,0.3",            # three numbers
+    "pfd:com:a,b,c,d",                # not numbers
+    "com:0.1,0.2,0.3,0.4",            # no display
+    "pfd:adf:0.1,0.2,0.3,0.4",        # not a box this version reads
+    "pfd:com:0.9,0.2,0.3,0.4",        # past the edge
+    "nope:com:0.1,0.2,0.3,0.4",       # no such display
+])
+def test_a_region_argument_that_would_not_load_is_refused(bad):
+    from glasslinkxp.config import parse_region_arguments
+
+    with pytest.raises(ConfigError):
+        parse_region_arguments([bad], ["pfd", "mfd"])
+
+
+def test_a_region_argument_round_trips_even_with_a_colon_in_the_display_key():
+    from glasslinkxp.config import RadioRegion, parse_region_arguments, region_argument
+
+    region = RadioRegion("left:pfd", "nav", 0.0273, 0.5, 0.1, 0.0675)
+    assert parse_region_arguments([region_argument(region)]) == (region,)
+
+
+def test_the_same_box_twice_in_region_arguments_is_refused():
+    from glasslinkxp.config import parse_region_arguments
+
+    with pytest.raises(ConfigError):
+        parse_region_arguments(["pfd:com:0,0,0.1,0.1", "pfd:com:0.2,0,0.1,0.1"])
+
+
+def test_profiles_lists_each_profiles_radio_boxes(tmp_path, capsys):
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "sr22.toml").write_text(
+        '[aircraft]\nicao = ["SR22"]\n'
+        "[radios.pfd]\ncom = { x = 0.8, y = 0.02, w = 0.1, h = 0.07 }\n", encoding="utf-8")
+    config = tmp_path / "config.toml"
+    config.write_text('[app]\nprofiles_dir = "profiles"\n', encoding="utf-8")
+    assert main(["-c", str(config), "profiles", "--icao", "SR22"]) == 0
+    printed = capsys.readouterr().out
+    assert "radio boxes: com on pfd" in printed
+    assert "default radio boxes: none configured" in printed
+
+
+# ---------------------------------------------------------------------------
+# one failed cycle does not end an unattended daemon
+# ---------------------------------------------------------------------------
+
+
+class _FlakyStage:
+    """DisplayPipeline.process, failing for the first ``failures`` calls."""
+
+    def __init__(self, real, failures, exc=RuntimeError("a stage nobody expected to fail")):
+        self.real = real
+        self.failures = failures
+        self.exc = exc
+        self.calls = 0
+
+    def install(self, monkeypatch):
+        # A function, not this object: only a function binds as a method.
+        monkeypatch.setattr(main_module.DisplayPipeline, "process",
+                            lambda pipeline, frame: self(pipeline, frame))
+        return self
+
+    def __call__(self, pipeline, frame):
+        self.calls += 1
+        if self.calls > 200:  # a test that went wrong ends rather than hangs
+            raise KeyboardInterrupt
+        if self.calls <= self.failures:
+            raise self.exc
+        return self.real(pipeline, frame)
+
+
+def test_a_cycle_that_raises_is_logged_and_the_daemon_carries_on(
+    frames, monkeypatch, caplog, signals
+):
+    """Nothing caught an exception in the loop, so one bad frame -- or one bug
+    in any stage -- ended a daemon started at login, mid-flight, with the deck
+    frozen on its last labels and nobody watching."""
+    import signal
+
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=3).install(monkeypatch)
+
+    class StopOnLabels(RecordingPublisher):
+        def publish(self, values):
+            super().publish(values)
+            signal.raise_signal(signal.SIGINT)
+
+    publisher = StopOnLabels()
+    monkeypatch.setattr(main_module, "create_publisher", lambda *a, **k: publisher)
+
+    with caplog.at_level(logging.INFO, logger="glasslinkxp"):
+        assert main(["run", "--image", str(frames / "pfd_top.png"), "--hz", "500"]) == 0
+
+    # Both displays read the same PNG: three cycles failed at the first
+    # display, then one read both.
+    assert flaky.calls == 3 + 2, "three failed cycles, then one that worked"
+    assert publisher.values["glasslinkxp/softkey/pfd/1"] == "INSET"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING
+                and r.module == "main" and "cycle" in r.getMessage()]
+    assert len(warnings) == 2, "the first in full, the other two counted at the end"
+    assert warnings[0].exc_info and warnings[0].exc_info[0] is RuntimeError
+    assert "2 cycle(s) failed" in warnings[1].getMessage()
+    assert publisher.closed, "and it still ends through finally"
+
+
+def test_once_still_fails_the_run_when_its_one_cycle_fails(frames, monkeypatch, published):
+    """A single pass has nothing to carry on to: its failure is the run's."""
+    from glasslinkxp.capture import CaptureError
+
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=1,
+                        exc=CaptureError("frame went away")).install(monkeypatch)
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--once"]) == 2
+
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=1).install(monkeypatch)
+    with pytest.raises(RuntimeError):
+        main(["run", "--image", str(frames / "pfd_top.png"), "--once"])
+
+
+def test_an_interrupt_is_not_swallowed_by_the_cycle_guard(frames, monkeypatch, published):
+    flaky = _FlakyStage(main_module.DisplayPipeline.process, failures=1,
+                        exc=KeyboardInterrupt()).install(monkeypatch)
+    # main() turns a KeyboardInterrupt into 130; the guard must let it get there.
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--hz", "500"]) == 130
+
+
+def test_a_persistent_failure_is_reported_at_most_every_few_minutes(caplog):
+    now = [0.0]
+    guard = main_module._CycleGuard(clock=lambda: now[0])
+    period = guard.REPORT_EVERY
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp"):
+        # An hour of failing at 28 Hz, in one-second steps of 28 failures.
+        for second in range(3600):
+            now[0] = float(second)
+            for _ in range(28):
+                guard.failed(ValueError("same thing again"))
+        guard.close()
+    reports = [r for r in caplog.records if r.module == "main"]
+    assert len(reports) == pytest.approx(3600 / period + 1, abs=1)
+    assert reports[0].exc_info, "the first one carries the traceback"
+    total = 1 + sum(int(r.getMessage().split()[0]) for r in reports[1:])
+    assert total == 3600 * 28, "every failure is counted somewhere"
+
+
+def test_a_flapping_failure_cannot_flood_either(caplog):
+    """Fail, work, fail, work: one report per window, not two lines a cycle."""
+    now = [0.0]
+    guard = main_module._CycleGuard(clock=lambda: now[0])
+    with caplog.at_level(logging.INFO, logger="glasslinkxp"):
+        for step in range(2000):
+            now[0] = step * 0.1
+            guard.failed(OSError("flap")) if step % 2 else guard.succeeded()
+    lines = [r for r in caplog.records if r.module == "main"]
+    assert len(lines) <= 2000 * 0.1 / guard.REPORT_EVERY + 2
+
+
+# ---------------------------------------------------------------------------
+# window management as the waiting daemon calls it
+# ---------------------------------------------------------------------------
+
+
+def test_the_daemons_manager_passes_the_monitors_wait_through(monkeypatch):
+    from glasslinkxp.config import AppConfig
+    from glasslinkxp.windowmgr import Report
+
+    seen = []
+    monkeypatch.setattr(main_module.windowmgr, "manage_windows",
+                        lambda config, **kw: seen.append(kw) or Report(xplane_running=True))
+    manager = main_module._WindowManager(AppConfig(), stopping=lambda: False)
+    manager(True, False)
+    manager(False, True)
+    assert [kw["wait_for_open"] for kw in seen] == [False, True]
+
+
+def test_a_command_fired_without_waiting_is_not_reported_as_a_failure(caplog):
+    from glasslinkxp.windowmgr import DisplayOutcome, Report
+
+    report = Report(xplane_running=True, outcomes=(
+        DisplayOutcome("pfd", "already", "already 1280x960 at 0,0"),
+        DisplayOutcome("mfd", "requested", "fired sim/GPS/g1000n3_popout; not waiting"),
+    ))
+    with caplog.at_level(logging.DEBUG, logger="glasslinkxp"):
+        failed = main_module._log_report(report, routine=True)
+    assert failed == frozenset()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

@@ -19,6 +19,16 @@ loop_hz = 28.0
 change_gating = true
 # Per-pixel intensity difference that counts as a change (0..255).
 change_tolerance = 6
+# The folder of aircraft profiles -- one TOML file per aircraft, each holding
+# the softkey pages that are right for that aircraft. Page lookup corrects a
+# shaky cell to what its page says, and a page is aircraft-specific: the SR22's
+# MFD has ENGINE on softkey 1 where the Phenom 300's has SYSTEM. While X-Plane
+# runs, the loaded aircraft is read every few seconds and the profile naming it
+# replaces the default pages (ocr.screens_file). No match, no profiles, or no
+# X-Plane: the default pages, exactly as before. Relative to this file.
+#     glasslinkxp profiles --icao E55P     # which profile would that select?
+# See profiles/example.toml for the format.
+profiles_dir = "profiles"
 
 # --- the pop-out windows ---------------------------------------------------
 # Whether the daemon opens, sizes and places the PFD and MFD pop-outs itself.
@@ -26,14 +36,20 @@ change_tolerance = 6
 # that fails quietly: a window that was never popped out, or one with the
 # taskbar across the bottom of it, reads as no labels rather than as an error.
 #
-# When it is on, before capture starts -- and again the moment a pop-out is
-# closed, which the capture reports on its own -- it:
+# When it is on, as soon as X-Plane appears on the desktop -- the daemon can
+# be started before the sim and waits for it -- and again the moment a pop-out
+# is closed, which the capture reports on its own, it:
 #   * fires sim/GPS/g1000n1_popout / g1000n3_popout for any display whose
 #     window is not open -- note _popout, not _popup: the popup opens the panel
 #     inside the X-Plane window, where it cannot be captured;
 #   * sizes the client area to `size` below;
 #   * puts it in the top-left corner of the monitor X-Plane is running on,
 #     which is the corner the taskbar is least likely to sit over.
+#
+# While X-Plane is up with a pop-out still missing -- the sim's main menu, or
+# an aircraft with no G1000 -- it tries again, further apart each time: after
+# 5 s, then 10, 20, and every 30 s from then on. With no X-Plane on the desktop
+# it fires nothing at all.
 #
 # Only the displays named `pfd` and `mfd` are managed -- those are the ones
 # X-Plane has pop-out commands for. Anything else is left alone.
@@ -118,6 +134,38 @@ h = 0.055
 cells = 12
 cell_pad_x = 0.10
 cell_pad_y = 0.12
+
+# --- NAV / COM tuning box ---------------------------------------------------
+# Which row of the NAV and COM frequency boxes the tuning box is on -- the row
+# the knobs tune -- published as
+#
+#   glasslinkxp/radio/com      1 = COM1, 2 = COM2, 0 = unknown
+#   glasslinkxp/radio/nav      1 = NAV1, 2 = NAV2, 0 = unknown
+#
+# Off until you give it a rectangle, because where the boxes are depends on
+# the aircraft and your pop-out: the SR22 has COM top right of the PFD and NAV
+# top left of the MFD; a C172 has both on the PFD. An aircraft profile with a
+# [radios] of its own replaces this one (see profiles/example.toml).
+#
+# One rectangle per box, as FRACTIONS of the display's client area (like the
+# strip geometry), covering the STANDBY column of BOTH rows: the top half is
+# row 1, the bottom half row 2. The window's NAV/COM tab draws them on a
+# captured frame, checks them, and writes them here or into a profile. By
+# hand: open calibration/pfd_raw.png from `glasslinkxp calibrate` in an image
+# editor and divide the pixel corners by the image size -- then check it with
+#
+#     glasslinkxp -c config.toml dump-radios
+#
+# which writes radios/pfd_radios_overlay.png with the rectangle drawn on.
+#
+# The numbers below are NOT a calibration -- they only show the shape, and
+# are commented out so nothing is measured until you have measured it:
+#
+# [radios.pfd]
+# com = { x = 0.770, y = 0.012, w = 0.110, h = 0.088 }
+#
+# [radios.mfd]
+# nav = { x = 0.060, y = 0.012, w = 0.110, h = 0.088 }
 
 # --- OCR -------------------------------------------------------------------
 [ocr]
@@ -236,6 +284,26 @@ red_hue_max = 8
 red_hue_wrap_min = 172
 yellow_hue_min = 18
 yellow_hue_max = 40
+#
+# The NAV/COM tuning box (see [radios] above). The selected row's STANDBY
+# frequency is drawn in cyan, the other row's in white; these say what counts
+# as cyan, and how decisively one row has to win. A row is the selected one
+# only when at least radio_min_fraction of its half of the rectangle is cyan
+# AND at least radio_ratio times the other half's. Anything else publishes 0
+# (unknown) -- a dimmed display or a stray rectangle reads as unknown, never as
+# the wrong row.
+#
+# WARNING: from one JPEG screenshot, not a capture. There the cyan digits
+# measured H 89-91, S 179+, V 114+; the box background V ~32; the PFD's sky
+# H ~115; the green active frequency H ~60. Check against your display with:
+#
+#     glasslinkxp -c config.toml dump-radios
+radio_hue_min = 80
+radio_hue_max = 100
+radio_saturation_min = 100
+radio_value_min = 80
+radio_min_fraction = 0.02   # a tight rectangle measured ~0.2, a sloppy one ~0.05
+radio_ratio = 3.0           # the unselected row measured 0; must be above 1
 
 # --- publishing ------------------------------------------------------------
 [publish]
