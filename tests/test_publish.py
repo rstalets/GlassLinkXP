@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -209,15 +210,33 @@ def test_create_publisher_rejects_unknown_targets():
 
 
 class _FakeWs:
+    """A connected websocket-client socket, set non-blocking as the publisher sets it.
+
+    ``replies`` is what X-Plane has sent back and not yet been read. A
+    ``recv`` with nothing there raises what a real non-blocking socket raises
+    -- ``BlockingIOError`` -- rather than waiting.
+    """
+
     def __init__(self):
         self.sent = []
         self.closed = False
+        self.replies: list = []
+        self.recvs = 0
 
     def settimeout(self, _value):
         return None
 
     def send(self, message):
         self.sent.append(message)
+
+    def recv(self):
+        self.recvs += 1
+        if not self.replies:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
     def close(self):
         self.closed = True
@@ -625,3 +644,90 @@ def test_console_reset_logs_the_labels_again(caplog):
     pub.reset()
     pub.publish({"a": "INSET"})
     assert "INSET" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# X-Plane's replies are read, not left to pile up
+# ---------------------------------------------------------------------------
+
+
+def _result(req_id, success=True, **extra):
+    return json.dumps({"req_id": req_id, "type": "result", "success": success, **extra})
+
+
+def test_websocket_reads_the_replies_that_have_arrived_before_sending(ws_env):
+    """X-Plane answers every dataref_set_values with a result. Nothing ever
+    read them, so over an all-day session they could only accumulate in the
+    receive buffer (whether that ever filled it was not measured)."""
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1), _result(1)]
+    pub.publish({names[0]: "OBS"})
+    assert ws.replies == [], "everything that had arrived was read"
+    assert len(ws.sent) == 2
+    assert pub._ws is ws, "and an empty buffer is not a dead socket"
+
+
+def test_websocket_drains_even_on_a_cycle_that_sends_nothing(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1)]
+    pub.publish({names[0]: "INSET"})     # unchanged: nothing to send
+    assert ws.replies == [] and len(ws.sent) == 1
+
+
+def test_a_refused_write_is_logged_at_debug_with_x_planes_reason(ws_env, caplog):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1, success=False, error_code="invalid_dataref",
+                          error_message="dataref id 1000 is not writable")]
+    with caplog.at_level(logging.DEBUG, logger="glasslinkxp.publish"):
+        pub.publish({names[0]: "OBS"})
+    refused = [r for r in caplog.records if "refused" in r.getMessage()]
+    assert len(refused) == 1 and refused[0].levelno == logging.DEBUG
+    assert "dataref id 1000 is not writable" in refused[0].getMessage()
+
+
+def test_a_drain_is_bounded_so_a_flood_cannot_hold_the_loop(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1)] * (publish.WebSocketPublisher.DRAIN_MAX + 10)
+    pub.publish({names[0]: "OBS"})
+    assert len(ws.replies) == 10
+
+
+def test_a_connection_that_fails_while_draining_is_dropped_and_the_labels_still_go(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [ConnectionResetError("peer went away")]
+    pub.publish({names[0]: "OBS"})
+    # Dropped, then reconnected at once for this cycle's send (the stub hands
+    # back the same object), so OBS still went out as one message.
+    assert ws.closed
+    assert json.loads(ws.sent[-1])["params"]["datarefs"][0]["id"] == 1000
+    assert len(ws.sent) == 2
+
+
+def test_the_library_timeout_counts_as_nothing_waiting(ws_env):
+    names, ws, session = ws_env
+
+    class WebSocketTimeoutException(Exception):
+        pass
+
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [WebSocketTimeoutException("timed out")]
+    pub.publish({names[0]: "OBS"})
+    assert not ws.closed and pub._ws is ws
+
+
+def test_the_missing_dataref_warning_points_at_an_outdated_plugin_too(caplog):
+    session = FakeSession(ids={NAMES[0]: 100})
+    with caplog.at_level(logging.WARNING):
+        WebApiPublisher(PublishConfig(target="webapi"), NAMES, session=session)
+    assert "up to date" in caplog.text and "Reinstall it from this version" in caplog.text

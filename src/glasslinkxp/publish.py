@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import ssl
 import time
 from typing import Mapping, Protocol, Sequence
 
@@ -228,9 +229,14 @@ class WebApiPublisher:
         }
         missing = wanted - set(found)
         if missing:
+            # Not only "is it installed": a plugin from an earlier version is
+            # the likelier cause once some datarefs resolve -- it registers the
+            # softkeys but not what was added since (the radio rows, the .acf
+            # name) -- and the cure is the same reinstall either way.
             LOG.warning(
                 "%d of %d datarefs are not registered in X-Plane (e.g. %s). Is "
-                "PI_GlassLinkXP.py installed in Resources/plugins/PythonPlugins/?",
+                "PI_GlassLinkXP.py installed in Resources/plugins/PythonPlugins/ and up "
+                "to date? Reinstall it from this version.",
                 len(missing), len(wanted), sorted(missing)[0],
             )
         if found:
@@ -335,7 +341,19 @@ class WebSocketPublisher(WebApiPublisher):
 
     Name-to-id resolution and API version negotiation still use REST
     (inherited); only writes move.
+
+    X-Plane answers every request with a ``result`` message. Nothing here
+    waits for one, but they are read: :meth:`_drain` empties whatever has
+    arrived, without blocking, before each send. Left unread they would pile
+    up in the socket's receive buffer for as long as the daemon runs -- which
+    is all day, now -- and a refused write (``"success": false``) would never
+    be seen at all; it is logged at DEBUG with X-Plane's reason.
     """
+
+    #: The most replies one drain reads, so a peer that floods the socket
+    #: cannot hold the capture loop. One cycle sends one message, so a drain
+    #: normally finds one reply, or none.
+    DRAIN_MAX = 64
 
     name = "websocket"
 
@@ -436,9 +454,52 @@ class WebSocketPublisher(WebApiPublisher):
             pass
         self._ws = None
 
+    def _drain(self) -> None:
+        """Read every reply that has already arrived, without waiting for more.
+
+        The socket is non-blocking (timeout 0), so a ``recv`` with nothing
+        there raises at once rather than holding the loop: ``BlockingIOError``
+        from a plain socket, ``SSLWantReadError`` from a TLS one, or the
+        library's own timeout exception. websocket-client keeps a frame it
+        has half read across those, and answers a ping as it reads it. Any
+        other error means the connection is gone, and it is dropped here so
+        the send that follows reconnects instead of failing.
+        """
+        ws = self._ws
+        if ws is None:
+            return
+        for _ in range(self.DRAIN_MAX):
+            try:
+                message = ws.recv()
+            except Exception as exc:  # noqa: BLE001 - see the docstring
+                if not _would_block(exc):
+                    self._drop(f"reading replies: {exc}")
+                return
+            self._note_reply(message)
+
+    def _note_reply(self, message) -> None:
+        if isinstance(message, bytes):
+            message = message.decode("utf-8", errors="replace")
+        if not message:
+            return
+        try:
+            reply = json.loads(message)
+        except ValueError:
+            LOG.debug("websocket: unreadable reply %r", message[:200])
+            return
+        if isinstance(reply, dict) and reply.get("success") is False:
+            LOG.debug(
+                "websocket: request %s was refused: %s",
+                reply.get("req_id", "?"),
+                reply.get("error_message") or reply.get("error_code") or reply,
+            )
+
     def publish(self, values: Mapping[str, Value]) -> None:
         if not self._ids and time.monotonic() >= self._next_resolve:
             self.resolve()
+        # Every cycle with something to publish, whether or not this one
+        # sends: the replies to earlier sends are what is waiting.
+        self._drain()
         changed = [
             (self._ids[name], value)
             for name, value in values.items()
@@ -485,6 +546,14 @@ class WebSocketPublisher(WebApiPublisher):
     def close(self) -> None:
         self._drop("closing")
         super().close()
+
+
+def _would_block(exc: BaseException) -> bool:
+    """Whether a non-blocking ``recv`` failed only because nothing had arrived."""
+    if isinstance(exc, (BlockingIOError, ssl.SSLWantReadError, TimeoutError)):
+        return True
+    # websocket-client's own, matched by name so the module stays optional.
+    return type(exc).__name__ == "WebSocketTimeoutException"
 
 
 def create_publisher(config: PublishConfig, dataref_names: Sequence[str]) -> Publisher:

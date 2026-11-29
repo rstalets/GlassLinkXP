@@ -528,7 +528,8 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
 
 * The waiting daemon's fixes from review, offline only, each with a test that
   fails without it (`tests/test_monitor.py`, `test_aircraft.py`,
-  `test_windowmgr.py`, `test_capture.py`, `test_main.py`): a pop-out that appears between management passes is
+  `test_windowmgr.py`, `test_capture.py`, `test_main.py`, `test_publish.py`,
+  `test_packaging.py`): a pop-out that appears between management passes is
   sized by a pass of its own as it is captured (the reviewer's timeline:
   passes at 0 and 5 s, windows at 9 s, nothing ever sized them); with a
   display live a retry pass does not sleep at all, and the window it
@@ -541,7 +542,12 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   (the reviewer's timeline: web server up at 40 s, profile applied at 75 s
   before, at the capture after); a cycle that raises is logged and skipped,
   at most one report every 5 minutes, with `--once` still failing the run
-  and Ctrl-C still ending it.
+  and Ctrl-C still ending it; the websocket publisher reads X-Plane's
+  replies without blocking and logs a refused write at DEBUG, against a stub
+  socket that raises `BlockingIOError` as a non-blocking one does. That
+  websocket-client keeps a half-read frame across `BlockingIOError` was read
+  in its source (1.9.2, `frame_buffer.recv_strict`), not exercised against a
+  real server.
 
 * The NAV/COM tuning box, offline only (`tests/test_radios.py`, and its
   rows in `test_profiles.py`, `test_aircraft.py`, `test_main.py`,
@@ -739,6 +745,12 @@ have **never been executed**:
   dataref with no write callback, and that the Web API reads a
   plugin-created byte array at all (writing one is confirmed; reading one is
   not).
+* **Whether X-Plane's unread websocket replies would ever have filled the
+  receive buffer.** The publisher used to send without reading anything back;
+  over an all-day session the replies could only accumulate. Whether they
+  would have reached the buffer's limit, or what X-Plane does then, was not
+  measured -- the replies are now read because reading them is cheap and
+  says when a write was refused, not because a failure was seen.
 * **The installer keeping the profiles folder.** `install.ps1` now copies
   `profiles` aside and back with `-Recurse`; no PowerShell was available in
   this container to even parse it, and the merge of a kept folder over the

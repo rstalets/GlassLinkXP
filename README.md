@@ -240,7 +240,7 @@ re-run `scripts\install-xplane-plugin.ps1` to update it.
 | Labels froze and stopped following the sim | The pop-out was closed. It is reopened automatically within about a second unless window management is off. |
 | `could not initialise Tesseract` | The OCR language data was not found. Re-run `install.cmd`, or point `ocr.tessdata_path` at the folder holding `eng.traineddata`. |
 | `X-Plane Web API unreachable` | X-Plane is not running, is older than 12.1.1, or its web server is off (Settings -> Network). |
-| `N of 50 datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, or failed to load. Check `Log.txt` and `XPPython3.log` in the X-Plane folder, or re-run `scripts\install-xplane-plugin.ps1` from your install folder. |
+| `N of M datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, failed to load, or is from an older GlassLinkXP than the app (it then lacks the newer datarefs, such as the radio rows). Re-run `scripts\install-xplane-plugin.ps1` from your install folder, then restart X-Plane; if that does not clear it, check `Log.txt` and `XPPython3.log` in the X-Plane folder. |
 | `<display> window cannot be captured, waiting: ...` | A window matching the title is there, but capturing it failed for the reason given. It keeps trying; restarting X-Plane or GlassLinkXP usually clears it. |
 | `a cycle failed and was skipped` | Something unexpected went wrong reading or publishing one frame. GlassLinkXP carries on, and repeats are only counted (one line every 5 minutes). Please report it with the log. |
 | Labels are garbage or empty | Almost always geometry. Open the Calibrate tab and check the boxes, or the Cells tab to see exactly what is being read. |

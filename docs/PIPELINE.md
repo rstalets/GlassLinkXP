@@ -22,7 +22,7 @@ flowchart TD
 
     PUB --> RESOLVE{"Resolve dataref names to ids<br/>GET /api/v1/datarefs"}
     RESOLVE -->|50 of 50| READY[Ready]
-    RESOLVE -->|some missing| WARN["Warn: is PI_GlassLinkXP.py<br/>installed in PythonPlugins?"]
+    RESOLVE -->|some missing| WARN["Warn: is PI_GlassLinkXP.py<br/>installed in PythonPlugins, and up to date?"]
     WARN --> READY
     RESOLVE -->|X-Plane not reachable| RETRY["Retry every retry_interval"]
     RETRY --> RESOLVE
@@ -58,9 +58,11 @@ one REST write per changed cell:
 ```mermaid
 flowchart LR
     CHANGED["Datarefs whose value changed<br/>labels as base64, /bg and radio rows as numbers"] --> WS{"WebSocket up?"}
-    WS -->|yes| BATCH["One dataref_set_values message<br/>fire and forget"]
+    WS -->|yes| DRAIN["Read the replies already waiting, without blocking;<br/>a refused write is logged at DEBUG"]
+    DRAIN --> BATCH["One dataref_set_values message<br/>not waiting for its reply"]
     WS -->|"no, backing off"| REST["One PATCH per cell<br/>slower, but the labels still land"]
     BATCH -->|send fails| DROP["Drop the socket,<br/>reconnect next cycle"]
+    DRAIN -->|connection gone| DROP
     DROP --> REST
 ```
 

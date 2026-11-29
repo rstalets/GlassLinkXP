@@ -285,7 +285,7 @@ red_hue_wrap_min = 172
 yellow_hue_min = 18
 yellow_hue_max = 40
 #
-# The NAV/COM tuning box (see [radios] below). The selected row's STANDBY
+# The NAV/COM tuning box (see [radios] above). The selected row's STANDBY
 # frequency is drawn in cyan, the other row's in white; these say what counts
 # as cyan, and how decisively one row has to win. A row is the selected one
 # only when at least radio_min_fraction of its half of the rectangle is cyan
