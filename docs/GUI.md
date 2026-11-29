@@ -65,6 +65,19 @@ see. So the loop survives a handler that raises, and says so in the status
 bar with a count and the traceback kept on the app (`poll_failures`,
 `last_poll_error`) -- kept alive is not the same as kept quiet.
 
+The same holds one level down. Each event, each tray action, and each of the
+three stages of a drain (the daemon, the one-shot command, the action queue)
+fails on its own and is counted the same way. With one `try` around the whole
+drain, a raising handler lost the rest of its batch -- the `Finished` among
+it -- and one that raised on every poll meant the action queue after it was
+never drained, so the tray's Open, Start and Quit silently stopped working.
+
+Quit is the one action that ends the drain it arrives in: it destroys the
+root, so `quit_app` sets `app.quitting` first, and nothing after it -- the next
+action, the icon's overdue check, the reschedule -- runs. (The Tcl interpreter
+outlives `root.destroy()`, so the reschedule would not even fail; it would just
+keep polling a window that is gone.)
+
 ## Stopping the daemon
 
 Stop, Quit and the tray's Stop all end in `CommandRunner.stop()`, and for the
@@ -180,7 +193,13 @@ wrong:
   exactly as before. A background launch withdraws the window first and then
   waits for the icon: if it fails, or has not appeared within ten seconds, the
   window comes back with a status line saying why. A process with no window
-  and no icon is one the user cannot see, stop or even tell is there.
+  and no icon is one the user cannot see, stop or even tell is there. "Fails"
+  covers every way it can: a `start()` that raises at once (which posts
+  `tray-failed` too, and the drain shows a hidden window whenever the icon
+  says it failed, however that was learnt), a setup callback that raises, and
+  pystray's loop returning without `stop()` having been called -- its win32
+  message loop catches what it raises and returns normally, so the return
+  itself is the only signal. A stopped icon is never "overdue".
 * **Only on Windows.** `tray.load_backend` returns no icon on any other
   platform, and that is measured rather than cautious: under Xvfb pystray's X11
   backend logs "Failed to dock icon" and then calls the setup callback with
@@ -199,6 +218,13 @@ decisions is `tray.launch_plan`, tested without a display.
 When the daemon stops on its own while the window is hidden, the icon shows a
 notification saying so -- with the window gone it is the only place left to
 say it.
+
+"Saved frames, not X-Plane" on the icon is what the running daemon was
+started with (`app.daemon_offline`, recorded by `start_daemon`), not what the
+*Frame source* field says now: the field can be edited while the daemon runs,
+and the icon describes the daemon. The menu is rebuilt only when its entries
+change, not for every tooltip or colour change: it is set from the Tk thread
+while pystray's own thread may be updating it after a click.
 
 ### Starting at login
 

@@ -875,6 +875,54 @@ def test_a_handler_that_raises_is_said_out_loud_rather_than_swallowed(gui, monke
     assert scheduled and scheduled[-1][1] == gui._poll
 
 
+def test_one_raising_handler_does_not_lose_the_rest_of_its_batch(gui, monkeypatch):
+    """The Finished that puts the buttons back can be in the same batch as a
+    line a tab chokes on."""
+    seen = []
+    batch = [Line("bad"), Line("good"), Finished(0)]
+    monkeypatch.setattr(gui.daemon, "drain", lambda limit=500: list(batch))
+    monkeypatch.setattr(gui.task, "drain", lambda limit=500: [])
+
+    def sink(event):
+        seen.append(event)
+        if isinstance(event, Line) and event.text == "bad":
+            raise RuntimeError("handler exploded")
+
+    gui._daemon_sink = sink
+    gui.drain_children()
+    assert seen == batch
+    assert gui.poll_failures == 1
+
+
+def test_a_handler_that_raises_every_poll_does_not_starve_the_actions(gui, monkeypatch):
+    """The tray's Open, Start and Quit are drained after the children: a
+    handler raising on every poll used to mean they never were."""
+    monkeypatch.setattr(gui.daemon, "drain", lambda limit=500: [Line("[pfd] 1:INSET")])
+    monkeypatch.setattr(gui.task, "drain", lambda limit=500: [])
+    gui._daemon_sink = lambda event: (_ for _ in ()).throw(RuntimeError("handler exploded"))
+    gui.hide_window()
+    gui.post_action("show")
+    gui.drain_children()
+    assert not gui.window_hidden
+    assert gui.poll_failures == 1
+
+
+def test_one_raising_action_does_not_lose_the_others(gui, monkeypatch):
+    handled = []
+
+    def handle(action):
+        handled.append(action)
+        if action == "first":
+            raise RuntimeError("action exploded")
+
+    monkeypatch.setattr(gui, "handle_action", handle)
+    gui.post_action("first")
+    gui.post_action("second")
+    gui.drain_children()
+    assert handled == ["first", "second"]
+    assert gui.poll_failures == 1
+
+
 def test_the_next_drain_is_scheduled_even_if_the_reporting_fails(gui, monkeypatch):
     scheduled = []
     monkeypatch.setattr(gui.root, "after", lambda ms, fn: scheduled.append((ms, fn)))
