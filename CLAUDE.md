@@ -60,9 +60,9 @@ src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
                    .python-version, README.md, LICENSE, config.example.toml,
                    profiles/example.toml (the only profile that ships)
 src/glasslinkxp/
-  main.py       CLI: run, gui, list-windows, manage-windows, calibrate,
-                     dump-cells, dump-colors, bench, screen-template,
-                     profiles, tune, synth, migrate-config
+  main.py       CLI: run, gui [--tray], list-windows, manage-windows,
+                     calibrate, dump-cells, dump-colors, bench,
+                     screen-template, profiles, tune, synth, migrate-config
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
                 are injectable, so the policy is tested without Windows
@@ -89,9 +89,12 @@ src/glasslinkxp/
                 version has, on update (see migrate-config)
   gui/          the window (see docs/GUI.md), including the calibration editor
                 where the strip is drawn on the frame with the mouse, and the
-                setup wizard (wizard.py: the steps, no Tk in it). Only app.py,
-                tabs.py and widgets.py import Tk; the rest, geometry.py and
-                wizard.py included, is tested without a display
+                setup wizard (wizard.py: the steps, no Tk in it), and running
+                in the background: the tray icon (tray.py), start at Windows
+                login (autostart.py) and one window per session
+                (instance.py). Only app.py, tabs.py and widgets.py import Tk;
+                the rest, geometry.py, wizard.py and those three included, is
+                tested without a display
 ```
 
 `src/` and an installed copy are the same shape: `uv sync` runs *in* `src/`
@@ -288,8 +291,17 @@ instrument, and `list-windows` reports the client size capture really gets.
 
 **Windows-only paths cannot be tested here**: capture, window enumeration,
 resizing and placement, the installer scripts, anything touching a live
-X-Plane, and three things in the GUI -- `pythonw.exe`, `CTRL_BREAK_EVENT` as
-the way Stop reaches the daemon, and `os.startfile`.
+X-Plane, and these in the GUI -- `pythonw.exe`, `CTRL_BREAK_EVENT` as
+the way Stop reaches the daemon, `os.startfile`, the pystray icon itself,
+the `winreg` Run entry, and the named mutex. The tray's decisions, the
+login command line and the single-instance hand-over are tested against
+fakes; the calls that reach Windows are not.
+
+**Nothing on the tray's thread may touch Tk -- `root.after` included.**
+pystray calls its menu callbacks on its own thread, and the single-instance
+listener has another. Both only ever `put` an action name on `app.actions`,
+which `app._poll` drains on the Tk thread with the children's output. If you
+find yourself calling into the window from a callback, put it on the queue.
 
 **Only `[window_management]` sizes or moves a window, and nothing else does at
 all.** Opening a capture finds its window and changes nothing about it. There
@@ -344,6 +356,7 @@ None of these couplings is visible to the type checker:
 | the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
 | the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
 | which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |
+| the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
 
 Fix the GUI in the same commit; do not weaken the test. A GUI that has drifted

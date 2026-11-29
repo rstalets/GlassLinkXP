@@ -64,6 +64,144 @@ see. So the loop survives a handler that raises, and says so in the status
 bar with a count and the traceback kept on the app (`poll_failures`,
 `last_poll_error`) -- kept alive is not the same as kept quiet.
 
+## Running in the background
+
+The window can step out of the way and leave the daemon running: an icon in
+the notification area (the "tray", by the clock) stands in for it, and Windows
+can start the whole thing at login. Three choices, all on the Run tab under
+*In the background*, plus one flag:
+
+| Choice | Stored in | What it does |
+| --- | --- | --- |
+| Close to the tray | `gui.json` (`close_to_tray`) | The close button hides the window instead of quitting. Quit moves to the icon's menu. |
+| Start monitoring when opened | `gui.json` (`start_monitoring_on_open`) | Presses Start for you once the window is up. |
+| Start with Windows, in the tray, monitoring | the registry, read back every time | A per-user `HKCU\...\Run` value named `GlassLinkXP`. |
+| `gui --tray` | the command line | Open hidden in the tray and start monitoring. What the login entry runs. |
+
+All of it is the window's business, not the daemon's, so none of it is in
+`config.toml` -- the same reasoning as the rest of `gui.json`: that file is
+the daemon's, people copy it between machines and paste it into bug reports,
+and whether a window closes to the tray has no business in either. The login
+entry is not in `gui.json` either: the registry *is* the record, and a copy
+would be a second answer that goes stale the moment somebody removes the entry
+from Task Manager's Startup tab.
+
+```mermaid
+flowchart TB
+    subgraph THREADS["other threads -- never touch Tk"]
+        MENU["tray menu click<br/>(pystray's thread)"]
+        SECOND["a second launch<br/>(listener thread)"]
+        BACKEND["icon came up / failed<br/>(pystray's thread)"]
+    end
+    MENU -->|"put('start')"| Q[("app.actions<br/>queue.Queue")]
+    SECOND -->|"put('show')"| Q
+    BACKEND -->|"put('tray-ready')"| Q
+    POLL["app._poll, 20 Hz,<br/>on the Tk thread"] -->|drain| Q
+    POLL --> H{"action"}
+    H -->|show| SHOW["deiconify, lift"]
+    H -->|start| START["the Run tab's own start()<br/>same argv as the button"]
+    H -->|stop| STOP["app.stop_daemon()<br/>same as the Stop button"]
+    H -->|quit| QUIT["stop the daemon, save<br/>gui.json, remove the icon"]
+    RUN["Run tab state line<br/>Running / No frames from mfd / Stopped"] -->|monitoring_changed| ICON["icon colour,<br/>tooltip, menu"]
+```
+
+Four things hold it together, and each is the answer to a way it could go
+wrong:
+
+* **Nothing on another thread touches Tk.** pystray runs its own message loop
+  and calls the menu's callbacks there, and the single-instance listener has a
+  thread of its own. Tk is not thread-safe, and that includes `root.after`,
+  which is a Tcl call like any other. So a callback does exactly one thing --
+  puts an action's name on `app.actions` -- and the poll loop that already
+  drains the children's output drains that too. The rule is structural rather
+  than remembered: the callbacks are given `queue.Queue.put` and nothing else.
+* **The tray presses the Run tab's buttons; it has none of its own.** Start
+  on the menu calls `RunTab.start`, the method the button calls, so the argv
+  is the same to the character (`test_gui_background.py` compares them), and
+  the icon's tooltip is the Run tab's state line. The icon cannot describe the
+  daemon differently from the tab, or start it differently from the button.
+  That is also why the Run tab's rate and *Stage timings* are now remembered
+  (with the publisher, which already was): a daemon started at login must use
+  what the tab shows. *Single pass* deliberately is not -- remembered, it would
+  make every background start read one frame and stop.
+* **Never hide into nothing.** Closing hides only when the preference is on
+  *and* the icon has reported itself up; otherwise the close button quits,
+  exactly as before. A background launch withdraws the window first and then
+  waits for the icon: if it fails, or has not appeared within ten seconds, the
+  window comes back with a status line saying why. A process with no window
+  and no icon is one the user cannot see, stop or even tell is there.
+* **Only on Windows.** `tray.load_backend` returns no icon on any other
+  platform, and that is measured rather than cautious: under Xvfb pystray's X11
+  backend logs "Failed to dock icon" and then calls the setup callback with
+  the icon marked visible anyway, so "the icon is up" cannot be trusted there.
+  The import is guarded beyond `ImportError` for the same reason -- with no
+  `DISPLAY`, `import pystray` raises `Xlib.error.DisplayNameError`. Elsewhere
+  the checkbox is greyed out and closing always quits.
+
+A background launch that cannot sensibly run hidden says so instead: with
+nothing configured yet it opens the window on the setup wizard; with a config
+file that cannot be read it opens the window on the error rather than starting
+a daemon over the defaults standing in for the file; and a Start that fails
+validation brings the window back before showing its dialog. Each of those
+decisions is `tray.launch_plan`, tested without a display.
+
+When the daemon stops on its own while the window is hidden, the icon shows a
+notification saying so -- with the window gone it is the only place left to
+say it.
+
+### Starting at login
+
+The entry is
+
+```
+"<install>\.venv\Scripts\pythonw.exe" -m glasslinkxp.gui -c "<config.toml>" --tray
+```
+
+`pythonw.exe` so no console opens at every login (`autostart.windowless_interpreter`
+picks it even when the window itself was started from a console).
+`-m glasslinkxp.gui` rather than `-m glasslinkxp.main ... gui`, although both
+take `--tray`: `main` loads the config before anything opens and, correctly
+for a command line, exits 2 over a file that does not validate. Under
+`pythonw.exe` at login that is a process that logs to a stderr that does not
+exist and leaves -- no window, no icon (measured: `main -c broken.toml gui`
+exits without opening anything). `glasslinkxp.gui` is what the desktop
+shortcut runs; it opens the window and says what is wrong with the file.
+Logging in behaves like double-clicking the shortcut, with `--tray` added.
+
+Every argument is quoted by the Microsoft C runtime's rules
+(`autostart.quote`), and the test suite splits the result with an
+implementation of the same rules and feeds what follows the module through
+`glasslinkxp.gui.__main__.build_parser()` -- the coupling table below has the
+row. Read back, an entry for another install folder or another config file is
+*stale*: the box stays ticked (the user did turn it on), the line says what it
+runs, and **Point it at this install** rewrites it. Comparisons ignore case
+and slash direction, as Windows paths do.
+
+A Run entry has no working directory -- the desktop shortcut sets one, the
+registry cannot -- and the "Open folder" buttons resolve the folders the
+children write relative to it. So `--tray` resolves `-c` to an absolute path
+and then changes to the install folder before building the window.
+
+### One window per session
+
+Closing to the tray and starting at login make a second copy easy to start by
+accident: double-click the shortcut while the first sits in the tray, or open
+the window before the login entry has fired. Two copies would run two daemons
+over the same pop-outs, each overwriting the other's datarefs.
+
+So the first window takes a lock -- a named mutex (`Local\GlassLinkXP.gui`,
+per login session) on Windows, `flock` on a file elsewhere; the operating
+system releases both when the process ends, however it ends, so a crash cannot
+leave a stale lock behind. A later launch that cannot take it never opens a
+window. Launched by hand, it asks the first to come forward over a loopback
+socket whose port and a random token sit in `gui-instance.json` beside the
+preferences; launched by the login entry, it leaves quietly, because a window
+popping up at login because somebody opened one a moment earlier would be a
+surprise. The token means a stale file pointing at a port some other program
+now owns cannot be mistaken for an answer. If nobody answers, the second
+launch still does not open: the lock says somebody is running, and a message
+box says where to look.
+
 ## The setup wizard is a bar, not a tab
 
 Setup is six steps done in five different tabs, and the first version of it
@@ -123,7 +261,7 @@ cannot leave a step pointing somewhere else.
 | Tab | Runs | For |
 | --- | --- | --- |
 | Start here | `synth` | What this is, a button that starts or resumes setup, and a way to try the whole thing with no X-Plane. |
-| Run | `run` | Start/stop, the publisher, the rate, debug output, and a live board of the twelve softkeys per display. |
+| Run | `run` | Start/stop, the publisher, the rate, debug output, and a live board of the twelve softkeys per display. Under *In the background*: close to the tray, start monitoring when opened, and start with Windows -- see [Running in the background](#running-in-the-background). |
 | Find windows | `list-windows`, `manage-windows` | Pick the pop-out windows off a list; applying one writes `window_title` into the config. Only X-Plane's own windows are listed unless *Show every window* is ticked. *Set up pop-outs* opens, sizes and places the PFD and MFD, then lists again -- what you are here to do is pick a window, and the ones worth picking are the ones that now exist. Windows only. |
 | Calibrate | `calibrate` | Draw the strip on the captured frame with the mouse, judge it in a magnified close-up, and work through three steps. The MFD copies the PFD unless told otherwise. See below. |
 | Cells | `dump-cells`, `tune` | Every cell as Tesseract receives it, next to the raw crop. Type what a cell should read, queue the page, repeat on other pages, then Run tuning searches sharpening/upscale/threshold settings that fix a queued cell without breaking another. See below. |
@@ -327,10 +465,11 @@ line and is therefore fixed for the life of that child -- toggling it while the
 daemon is running says so in the status bar rather than appearing to do
 nothing.
 
-The three settings that are remembered between sessions -- the frame source,
-debug output and the publisher -- are Tk variables on the app rather than on
-the tab that shows them, because `app.on_close` is what writes the
-preferences file and a tab-local copy is a copy that can disagree. Anything a
+The settings that are remembered between sessions -- the frame source, debug
+output, the publisher, the Run tab's rate and stage timings, and the two
+background choices -- are Tk variables on the app rather than on the tab that
+shows them, because `app.save_prefs` is what writes the preferences file and a
+tab-local copy is a copy that can disagree. Anything a
 command writes a *folder* of is declared once, as `output_option` on the
 `CommandSpec`, so the "Open folder" buttons and the child cannot end up
 looking in different places.
@@ -357,6 +496,8 @@ change to either fails the suite rather than the user's window:
 | every config setting | the dataclasses in `config.py` | `tests/test_gui_schema.py` fails if a field is neither in `gui/schema.py` nor in `NOT_IN_THE_FORM` with a reason |
 | where the strip and its cells are | `strip.strip_rect` / `strip.cell_rects` | `tests/test_gui_geometry.py` compares the editor's pixels with theirs; `tests/test_gui_canvas.py` reads the drawn boxes back off the canvas |
 | whether a crop cuts a label | `strip.clipped_edges` | shared outright: the editor's amber boxes and `run -v`'s `CLIPPED?` are the same function |
+| the Windows login entry it writes | `glasslinkxp.gui.__main__.build_parser()` | `tests/test_gui_autostart.py` splits `autostart.build_command`'s line by the C runtime's rules and parses everything after `-m glasslinkxp.gui` with that parser |
+| what Start from the tray runs | `RunTab.start` | not parsed at all -- the tray calls the button's own method, and `tests/test_gui_background.py` checks the argv is identical either way |
 
 Every one of those parsers lives in `gui/logparse.py`, not in the tab that
 uses it, and every one is tested by *producing* its input -- formatting a real
@@ -401,8 +542,16 @@ glasslinkxp/gui/
   schema.py     every config setting, with the text that explains it
   configio.py   config.toml in and out, including the small TOML writer
   prefs.py      which config file was open last, the frame source, the debug
-                flag, the publisher, and whether the displays share a
-                calibration; not stored in config.toml
+                flag, the publisher, the rate and timings, whether the
+                displays share a calibration, and the background choices;
+                not stored in config.toml
+  tray.py       the notification-area icon: state -> tooltip, colour and menu,
+                close-or-hide, what a background launch does, and the thin
+                pystray adapter (no Tk; pystray imported only on Windows)
+  autostart.py  the HKCU Run entry: the command line, its quoting, reading it
+                back and spotting a stale one (winreg behind an interface)
+  instance.py   one window per session: the lock, and the loopback channel a
+                second launch uses to ask the first to show itself
 ```
 
 Nothing outside `app.py`, `tabs.py` and `widgets.py` imports Tk, which is why
