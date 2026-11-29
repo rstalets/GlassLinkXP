@@ -12,11 +12,13 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
 from . import capture as capture_module
 from . import synth, windowmgr
+from .monitor import CaptureMonitor
 from .version import __version__
 from .capture import (
     XPLANE_WINDOW_CLASS,
@@ -63,11 +65,18 @@ LOG = logging.getLogger("glasslinkxp")
 # ---------------------------------------------------------------------------
 
 
+#: How every log line is laid out. Named, because the GUI parses these lines
+#: (gui/logparse.py) and its tests format records with this exact layout rather
+#: than with a prefix typed in by hand.
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+LOG_DATEFMT = "%H:%M:%S"
+
+
 def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+        format=LOG_FORMAT,
+        datefmt=LOG_DATEFMT,
     )
 
 
@@ -75,7 +84,9 @@ def _open_sources(config: AppConfig, image: str | None) -> dict[str, FrameSource
     return sources_for(config.active_displays, image)
 
 
-def _log_report(report: windowmgr.Report, routine: bool) -> None:
+def _log_report(
+    report: windowmgr.Report, routine: bool, repeated: frozenset[str] = frozenset()
+) -> frozenset[str]:
     """Say what a management pass did, at a volume that suits how often it runs.
 
     The pass made on the way up is worth a line per display: it is the record
@@ -84,18 +95,29 @@ def _log_report(report: windowmgr.Report, routine: bool) -> None:
     found already correct are the ones it did not come for, and saying so at
     INFO buries the label lines the log is actually for. Anything that
     *changed*, or failed, is worth a line whenever it happens.
+
+    Except a failure that is word for word the one the previous pass reported
+    (``repeated``). A waiting daemon retries management for as long as X-Plane
+    is up without a pop-out -- a sim in its main menu, or an aircraft with no
+    G1000 -- and the same warning once a retry would bury everything else.
+    Returns this pass's failures, for the next call to compare against.
     """
     if report.skipped or not report.xplane_running:
         for line in report.lines():
             (LOG.debug if routine else LOG.info)("window management: %s", line)
-        return
+        return frozenset()
+    failed: set[str] = set()
     for outcome in report.outcomes:
         if not outcome.ok:
-            LOG.warning("window management: %s", outcome)
+            failed.add(str(outcome))
+            (LOG.debug if str(outcome) in repeated else LOG.warning)(
+                "window management: %s", outcome
+            )
         elif routine and outcome.action == "already":
             LOG.debug("window management: %s", outcome)
         else:
             LOG.info("window management: %s", outcome)
+    return frozenset(failed)
 
 
 def _manage_windows(
@@ -114,47 +136,41 @@ def _manage_windows(
     return report
 
 
-#: How long to wait before trying a closed window again, when reopening it did
-#: not work. Nothing polls on this: a closed window is acted on the moment the
-#: capture reports it. The interval only stops a *failed* reopen -- X-Plane
-#: shut down, say -- from enumerating the desktop and firing pop-out commands
-#: on every cycle of the loop for as long as the daemon runs.
-REOPEN_RETRY_INTERVAL = 5.0
+class _WindowManager:
+    """Window management as the waiting daemon invokes it: ``manage(routine)``.
 
-
-def _reopen_closed(
-    config: AppConfig,
-    image: str | None,
-    display: DisplayConfig,
-    sources: dict[str, FrameSource],
-) -> None:
-    """Put back a pop-out that has been closed, and capture it again.
-
-    Reached only when the capture backend has said the window went away, which
-    it reports through ``on_closed``. A WGC session does not survive its
-    window, so there is no reconnecting the existing source: the window has to
-    exist again and a new source be built on it.
-
-    The window is rebuilt whether this pass reopened it or found it already
-    back -- a user who closes a pop-out and immediately reopens it themselves
-    leaves a window that needs no managing and a capture that is dead anyway.
+    Two things the one-shot :func:`_manage_windows` does not need. A failure
+    repeated from the previous pass is logged quietly (see :func:`_log_report`).
+    And the wait for a freshly fired pop-out to appear -- up to
+    ``windowmgr.OPEN_TIMEOUT`` per display, in short sleeps -- stops sleeping
+    once a signal has asked the daemon to stop, so Stop is never held up by a
+    window that is not coming.
     """
-    if image is not None or not config.window_management.enabled:
-        return
-    report = _manage_windows(config, image, routine=True)
-    if display.key not in report.managed:
-        return  # no window to attach to yet; the retry interval applies
-    try:
-        rebuilt = sources_for([display], None)[display.key]
-    except CaptureError as exc:
-        LOG.warning("%s is open again, but could not be captured: %s", display.key, exc)
-        return
-    try:
-        sources[display.key].close()
-    except Exception as exc:  # noqa: BLE001 - the old one is being discarded anyway
-        LOG.debug("ignoring error closing the old %s capture: %s", display.key, exc)
-    sources[display.key] = rebuilt
-    LOG.info("%s was closed and has been reopened; capturing it again", display.key)
+
+    def __init__(self, config: AppConfig, stopping: Callable[[], bool]) -> None:
+        self._config = config
+        self._stopping = stopping
+        self._failed: frozenset[str] = frozenset()
+
+    def _sleep(self, seconds: float) -> None:
+        if not self._stopping():
+            time.sleep(seconds)
+
+    def __call__(self, routine: bool) -> None:
+        report = windowmgr.manage_windows(self._config, sleep=self._sleep)
+        self._failed = _log_report(report, routine, self._failed)
+
+
+def _xplane_running(config: AppConfig) -> bool:
+    """Whether X-Plane is on this desktop -- windowmgr's own test, so the two agree."""
+    return windowmgr.xplane_running(
+        list_windows(), [d.window_title for d in config.active_displays]
+    )
+
+
+def _open_one(display: DisplayConfig) -> FrameSource:
+    """A live capture of one display's window; CaptureError if it is not there."""
+    return sources_for([display], None)[display.key]
 
 
 def _grab(source: FrameSource, retries: int = 25, delay: float = 0.2) -> np.ndarray:
@@ -497,11 +513,23 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
             LOG.error("--hz must be > 0")
             return 2
         object.__setattr__(config, "loop_hz", args.hz)
-    # Before the sources are opened: WgcCapture resolves its window in its
-    # constructor and fails if it is not there, so a pop-out that has to be
-    # opened has to be opened before that, not after.
-    _manage_windows(config, args.image)
-    sources = _open_sources(config, args.image)
+
+    # A long-running daemon waits for X-Plane and its windows; a run that reads
+    # PNGs, or makes one pass and exits, needs everything now and fails if it
+    # is not there, exactly as it always has. Nothing waits behind --image:
+    # there is no window to wait for.
+    waits = args.image is None and not args.once
+    if waits:
+        # What waiting cannot fix -- not Windows, no capture package -- still
+        # ends the run here, with its own message, rather than waiting for ever.
+        capture_module.require_live_capture()
+        sources: dict[str, FrameSource] = {}
+    else:
+        # Before the sources are opened: WgcCapture resolves its window in its
+        # constructor and fails if it is not there, so a pop-out that has to be
+        # opened has to be opened before that, not after.
+        _manage_windows(config, args.image)
+        sources = _open_sources(config, args.image)
     reader = SoftkeyReader(config.ocr)
     names: list[str] = []
     for display in config.active_displays:
@@ -527,11 +555,25 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _stop)
 
+    live = args.image is None
+    monitor = CaptureMonitor(
+        config.active_displays,
+        # No window behind a PNG, so nothing to rebuild one on.
+        open_source=_open_one if live else None,
+        xplane_running=lambda: _xplane_running(config),
+        manage=(_WindowManager(config, lambda: stopping)
+                if live and config.window_management.enabled else None),
+        # A new X-Plane session numbers its datarefs afresh, and a label it
+        # has never been sent is not "unchanged" just because the last sim
+        # had it. Told when the sim goes, so the next one starts clean.
+        on_xplane_lost=publisher.reset,
+        sources=sources,
+    )
+
     period = 1.0 / config.loop_hz
     previous: dict[str, tuple[list[str], list[int]]] = {}
     starved: dict[str, float] = {}
     warned_starved: set[str] = set()
-    next_reopen: dict[str, float] = {}
     LOG.info(
         "running at %.1f Hz, gating=%s, publisher=%s",
         config.loop_hz, config.change_gating, publisher.name,
@@ -539,19 +581,25 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     try:
         while not stopping:
             cycle_start = time.perf_counter()
-            values: dict[str, str] = {}
+            values: dict[str, Value] = {}
             last_results = {}
             changed_this_cycle = False
+            # Every display's state, brought up to date: a closed window is
+            # dropped the cycle the capture reports it, and a waiting display
+            # is looked for when its probe falls due. Nearly always just a
+            # few comparisons.
+            poll_start = time.perf_counter()
+            live_sources = monitor.poll()
+            poll_s = time.perf_counter() - poll_start
             for display in config.active_displays:
-                # The capture backend says when its window has gone, so acting
-                # on that is immediate and needs nothing to poll: a pop-out
-                # closed mid-flight is back within a cycle. The interval only
-                # paces a reopen that did not work.
-                if (capture_module.window_lost(sources[display.key])
-                        and time.monotonic() >= next_reopen.get(display.key, 0.0)):
-                    next_reopen[display.key] = time.monotonic() + REOPEN_RETRY_INTERVAL
-                    _reopen_closed(config, args.image, display, sources)
-                frame = sources[display.key].grab()
+                source = live_sources.get(display.key)
+                if source is None:
+                    # Waiting has its own log lines (see monitor.py). A display
+                    # with no source is not starved; its clock starts again
+                    # when it has one.
+                    starved.pop(display.key, None)
+                    continue
+                frame = source.grab()
                 if frame is None:
                     # A display that never delivers is a setup problem, not a
                     # transient. Say so once, loudly, instead of a debug line
@@ -568,11 +616,10 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                             display.key, waited, display.window_title,
                         )
                     continue
-                if display.key in starved:
-                    del starved[display.key]
-                    if display.key in warned_starved:
-                        warned_starved.discard(display.key)
-                        LOG.info("%s is delivering frames again", display.key)
+                starved.pop(display.key, None)
+                if display.key in warned_starved:
+                    warned_starved.discard(display.key)
+                    LOG.info("%s is delivering frames again", display.key)
                 result = pipelines[display.key].process(frame)
                 last_results[display.key] = result
                 values.update(_values(display, result))
@@ -608,16 +655,21 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                     LOG.debug("cycle %.0f ms, publish %.0f ms", work_ms, publish_ms)
             if args.once:
                 break
+            # One loop period at most, so a signal is acted on within a cycle
+            # even while every display is waiting.
             elapsed = time.perf_counter() - cycle_start
             if elapsed < period:
                 time.sleep(period - elapsed)
-            elif elapsed > period * 2:
-                LOG.warning("loop overran: %.0f ms > %.0f ms budget", elapsed * 1000, period * 1000)
+            elif elapsed - poll_s > period * 2:
+                # Not counting poll(): a window-management pass inside it can
+                # take seconds, waiting for a pop-out to appear, and that is
+                # not the pipeline falling behind.
+                LOG.warning("loop overran: %.0f ms > %.0f ms budget",
+                            (elapsed - poll_s) * 1000, period * 1000)
     finally:
         publisher.close()
         reader.close()
-        for source in sources.values():
-            source.close()
+        monitor.close()
     return 0
 
 

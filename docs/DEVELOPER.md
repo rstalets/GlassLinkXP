@@ -31,6 +31,9 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                   setup wizard bar (wizard.py) -- see docs/GUI.md
     capture.py    WGC backend (Windows) + PNG backend (offline dev/test)
     windowmgr.py  opens, sizes and places the PFD/MFD pop-outs
+    monitor.py    per-display waiting/capturing state for a long-running
+                  `run`: waits for X-Plane and each window, and logs the
+                  state lines the GUI reads (see docs/PIPELINE.md)
     command.py    fires X-Plane commands over the web API (the pop-out commands)
     strip.py      strip crop, 12-cell split, per-cell preprocessing, auto-detect
     ocr.py        persistent Tesseract API, char whitelist, vocabulary snapping
@@ -331,6 +334,12 @@ than there really are.
   That is fine at typical loop rates; it is not thread safe.
 * The screen/page-lookup mechanism (`screens.toml`, `PagesTab`) exists and is
   tested but is deliberately not exposed in the GUI yet.
+* A window-management pass runs on the capture loop. While it waits for a
+  pop-out that has not appeared (up to 5 s per missing display), a display
+  that *is* captured stops updating. Passes that leave a display missing back
+  off to one every 30 s, so this costs at most a few seconds in thirty while
+  X-Plane is up without a G1000 pop-out; with window management off it never
+  happens.
 
 ## Verified offline
 
@@ -435,10 +444,26 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   closed has no frame to give even though one was captured -- permanently,
   because a WGC session does not outlive its window. Shutting down is kept
   distinct from losing the window: both stop frames, only one invalidates the
-  last one. Plus the reopen decision itself (`tests/test_main.py`): a lost
-  capture is replaced whether management reopened the window or found it
-  already back, nothing is rebuilt when the window could not be brought back,
-  and neither `--image` nor window management switched off reopens anything.
+  last one.
+* The waiting daemon's state machine (`tests/test_monitor.py`, over a fake
+  desktop and clock): with no X-Plane it says so once, looks every 2 s rather
+  than every cycle, looks for no window and fires no command; when X-Plane
+  appears it manages first and then captures; displays wait independently,
+  and a display that stays missing says so once; a closed window is dropped
+  and rebuilt in the same cycle; X-Plane quitting sends everything back to
+  waiting and tells the publisher once, and a restart is picked up; management
+  passes over a missing pop-out back off 5 -> 10 -> 20 -> 30 s and stop once
+  everything is captured; `--image`/`--once` sources are served without
+  looking. And through `main` (`tests/test_main.py`): a whole session --
+  no X-Plane, found, real labels read off synthetic frames and published,
+  X-Plane gone, publisher reset -- ended by a real SIGINT through `finally`;
+  and a live `run` on a machine that cannot capture still exits 2 rather than
+  waiting.
+* An X-Plane restart under a running daemon (`tests/test_publish.py`, stub
+  session): without `reset()` a new session showing the same labels is sent
+  nothing -- the failure the method exists for, kept as a test -- and with it
+  the new ids are resolved at once and every value re-sent, over REST and
+  over a fresh websocket.
 * Vocabulary snapping fixed 1 of 49 labels in the offline corpus
   (`TMRIREF` -> `TMR/REF`), and is unit-tested against the usual confusions
   (`lNSET`, `DCLTP`, `0BS`, `STDBARO`).
@@ -511,10 +536,23 @@ have **never been executed**:
   * **The reopen path end to end** -- `on_closed` firing on a real run is
     confirmed; the pop-out command going out, the window coming back, and a
     new capture attaching to it are not.
+  * **What a pop-out command does to a sim that cannot show one** -- at the
+    main menu, while loading, or with an aircraft that has no G1000. A
+    waiting daemon fires them there (backing off to every 30 s); whether that
+    does nothing, opens an empty window, or something else, is unknown.
+* **Starting before X-Plane, on Windows.** The waiting state machine is tested
+  only over fakes. Unexercised: `run` started with no X-Plane, the
+  `windows-capture` constructor failing mid-start because a window closed
+  between being found and being captured (wrapped into `CaptureError` on the
+  assumption that it raises at all), and the order in which X-Plane's main
+  window, its web server and the plugin's datarefs appear on a real start.
 * **The details of the X-Plane API clients.** Both the WebSocket and the REST
   publisher have been seen updating the plugin's datarefs against a running
-  X-Plane. Id resolution, re-resolving on a 404, and the X-Plane-not-running
-  paths are only tested against a stub session.
+  X-Plane. Id resolution, re-resolving on a 404, the X-Plane-not-running
+  paths, and recovering across an X-Plane restart are only tested against a
+  stub session. In particular, that a restarted X-Plane really numbers its
+  datarefs differently is the documented session scoping, not an
+  observation.
 * **The XPPython3 plugin inside X-Plane.** Its buffer handling is tested
   against a stubbed `XPPython3` module; `registerDataAccessor` argument names
   and the `Type_Data` read/write callback contract have not been validated

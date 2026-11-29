@@ -438,12 +438,18 @@ class WgcCapture:
         window = find_window(window_title)  # pragma: no cover
         LOG.info("capturing %s", window)  # pragma: no cover
 
-        capture = WindowsCapture(  # pragma: no cover - Windows only
-            cursor_capture=cursor_capture,
-            draw_border=draw_border,
-            monitor_index=None,
-            window_name=window.title,
-        )
+        try:  # pragma: no cover - Windows only
+            capture = WindowsCapture(
+                cursor_capture=cursor_capture,
+                draw_border=draw_border,
+                monitor_index=None,
+                window_name=window.title,
+            )
+        except Exception as exc:  # noqa: BLE001 - whatever the Rust layer raises
+            # The window can close between find_window above and here -- X-Plane
+            # shutting down, say. The daemon waits for a window it gets a
+            # CaptureError for, so anything else would end it instead.
+            raise CaptureError(f"could not start capturing {window.title!r}: {exc}") from exc
 
         @capture.event  # pragma: no cover - Windows only
         def on_frame_arrived(frame, capture_control):  # type: ignore[no-untyped-def]
@@ -466,14 +472,17 @@ class WgcCapture:
             # daemon notice and reopen it.
             self._buffer.lose()
 
-        self._control = capture.start_free_threaded()  # pragma: no cover
+        try:  # pragma: no cover - Windows only
+            self._control = capture.start_free_threaded()
+        except Exception as exc:  # noqa: BLE001 - as above
+            raise CaptureError(f"could not start capturing {window.title!r}: {exc}") from exc
 
     @property
     def window_closed(self) -> bool:
         """Whether the captured window has gone. This source is then finished.
 
         A WGC session does not survive its window, so the way back is a new
-        source built on a new window -- see ``main._reopen_closed``.
+        source built on a new window -- see ``monitor.CaptureMonitor``.
         """
         return self._buffer.lost
 
@@ -488,6 +497,29 @@ class WgcCapture:
             self._control.stop()
         except Exception as exc:  # noqa: BLE001
             LOG.debug("ignoring error while stopping capture: %s", exc)
+
+
+def require_live_capture() -> None:
+    """Raise unless this machine can capture a window at all.
+
+    Asked once, before ``run`` starts waiting for X-Plane. A daemon that waits
+    treats every :class:`CaptureError` from building a source as "the window is
+    not there yet" -- which is right for a missing pop-out and wrong for a
+    machine that will never be able to capture one. Those two causes are told
+    apart here, up front, so the second still ends the run with its own
+    message instead of waiting for ever for a window it could not use.
+    """
+    if not is_windows():
+        raise CaptureError(
+            f"WGC capture requires Windows (running on {platform.system()}). "
+            "Use --image <png-or-dir> for offline runs."
+        )
+    try:  # pragma: no cover - Windows only
+        import windows_capture  # type: ignore  # noqa: F401
+    except ImportError as exc:  # pragma: no cover - Windows only
+        raise CaptureError(
+            "the 'windows-capture' package is not installed: pip install windows-capture"
+        ) from exc
 
 
 def window_lost(source: FrameSource) -> bool:

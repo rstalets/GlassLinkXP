@@ -131,7 +131,9 @@ shows that is missing; your additions survive updates.
 
 | Symptom | Likely cause |
 | --- | --- |
-| `no visible window title contains ...` | The display is not popped out, or the title differs. Use Find windows. |
+| `waiting for X-Plane` | Normal when GlassLinkXP is started first. It carries on by itself once X-Plane is up -- no need to restart it, and the same when X-Plane is quit and started again. |
+| `pfd window not found, waiting` | X-Plane is up but that pop-out is not. With window management on it is popped out once an aircraft with a G1000 is loaded; otherwise pop it out yourself, or check the title with Find windows. |
+| `no visible window title contains ...` | A one-off command (Calibrate, Cells, `run --once`) found no pop-out: it is not popped out, or the title differs. Use Find windows. |
 | Find windows lists nothing | Only X-Plane's own windows are listed by default. Tick *Show every window*. |
 | A pop-out ends up smaller than expected | X-Plane enforces a minimum size; the log says what it settled at. Recalibrate against that size. |
 | Labels froze and stopped following the sim | The pop-out was closed. It is reopened automatically within a cycle unless window management is off. |

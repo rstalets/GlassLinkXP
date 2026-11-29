@@ -351,6 +351,7 @@ change to either fails the suite rather than the user's window:
 | the daemon's `[pfd] 1:INSET \| ...` log rows | `main._format_row()` | `tests/test_gui_logparse.py` formats a `DisplayResult` with `_format_row` and parses it back |
 | the `list-windows` lines the Find windows tab lists | `capture.WindowInfo.__str__()` | `tests/test_gui_logparse.py` formats a real `WindowInfo` and parses it back, over titles with quotes, backslashes and non-ASCII in them, and over the negative screen coordinates a second monitor is addressed by |
 | what `calibrate`, `dump-colors` and `screen-template` print | `main.cmd_calibrate` / `cmd_dump_colors` / `cmd_screen_template` | `tests/test_gui_logparse.py` runs each command over the synthetic frames and parses exactly what it printed |
+| the waiting daemon's state lines (`waiting for X-Plane`, `pfd capturing`, ...) | the format constants in `monitor.py` | `tests/test_gui_logparse.py` runs a real `CaptureMonitor` through a whole session over a fake desktop, lays the records out with `main.LOG_FORMAT`, and parses each back. `parse_capture_state` is not read by any tab yet; it is there for the tray |
 | the `[tuning_result]` block `tune` prints | `tuning.result_block` | `tests/test_gui_logparse.py` and `tests/test_tuning.py` both round-trip it through the real TOML parser |
 | every config setting | the dataclasses in `config.py` | `tests/test_gui_schema.py` fails if a field is neither in `gui/schema.py` nor in `NOT_IN_THE_FORM` with a reason |
 | where the strip and its cells are | `strip.strip_rect` / `strip.cell_rects` | `tests/test_gui_geometry.py` compares the editor's pixels with theirs; `tests/test_gui_canvas.py` reads the drawn boxes back off the canvas |
@@ -394,7 +395,8 @@ glasslinkxp/gui/
   checks.py     runs the daemon's crop over the frame and reports clipped cells
   runner.py     child process + reader thread + event queue (no Tk)
   logparse.py   everything the CLI prints, back into structures: the daemon's
-                log rows, list-windows, calibrate, dump-colors, screen-template
+                log rows and state lines, list-windows, calibrate, dump-colors,
+                screen-template
   schema.py     every config setting, with the text that explains it
   configio.py   config.toml in and out, including the small TOML writer
   prefs.py      which config file was open last, the frame source, the debug

@@ -107,6 +107,9 @@ class Publisher(Protocol):
     def publish(self, values: Mapping[str, Value]) -> None:
         """Push ``{dataref name: label or number}``. Must never raise."""
 
+    def reset(self) -> None:
+        """Forget what was learned from the X-Plane session that has ended."""
+
     def close(self) -> None:
         ...
 
@@ -124,6 +127,9 @@ class ConsolePublisher:
         self._last.update(values)
         for name in sorted(changed):
             LOG.info("%-24s = %r", name, changed[name])
+
+    def reset(self) -> None:
+        self._last.clear()
 
     def close(self) -> None:
         return None
@@ -233,6 +239,35 @@ class WebApiPublisher:
         self._ids = found
         self._last.clear()
         return bool(found)
+
+    def reset(self) -> None:
+        """Forget everything learned from the X-Plane session that has ended.
+
+        Called by ``run`` when X-Plane disappears from the desktop. The ids,
+        the record of what was last written, and the negotiated API version
+        all belong to one session of the sim, and none of them is noticed
+        going stale on its own:
+
+        * **What was last written.** The daemon stops publishing when the sim
+          goes -- there are no frames to read -- so no write fails and nothing
+          is cleared. The next session's datarefs start empty, but a strip
+          showing the same labels as when the old one quit compares equal to
+          ``_last`` and is never sent: the deck stays blank until a softkey
+          happens to change. Measured against the stub session in
+          ``tests/test_publish.py``; this is the case that made this method.
+        * **The ids.** Session-scoped. A write to a stale id 404s and is
+          re-resolved over REST, but over the websocket writes are fire and
+          forget, so nothing would notice.
+        * **The API version.** A restart is the one time it can change.
+
+        The next publish resolves again at once rather than after
+        ``retry_interval``.
+        """
+        self._ids.clear()
+        self._last.clear()
+        self._api_version = None
+        self._next_resolve = 0.0
+        self._warned = False
 
     # -- writing ----------------------------------------------------------
     def publish(self, values: Mapping[str, Value]) -> None:
@@ -435,6 +470,17 @@ class WebSocketPublisher(WebApiPublisher):
         for name, value in values.items():
             if name in self._ids:
                 self._last[name] = value
+
+    def reset(self) -> None:
+        """As for REST, and the socket goes too: it was to the sim that quit.
+
+        Left open, the next send would go into a dead connection -- and a send
+        on a socket whose peer has gone can *succeed* once, locally, before the
+        error surfaces, so a strip's worth of labels would be recorded as
+        written and lost.
+        """
+        super().reset()
+        self._drop("X-Plane went away")
 
     def close(self) -> None:
         self._drop("closing")

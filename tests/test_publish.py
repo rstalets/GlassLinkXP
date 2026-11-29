@@ -533,3 +533,95 @@ def test_websocket_sends_a_colour_change_with_an_unchanged_label(ws_env_with_col
     datarefs = json.loads(ws.sent[0])["params"]["datarefs"]
     assert len(datarefs) == 1
     assert datarefs[0]["value"] == 1
+
+
+# ---------------------------------------------------------------------------
+# An X-Plane restart under a daemon that keeps running
+# ---------------------------------------------------------------------------
+#
+# The daemon stops publishing when the sim goes (no windows, no frames), so no
+# write fails while it is away and nothing is invalidated by a failure. The
+# next session numbers its datarefs afresh and starts them empty. `run` calls
+# reset() when X-Plane leaves the desktop; these pin what that has to achieve.
+
+
+def _restart(session, offset=500):
+    """The same datarefs, as a new X-Plane session numbers them."""
+    session.ids = {name: offset + i for i, name in enumerate(NAMES)}
+
+
+def test_without_reset_a_restarted_sim_showing_the_same_labels_gets_nothing():
+    """The failure reset() exists for, recorded so it is not reintroduced
+    by someone deciding the method is redundant."""
+    session = FakeSession()
+    publisher = WebApiPublisher(PublishConfig(), NAMES, session=session)
+    publisher.publish({NAMES[0]: "INSET"})
+    _restart(session)
+    session.patches.clear()
+
+    publisher.publish({NAMES[0]: "INSET"})
+
+    assert session.patches == [], "unchanged as far as the publisher knows"
+
+
+def test_after_reset_the_new_session_is_resolved_and_sent_everything():
+    session = FakeSession()
+    publisher = WebApiPublisher(PublishConfig(), NAMES, session=session)
+    publisher.publish({NAMES[0]: "INSET", NAMES[1]: "PFD"})
+    _restart(session)
+    session.patches.clear()
+    lists, capabilities = session.list_calls, session.capability_calls
+
+    publisher.reset()
+    publisher.publish({NAMES[0]: "INSET", NAMES[1]: "PFD"})
+
+    assert session.list_calls == lists + 1, "re-resolved at once, not after retry_interval"
+    assert session.capability_calls == capabilities + 1, "and the version asked again"
+    assert sorted(url.rsplit("/", 2)[-2] for url, _ in session.patches) == ["500", "501"]
+
+
+def test_reset_while_the_sim_is_still_starting_retries_until_it_answers():
+    session = FakeSession()
+    publisher = WebApiPublisher(PublishConfig(retry_interval=0.0), NAMES, session=session)
+    publisher.publish({NAMES[0]: "INSET"})
+    publisher.reset()
+
+    session.fail = True  # web server not up yet
+    publisher.publish({NAMES[0]: "INSET"})  # must not raise
+    session.fail = False
+    _restart(session)
+    publisher.publish({NAMES[0]: "INSET"})
+
+    assert session.patches[-1][0].endswith("/datarefs/500/value")
+
+
+def test_websocket_reset_drops_the_socket_and_resends_on_a_new_one(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    labels = {n: "PFD" for n in names}
+    pub.publish(labels)
+    old_socket = pub._ws
+
+    pub.reset()
+    assert old_socket.closed, "the socket was to the sim that quit"
+    assert pub._ws is None
+
+    ws.sent.clear()
+    ws.closed = False
+    pub.publish(labels)  # the same labels: a new session has never had them
+
+    assert pub._ws is not None
+    assert len(ws.sent) == 1
+    assert len(json.loads(ws.sent[0])["params"]["datarefs"]) == len(names)
+
+
+def test_console_reset_logs_the_labels_again(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    pub = ConsolePublisher()
+    pub.publish({"a": "INSET"})
+    caplog.clear()
+    pub.reset()
+    pub.publish({"a": "INSET"})
+    assert "INSET" in caplog.text

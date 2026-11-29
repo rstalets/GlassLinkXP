@@ -133,18 +133,19 @@ class Report:
     def managed(self) -> frozenset[str]:
         """Displays whose window is now on screen at the right size and place.
 
-        Which is also the question "is there a window to attach a capture to",
-        and that is what the daemon reads it for when replacing a capture whose
-        window closed.
+        The daemon does not read this to decide what to capture: it builds a
+        source and lets that say whether the window is there (see
+        ``monitor.CaptureMonitor``), which also covers a window it did not
+        manage.
         """
         return frozenset(o.key for o in self.outcomes if o.ok)
 
     def opened(self, key: str) -> bool:
         """Whether this pass created the window for ``key``.
 
-        The one case where an existing capture is certainly attached to a
-        window that no longer exists, and so has to be rebuilt rather than
-        waited on.
+        Worth telling apart from "already" in what a pass reports: it is the
+        difference between "this pass put a window on somebody's screen" and
+        "it was there".
         """
         return any(o.key == key and o.action == "opened" for o in self.outcomes)
 
@@ -173,8 +174,8 @@ def _match(
 
     ``quiet`` suppresses the ambiguity warning for the callers that are only
     working out which windows to *exclude*. Without it a config whose two
-    titles overlap warns twice per pass -- and a pass runs every ten seconds
-    while a display is starved, which is exactly when the log is being read.
+    titles overlap warns twice per pass -- and a pass repeats while a display
+    is waiting for its window, which is exactly when the log is being read.
     """
     if not title_substring:
         return None
@@ -210,6 +211,24 @@ def _anchor(windows: list[WindowInfo], popout_titles: list[str]) -> WindowInfo |
     return max(candidates, key=lambda w: w.width * w.height)
 
 
+def xplane_running(windows: list[WindowInfo], titles: list[str]) -> bool:
+    """Whether anything on this desktop says X-Plane is up.
+
+    A matching pop-out title counts as well as the class, so a build whose
+    windows are not classed as expected still gets sized and placed -- only
+    the automatic opening depends on recognising the sim's own window. Quiet,
+    because this is asking whether anything is there at all, not choosing
+    which window to manage; the lookup that does that warns for itself.
+
+    The one answer to "is the sim running" in the daemon: a management pass
+    asks it before firing any command, and ``run`` asks it while waiting, so
+    the two cannot disagree about whether there is a sim to wait for.
+    """
+    return any(w.class_name == XPLANE_WINDOW_CLASS for w in windows) or any(
+        _match(windows, title, quiet=True) for title in titles
+    )
+
+
 def _managed_displays(config: AppConfig):
     """The configured displays this module has a pop-out command for."""
     return [d for d in config.active_displays if d.key in POPOUT_COMMANDS]
@@ -225,8 +244,8 @@ def manage_windows(
 
     Idempotent, and cheap when there is nothing to do: a pass over an already
     correct pair of windows enumerates the desktop once and touches nothing.
-    That is what lets the daemon call it again whenever a display stops
-    delivering frames.
+    That is what lets the daemon call it again whenever X-Plane appears or a
+    display's window closes, while another display is captured undisturbed.
     """
     settings = config.window_management
     if not settings.enabled:
@@ -247,15 +266,7 @@ def manage_windows(
     except CaptureError as exc:
         return Report(skipped=f"could not list windows: {exc}")
 
-    # A matching pop-out title counts as well as the class, so a build whose
-    # windows are not classed as expected still gets sized and placed -- only
-    # the automatic opening depends on recognising the sim's own window. Quiet,
-    # because this is asking whether anything is there at all, not choosing
-    # which window to manage; the lookup that does that warns for itself.
-    running = any(w.class_name == XPLANE_WINDOW_CLASS for w in windows) or any(
-        _match(windows, d.window_title, quiet=True) for d in displays
-    )
-    if not running:
+    if not xplane_running(windows, [d.window_title for d in displays]):
         return Report(xplane_running=False)
 
     anchor = _anchor(windows, [d.window_title for d in displays])
@@ -345,10 +356,11 @@ def _settle(
         # is not a nicety. X-Plane reopens a pop-out at the geometry it last
         # had -- which, after any previous pass, is exactly the geometry being
         # asked for here -- so the freshly opened window needing no move is the
-        # *likely* case, not a corner one. Reporting it as "already" would tell
-        # the daemon nothing was opened, and the capture still attached to the
-        # window the user closed would never be rebuilt: the display would stay
-        # starved for as long as the daemon ran.
+        # *likely* case, not a corner one. Reporting it as "already" would say
+        # nothing was opened, in the one pass that did open something. (It
+        # once also decided whether a dead capture was rebuilt; that now
+        # follows from the capture reporting its window closed -- see
+        # monitor.py -- and not from this report.)
         return DisplayOutcome(
             key,
             "opened" if opened else "already",

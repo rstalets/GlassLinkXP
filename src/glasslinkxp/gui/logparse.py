@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .. import monitor
 from ..color import BACKGROUND_NAMES, BLACK
 
 #: name -> int, the reverse of color.BACKGROUND_NAMES.
@@ -389,4 +390,64 @@ def parse_health(line: str) -> tuple[str, bool] | None:
     recovered = _RECOVERED.search(line)
     if recovered:
         return recovered.group("display"), True
+    return None
+
+
+# -- the waiting daemon's state lines ----------------------------------------
+#
+# `run` waits for X-Plane and for each display's window, and logs a short line
+# on every transition (monitor.py). These are built from monitor's own format
+# constants rather than retyped, and tests/test_gui_logparse.py feeds them the
+# lines a real CaptureMonitor logs, laid out with main's real log format.
+
+#: What a state line says, as ``CaptureState.state``.
+XPLANE_WAITING = "xplane-waiting"
+XPLANE_FOUND = "xplane-found"
+CAPTURING = "capturing"
+WINDOW_LOST = "window-lost"
+WINDOW_MISSING = "window-missing"
+
+#: The same character set a display key is read with in a label row.
+_DISPLAY_KEY = r"(?P<display>[A-Za-z0-9_.-]+)"
+
+
+def _state_pattern(message: str) -> re.Pattern[str]:
+    """A message format from monitor.py, as a regex anchored to a whole message.
+
+    Anchored after the logger's ``": "`` (or at the start, for a bare message)
+    and at the end of the line, so a window title that happens to contain the
+    words -- WgcCapture logs one as ``capturing hwnd=... title='...'`` -- does
+    not read as a state change.
+    """
+    body = re.escape(message).replace(re.escape("%s"), _DISPLAY_KEY)
+    return re.compile(rf"(?:^|:\s){body}$")
+
+
+_STATE_LINES = (
+    (_state_pattern(monitor.WAITING_FOR_XPLANE), XPLANE_WAITING),
+    (_state_pattern(monitor.XPLANE_FOUND), XPLANE_FOUND),
+    (_state_pattern(monitor.CAPTURING), CAPTURING),
+    (_state_pattern(monitor.WINDOW_LOST), WINDOW_LOST),
+    (_state_pattern(monitor.WINDOW_MISSING), WINDOW_MISSING),
+)
+
+
+@dataclass(frozen=True)
+class CaptureState:
+    """One transition the waiting daemon reported.
+
+    ``display`` is None for the two lines about X-Plane itself.
+    """
+
+    state: str
+    display: str | None = None
+
+
+def parse_capture_state(line: str) -> CaptureState | None:
+    """The transition one log line reports, or None if it reports none."""
+    text = line.rstrip()
+    for pattern, state in _STATE_LINES:
+        match = pattern.search(text)
+        if match:
+            return CaptureState(state, match.groupdict().get("display"))
     return None

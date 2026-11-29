@@ -352,3 +352,120 @@ def test_the_screen_block_is_read_from_screen_template(frames, capsys):
 
 def test_output_with_no_block_in_it_gives_nothing():
     assert logparse.parse_screen_block(["reading pfd...", "nothing to say"]) == []
+
+
+# -- the waiting daemon's state lines ------------------------------------------
+#
+# Produced by running a real CaptureMonitor over a fake desktop through a whole
+# session -- no X-Plane, X-Plane found, a window missing then captured, a
+# window lost, X-Plane gone -- and laid out with main's own log format. A
+# sample typed in here would record what the lines looked like once; this
+# records what they look like now.
+
+
+def _monitor_log_lines(display_keys=("pfd", "mfd")):
+    import logging
+
+    from glasslinkxp.capture import CaptureError
+    from glasslinkxp.config import DisplayConfig
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
+    from glasslinkxp.monitor import CaptureMonitor
+
+    class Source:
+        def __init__(self):
+            self.name, self.window_closed = "fake", False
+
+        def grab(self):
+            return None
+
+        def close(self):
+            pass
+
+    world = {"xplane": False, "windows": set(), "now": 0.0}
+    built = {}
+
+    def open_source(display):
+        if display.key not in world["windows"]:
+            raise CaptureError("not there")
+        built[display.key] = Source()
+        return built[display.key]
+
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = Keep(level=logging.INFO)
+    logger = logging.getLogger("glasslinkxp.monitor")
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        monitor = CaptureMonitor(
+            [DisplayConfig(key=k, window_title=k) for k in display_keys],
+            open_source=open_source,
+            xplane_running=lambda: world["xplane"],
+            clock=lambda: world["now"],
+            probe_interval=0.0,
+        )
+        monitor.poll()                                  # waiting for X-Plane
+        world["xplane"] = True
+        world["windows"] = {display_keys[0]}
+        monitor.poll()                                  # found; first captured, second missing
+        world["windows"].add(display_keys[1])
+        monitor.poll()                                  # second captured
+        built[display_keys[0]].window_closed = True
+        world["windows"].discard(display_keys[0])
+        monitor.poll()                                  # first lost
+        world["xplane"] = False
+        built[display_keys[1]].window_closed = True
+        monitor.poll()                                  # second lost; waiting for X-Plane
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    return [formatter.format(r) for r in records]
+
+
+def test_every_state_line_the_monitor_logs_is_read_back():
+    S = logparse.CaptureState
+    parsed = [logparse.parse_capture_state(line) for line in _monitor_log_lines()]
+    assert parsed == [
+        S(logparse.XPLANE_WAITING),
+        S(logparse.XPLANE_FOUND),
+        S(logparse.CAPTURING, "pfd"),
+        S(logparse.WINDOW_MISSING, "mfd"),
+        S(logparse.CAPTURING, "mfd"),
+        S(logparse.WINDOW_LOST, "pfd"),
+        S(logparse.WINDOW_LOST, "mfd"),
+        S(logparse.XPLANE_WAITING),
+    ]
+
+
+def test_a_display_key_of_any_allowed_shape_survives():
+    lines = _monitor_log_lines(("copilot_pfd-2", "mfd.left"))
+    displays = {logparse.parse_capture_state(line).display for line in lines}
+    assert displays == {None, "copilot_pfd-2", "mfd.left"}
+
+
+def test_the_line_wgc_logs_as_it_attaches_is_not_a_state_change():
+    """WgcCapture logs ``capturing <WindowInfo>``: the same word, a different
+    line, and a title can end in anything."""
+    from glasslinkxp.capture import WindowInfo
+
+    window = WindowInfo(hwnd=1, title="G1000 PFD capturing", class_name="X-System",
+                        width=1280, height=960, pid=1)
+    line = f"18:04:11 INFO    glasslinkxp.capture: capturing {window}"
+    assert logparse.parse_capture_state(line) is None
+
+
+@pytest.mark.parametrize("line", [
+    PREFIX + "[pfd] 1:INSET     | 2:-",
+    PREFIX + "window management: pfd: already -- already 1280x960 at 0,0",
+    PREFIX + "no frames from pfd after 3s. The window must exist",
+    "",
+])
+def test_lines_that_are_not_state_changes_are_ignored(line):
+    assert logparse.parse_capture_state(line) is None

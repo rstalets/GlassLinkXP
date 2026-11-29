@@ -26,14 +26,20 @@ change_tolerance = 6
 # that fails quietly: a window that was never popped out, or one with the
 # taskbar across the bottom of it, reads as no labels rather than as an error.
 #
-# When it is on, before capture starts -- and again the moment a pop-out is
-# closed, which the capture reports on its own -- it:
+# When it is on, as soon as X-Plane appears on the desktop -- the daemon can
+# be started before the sim and waits for it -- and again the moment a pop-out
+# is closed, which the capture reports on its own, it:
 #   * fires sim/GPS/g1000n1_popout / g1000n3_popout for any display whose
 #     window is not open -- note _popout, not _popup: the popup opens the panel
 #     inside the X-Plane window, where it cannot be captured;
 #   * sizes the client area to `size` below;
 #   * puts it in the top-left corner of the monitor X-Plane is running on,
 #     which is the corner the taskbar is least likely to sit over.
+#
+# While X-Plane is up with a pop-out still missing -- the sim's main menu, or
+# an aircraft with no G1000 -- it tries again, further apart each time: after
+# 5 s, then 10, 20, and every 30 s from then on. With no X-Plane on the desktop
+# it fires nothing at all.
 #
 # Only the displays named `pfd` and `mfd` are managed -- those are the ones
 # X-Plane has pop-out commands for. Anything else is left alone.

@@ -11,11 +11,11 @@ reads what the daemon printed -- see [GUI.md](GUI.md).
 ```mermaid
 flowchart TD
     START([glasslinkxp run]) --> CFG[Load config.toml]
-    CFG --> WM{"window_management<br/>enabled?"}
-    WM -->|"no, or --image"| SRC
-    WM -->|yes| MANAGE["Open, size and place the pop-outs<br/>see below"]
-    MANAGE --> SRC
-    SRC["Open a capture source per display<br/>Windows Graphics Capture, or a PNG"]
+    CFG --> MODE{"--image or --once?"}
+    MODE -->|"yes: everything now"| EAGER["Manage the windows once, unless --image,<br/>then open a source per display<br/>a missing window ends the run"]
+    MODE -->|"no: a long-running daemon"| CANCAP{"Can this machine capture at all?<br/>Windows, windows-capture installed"}
+    CANCAP -->|no| FAIL([Exit 2, saying why])
+    CANCAP -->|yes| NOSRC["Every display starts out waiting<br/>nothing needs to be open yet"]
     CFG --> RDR["Build the OCR reader<br/>persistent Tesseract API, labels.txt, screens.toml"]
     CFG --> PUB[Build the publisher]
 
@@ -26,14 +26,13 @@ flowchart TD
     RESOLVE -->|X-Plane not reachable| RETRY["Retry every retry_interval"]
     RETRY --> RESOLVE
 
-    SRC --> READY
+    EAGER --> READY
+    NOSRC --> READY
     RDR --> READY
 
     READY --> LOOP{{"Every 1 / loop_hz seconds"}}
-    LOOP --> LOST{"Has the capture said its<br/>window closed?"}
-    LOST -->|"yes, and management is on"| REOPEN["Reopen the pop-out and build<br/>a new capture on it"]
-    LOST -->|no| GRAB
-    REOPEN --> GRAB[Grab a frame per display]
+    LOOP --> POLL["Bring each display's state up to date:<br/>drop a capture whose window closed,<br/>look for X-Plane and waiting windows when due<br/>see Waiting for X-Plane below"]
+    POLL --> GRAB[Grab a frame per capturing display]
     GRAB --> GOT{"Did a frame arrive?"}
     GOT -->|yes| PROC["Process the frame<br/>see below"]
     GOT -->|"no, for over 3 s"| STARVED["Warn once: the window has to<br/>exist and be rendering"]
@@ -44,7 +43,7 @@ flowchart TD
     SEND --> SLEEP[Sleep the rest of the cycle]
     SLEEP --> LOOP
 
-    LOOP -->|SIGINT| STOP([Close socket, Tesseract, capture])
+    LOOP -->|"SIGINT, SIGTERM, SIGBREAK"| STOP([Close socket, Tesseract, captures])
 ```
 
 Publishing prefers one WebSocket message for the whole strip and falls back to
@@ -59,12 +58,97 @@ flowchart LR
     DROP --> REST
 ```
 
+## Waiting for X-Plane, and for its windows
+
+A daemon started once and left running -- at login, say -- sees X-Plane start
+and quit around it, aircraft change, and pop-outs close. None of that is a
+reason to exit, so each display is either **waiting** (no capture) or
+**capturing**, and `monitor.CaptureMonitor` moves it between the two at the
+top of every cycle:
+
+```mermaid
+flowchart TD
+    POLL([Top of every cycle]) --> LOSTQ{"Has a capturing display's<br/>window closed?"}
+    LOSTQ -->|yes| DROP["Release its capture: it is waiting again<br/>pfd window lost, waiting<br/>and look now, not at the next probe"]
+    LOSTQ -->|no| DUE
+    DROP --> DUE{"Any display waiting,<br/>and a look due?<br/>every 2 s"}
+    DUE -->|no| OUT([Carry on with the displays that have a capture])
+    DUE -->|yes| XP{"X-Plane on the desktop?<br/>an X-System window, or a pop-out title"}
+    XP -->|no| NOXP["waiting for X-Plane, once<br/>and if a sim was there, the publisher<br/>forgets that session's dataref ids"]
+    NOXP --> OUT
+    XP -->|yes| FOUND["X-Plane found, once per session"]
+    FOUND --> MDUE{"window_management on,<br/>and a pass due?"}
+    MDUE -->|yes| MANAGE["One management pass<br/>see below"]
+    MDUE -->|no| EACH
+    MANAGE --> EACH{{"For each waiting display"}}
+    EACH --> TRY{"Can a capture be built<br/>on its window?"}
+    TRY -->|yes| CAP["pfd capturing"]
+    TRY -->|no| MISS["mfd window not found, waiting<br/>once per wait"]
+    CAP --> BACK{"Did a pass run and still<br/>leave a display waiting?"}
+    MISS --> BACK
+    BACK -->|yes| LATER["Next pass in 5 s, then 10, 20,<br/>then every 30 s"]
+    BACK -->|no| OUT
+    LATER --> OUT
+```
+
+### Why it is shaped like this
+
+**One state for "not open yet" and "closed".** There used to be two
+mechanisms: the capture constructor, which had to find its window at startup or
+end the run, and a reopen path for a window that closed later. The first could
+not wait at all. Now a display that has never had a window and one whose
+window has just closed are the same thing, with the same way back.
+
+**Displays are independent.** The PFD is captured and published while the MFD
+is still missing; nothing waits for the slowest window.
+
+**Looking is cheap and paced.** A look is one window enumeration, made every
+two seconds and only while some display is waiting. Between looks a cycle costs
+a few comparisons, and it still sleeps the loop period, so a signal is acted on
+within one cycle even when nothing is being captured.
+
+**No sim, no commands.** Window management runs only once the desktop shows
+X-Plane, and is asked the same question first anyway -- it fires nothing when
+no X-System window is open. "Is X-Plane there" has one answer,
+`windowmgr.xplane_running`, used by both.
+
+**Management backs off; looking does not.** X-Plane up with no pop-out is
+normal: the main menu, a loading screen, an aircraft with no G1000. Each pass
+fires the pop-out commands and waits up to five seconds per missing display for
+a window, during which the loop is held -- a PFD already captured stops
+updating while it waits. So passes that leave a display waiting come further
+apart, up to every 30 s, and a failure repeated word for word is logged at
+DEBUG rather than as a warning each time. A new reason to look -- X-Plane
+appearing, a window closing -- starts again from five seconds. These numbers
+are judgement, not measurement: nothing here has watched what a pop-out
+command does to a sim sitting in its menu.
+
+**A new X-Plane session is a new set of datarefs.** Dataref ids are scoped to
+a session, and the plugin's datarefs start empty in each. The daemon stops
+publishing when the sim goes -- no windows, no frames -- so no write fails and
+nothing notices: a restarted sim showing the same labels as when it quit
+compared equal to what had been sent, and was sent nothing until a softkey
+changed. When a look finds X-Plane gone, the publisher is told to forget the
+session (ids, what it last wrote, the API version, the websocket), and the
+next publish resolves afresh.
+
+**What waiting cannot fix still fails.** Every capture error while waiting
+means "not there yet", which is wrong for a machine that will never capture --
+not Windows, or no `windows-capture` package. Those are checked once, before
+the loop, and end the run with their own message.
+
+**`--image` and `--once` do not wait.** A PNG has no window to wait for, and a
+single pass that waited would not be a single pass; both open everything up
+front and fail as they always have if something is missing.
+
 ## Managing the pop-out windows
 
-On unless you turn it off. One pass runs before the capture sources are opened,
-and another whenever a capture reports that its window has closed. It is
-idempotent: over a pair of windows that are already right it enumerates the
-desktop once and touches nothing.
+On unless you turn it off. A pass runs when X-Plane appears on the desktop
+(for `--once`, before the sources are opened), another whenever a capture
+reports that its window has closed, and -- while X-Plane is up with a pop-out
+still missing -- again on the backing-off schedule above. It is idempotent:
+over a pair of windows that are already right it enumerates the desktop once
+and touches nothing.
 
 ```mermaid
 flowchart TD
@@ -134,9 +218,10 @@ quietly ignored rather than one that does what it says.
 Capture calls `on_closed` when the window it was capturing goes away, so the
 daemon reopens the pop-out on the next cycle -- within about 36 ms at 28 Hz --
 rather than on a timer. Nothing reconnects: a WGC session does not outlive its
-window, so the source is replaced rather than repaired. The only interval
-involved paces a reopen that *failed*, so that a sim which has shut down does
-not have pop-out commands fired at it twelve times a second.
+window, so the source is replaced rather than repaired. The intervals involved
+only pace what happens when the window does *not* come back -- the two-second
+look, and the backing-off management pass -- so that a sim which has shut down
+does not have pop-out commands fired at it twelve times a second.
 
 That signal is also why the frame slot has to go empty when the window closes.
 It did not, and the bug it hid is the one this recovery exists for: the slot
@@ -283,7 +368,35 @@ a number, so a dev build cannot be mistaken in a report for a released one. It i
 that a log pasted into an issue answers "which version?" without anyone having
 to ask.
 
-`run -v` then prints one line per cell, after page lookup, so the line always
+### What `run` says while it waits
+
+A live `run` (not `--image`, not `--once`) reports each display's state as it
+changes -- once per change, never once per look -- at INFO, so they show
+without `-v`:
+
+```
+20:26:11 INFO    glasslinkxp.monitor: waiting for X-Plane
+20:27:40 INFO    glasslinkxp.monitor: X-Plane found
+20:27:45 INFO    glasslinkxp.monitor: pfd capturing
+20:27:45 INFO    glasslinkxp.monitor: mfd window not found, waiting
+20:28:02 INFO    glasslinkxp.monitor: mfd capturing
+20:41:17 INFO    glasslinkxp.monitor: pfd window lost, waiting
+```
+
+| line | what it means |
+| --- | --- |
+| `waiting for X-Plane` | no X-Plane window on the desktop. Normal for a daemon started first; it looks again every 2 s. Logged again each time the sim goes away. |
+| `X-Plane found` | X-Plane has appeared. Window management, if on, runs now. |
+| `<display> capturing` | a capture is attached to that display's window; labels follow. |
+| `<display> window not found, waiting` | X-Plane is up but that window is not -- not popped out yet, or `window_title` does not match it. `-v` shows why on each look. |
+| `<display> window lost, waiting` | the window closed under its capture. With window management on it is reopened straight away. |
+
+The wording is a contract: the format strings are constants in `monitor.py`,
+and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
+
+### One line per cell
+
+`run -v` prints one line per cell, after page lookup, so the line always
 matches the value that gets published:
 
 ```

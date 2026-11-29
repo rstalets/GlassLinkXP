@@ -49,7 +49,7 @@ Whether GlassLinkXP opens, sizes and positions the PFD and MFD pop-outs itself, 
 
 *Manage the pop-out windows* — true or false. Default: `true`.
 
-Pops out the PFD and MFD if they are not already open, sizes them, and puts them in the top-left corner of the monitor X-Plane is on. Also reopens a pop-out you close while running. Turn off to place the windows yourself -- the right call if a pop-out feeds avionics hardware whose size and position must not change.
+Pops out the PFD and MFD if they are not already open, sizes them, and puts them in the top-left corner of the monitor X-Plane is on -- as soon as X-Plane appears, if GlassLinkXP was started first. Also reopens a pop-out you close while running. Turn off to place the windows yourself -- the right call if a pop-out feeds avionics hardware whose size and position must not change.
 
 ### `size`
 

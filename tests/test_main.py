@@ -42,6 +42,9 @@ class RecordingPublisher:
     def publish(self, values) -> None:
         self.values.update(values)
 
+    def reset(self) -> None:
+        self.resets = getattr(self, "resets", 0) + 1
+
     def close(self) -> None:
         self.closed = True
 
@@ -269,12 +272,12 @@ def test_every_other_command_still_refuses_a_missing_config(tmp_path):
     assert main(["-c", str(tmp_path / "nope.toml"), "synth", "--out", str(tmp_path)]) == 2
 
 
-# -- reopening a pop-out the user closed ------------------------------------
+# -- waiting for X-Plane, and for its windows --------------------------------
 #
-# The capture backend reports its window closing, and with window management
-# on that is enough to act on: reopen the window and build a new capture on
-# it. There is no polling for this -- the signal arrives on its own, and the
-# only interval involved paces a reopen that failed.
+# The policy -- which display waits, when to look, when to manage -- is
+# monitor.CaptureMonitor's and is tested in tests/test_monitor.py. What is
+# tested here is the wiring: that `run` actually goes through it, with the
+# real loop, signals and `finally` around it.
 
 
 class _LostSource:
@@ -292,148 +295,194 @@ class _LostSource:
         self.closed = True
 
 
-def _report(managed=("pfd",), opened=()):
-    from glasslinkxp.windowmgr import DisplayOutcome, Report
+@pytest.fixture
+def signals():
+    """`run` installs its own handlers; put pytest's back afterwards."""
+    import signal
 
-    return Report(
-        outcomes=tuple(
-            DisplayOutcome(key, "opened" if key in opened else "already", "detail")
-            for key in managed
-        ),
-        xplane_running=True,
-    )
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in saved.items():
+        signal.signal(number, handler)
 
 
 @pytest.fixture
-def reopening(monkeypatch):
+def rebuilding(monkeypatch):
     """Window management and source building, both stood in for."""
-    calls = {"managed": 0, "built": []}
+    # Only the passes and the sources the *monitor* asks for: the run's own
+    # opening pass, before the loop, is what --once has always done.
+    calls = {"managed": [], "built": []}
 
     def fake_manage(config, *a, **kw):
-        calls["managed"] += 1
-        return calls["report"]
+        if "sleep" in kw:  # the waiting daemon's manager passes its own
+            calls["managed"].append(config)
+        from glasslinkxp.windowmgr import Report
+        return Report(xplane_running=True)
 
-    def fake_sources_for(displays, image, managed=frozenset()):
+    real_sources_for = main_module.sources_for
+
+    def fake_sources_for(displays, image):
+        if image is not None:
+            return real_sources_for(displays, image)
         calls["built"].append([d.key for d in displays])
         return {d.key: _LostSource(name=f"wgc:new-{d.key}", window_closed=False)
                 for d in displays}
 
-    calls["report"] = _report()
     monkeypatch.setattr(main_module.windowmgr, "manage_windows", fake_manage)
     monkeypatch.setattr(main_module, "sources_for", fake_sources_for)
+    monkeypatch.setattr(main_module, "_xplane_running", lambda config: True)
     return calls
 
 
-def _config(enabled=True):
-    from glasslinkxp.config import AppConfig, WindowManagementConfig
-
-    return AppConfig(
-        displays=(DisplayConfig(key="pfd", window_title="G1000 PFD"),),
-        window_management=WindowManagementConfig(enabled=enabled),
-    )
-
-
-def test_a_closed_window_is_reopened_and_captured_again(reopening):
-    config = _config()
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert reopening["managed"] == 1
-    assert sources["pfd"] is not old, "a dead capture cannot be reconnected"
-    assert sources["pfd"].name == "wgc:new-pfd"
-    assert old.closed, "and the old one has to be released"
-
-
-def test_a_window_the_user_reopened_themselves_is_recaptured_too(reopening):
-    """Management finds it already there, so nothing is 'opened' -- but the
-    capture attached to the window that was closed is dead regardless."""
-    reopening["report"] = _report(managed=("pfd",), opened=())
-    config = _config()
-    sources = {"pfd": _LostSource()}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert sources["pfd"].name == "wgc:new-pfd"
-
-
-def test_nothing_is_rebuilt_when_the_window_could_not_be_brought_back(reopening):
-    """X-Plane has gone too, say. The retry interval covers trying again."""
-    reopening["report"] = _report(managed=())
-    config = _config()
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert sources["pfd"] is old
-    assert not old.closed
-    assert reopening["built"] == []
-
-
-def test_window_management_switched_off_reopens_nothing(reopening):
-    config = _config(enabled=False)
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, None, config.display("pfd"), sources)
-
-    assert sources["pfd"] is old
-    assert reopening["managed"] == 0, "not even a look at the desktop"
-
-
-def test_an_image_run_reopens_nothing(reopening):
-    """There is no window behind --image, and no sim to fire commands at."""
-    config = _config()
-    old = _LostSource()
-    sources = {"pfd": old}
-
-    main_module._reopen_closed(config, "frames/pfd.png", config.display("pfd"), sources)
-
-    assert sources["pfd"] is old
-    assert reopening["managed"] == 0
-
-
-def test_the_run_loop_acts_on_a_closed_window_without_being_asked_to_look(monkeypatch):
-    """The wiring, not the policy: a lost source reaches _reopen_closed.
+def test_the_run_loop_acts_on_a_closed_window_without_being_asked_to_look(
+    rebuilding, monkeypatch, signals
+):
+    """A lost source is dropped and rebuilt on the path every cycle takes.
 
     Checked through `main` rather than by reading the loop, because what makes
     this feature work is that the check sits on the path every cycle takes --
     a helper nothing calls would pass every test written about the helper.
     """
-    seen = []
-    monkeypatch.setattr(
-        main_module, "_reopen_closed",
-        lambda config, image, display, sources: seen.append(display.key),
-    )
-    monkeypatch.setattr(
-        main_module, "_open_sources",
-        lambda config, image, managed=frozenset(): {
-            d.key: _LostSource(name=f"wgc:{d.key}") for d in config.active_displays
-        },
-    )
+    lost = {d: _LostSource(name=f"wgc:{d}") for d in ("pfd", "mfd")}
+    monkeypatch.setattr(main_module, "_open_sources", lambda config, image: dict(lost))
 
     assert main(["run", "--once", "--publisher", "console"]) == 0
-    assert seen == ["pfd", "mfd"]
+    assert rebuilding["built"] == [["pfd"], ["mfd"]], "a dead capture cannot be reconnected"
+    assert len(rebuilding["managed"]) == 1, "one management pass for the pair"
+    assert all(source.closed for source in lost.values()), "the old ones are released"
 
 
-def test_a_healthy_source_is_left_alone_by_the_run_loop(monkeypatch):
-    seen = []
-    monkeypatch.setattr(
-        main_module, "_reopen_closed",
-        lambda config, image, display, sources: seen.append(display.key),
-    )
+def test_a_healthy_source_is_left_alone_by_the_run_loop(rebuilding, monkeypatch, signals):
     monkeypatch.setattr(
         main_module, "_open_sources",
-        lambda config, image, managed=frozenset(): {
+        lambda config, image: {
             d.key: _LostSource(name=f"wgc:{d.key}", window_closed=False)
             for d in config.active_displays
         },
     )
 
     assert main(["run", "--once", "--publisher", "console"]) == 0
-    assert seen == []
+    assert rebuilding["built"] == []
+    assert rebuilding["managed"] == []
+
+
+def test_an_image_run_rebuilds_nothing(rebuilding, frames, published, signals):
+    """There is no window behind --image, and no sim to fire commands at."""
+    assert main(["run", "--image", str(frames / "pfd_top.png"), "--once"]) == 0
+    assert rebuilding["built"] == []
+    assert rebuilding["managed"] == []
+
+
+def test_a_waiting_run_still_refuses_a_machine_that_cannot_capture(caplog):
+    """Waiting is for a window that is not there yet, not for one that never can be."""
+    import sys
+
+    if sys.platform == "win32":  # pragma: no cover
+        pytest.skip("this asserts the non-Windows path")
+    assert main(["run", "--publisher", "console"]) == 2
+    assert "requires Windows" in caplog.text
+
+
+class _WindowedImage:
+    """A PNG standing in for a pop-out: frames until its window is closed."""
+
+    def __init__(self, path):
+        from glasslinkxp.capture import ImageCapture
+
+        self._image = ImageCapture(path)
+        self.name = f"fake:{path}"
+        self.window_closed = False
+        self.closed = False
+
+    def grab(self):
+        return None if self.window_closed else self._image.grab()
+
+    def close(self):
+        self.closed = True
+
+
+def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
+    frames, monkeypatch, caplog, signals
+):
+    """The whole lifecycle through `main`, with only the desktop faked.
+
+    Starts with no X-Plane, finds it on the third look, reads real labels off
+    the captured windows and publishes them; then the sim quits, the windows
+    close, the daemon says it is waiting again and tells the publisher to
+    forget the session -- and a signal ends it through `finally`.
+    """
+    import signal
+
+    from glasslinkxp import monitor as monitor_module
+    from glasslinkxp.capture import CaptureError
+    from glasslinkxp.windowmgr import Report
+
+    class World:
+        looks = 0
+        up = False
+        quit = False
+        built: list = []
+        managed: list = []
+
+        def xplane_running(self, config):
+            self.looks += 1
+            if self.looks == 3 and not self.quit:
+                self.up = True
+            return self.up
+
+        def sources_for(self, displays, image):
+            if not self.up:
+                raise CaptureError("no window")
+            built = {d.key: _WindowedImage(frames / "pfd_top.png") for d in displays}
+            self.built.extend(built.values())
+            return built
+
+        def quit_xplane(self):
+            self.quit, self.up = True, False
+            for source in self.built:
+                source.window_closed = True
+
+    world = World()
+
+    class Publisher(RecordingPublisher):
+        def publish(self, values):
+            super().publish(values)
+            if values.get("glasslinkxp/softkey/pfd/1") == "INSET" and not world.quit:
+                world.quit_xplane()
+
+        def reset(self):
+            super().reset()
+            signal.raise_signal(signal.SIGINT)
+
+    publisher = Publisher()
+    monkeypatch.setattr(main_module, "create_publisher", lambda *a, **k: publisher)
+    monkeypatch.setattr(main_module.capture_module, "require_live_capture", lambda: None)
+    monkeypatch.setattr(main_module, "_xplane_running", world.xplane_running)
+    monkeypatch.setattr(main_module, "sources_for", world.sources_for)
+    monkeypatch.setattr(
+        main_module.windowmgr, "manage_windows",
+        lambda config, **kw: world.managed.append(kw) or Report(xplane_running=True),
+    )
+    monkeypatch.setattr(monitor_module, "PROBE_INTERVAL", 0.0)
+
+    with caplog.at_level(logging.INFO, logger="glasslinkxp"):
+        assert main(["run", "--hz", "500"]) == 0
+
+    messages = [r.getMessage() for r in caplog.records]
+    order = [
+        "waiting for X-Plane", "X-Plane found", "pfd capturing", "mfd capturing",
+        "pfd window lost, waiting", "mfd window lost, waiting", "waiting for X-Plane",
+    ]
+    state_lines = [m for m in messages if m in order]
+    assert state_lines == order
+    assert messages.count("waiting for X-Plane") == 2, "once per wait, not once per look"
+    assert world.looks >= 3
+    assert any(m.startswith("[pfd] 1:INSET") for m in messages)
+    assert publisher.values["glasslinkxp/softkey/pfd/1"] == "INSET"
+    assert publisher.resets == 1, "the publisher is told the session ended"
+    assert publisher.closed, "and the signal still went through finally"
+    assert world.built and all(source.closed for source in world.built)
+    assert len(world.managed) >= 1 and all("sleep" in kw for kw in world.managed)
 
 
 def test_dump_cells_writes_the_picture_the_daemon_actually_uses(tmp_path, monkeypatch):
