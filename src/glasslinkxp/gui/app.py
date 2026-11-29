@@ -91,6 +91,16 @@ class GuiApp:
         #: leaves nothing behind to ask about.
         self.poll_failures = 0
         self.last_poll_error = ""
+        #: Set by :meth:`quit_app` just before the root is destroyed. Quit can
+        #: arrive in the middle of a drain (the tray's menu), and everything
+        #: after it in that drain -- more actions, the overdue check, the
+        #: reschedule -- would be a Tk call on a window that no longer exists.
+        self.quitting = False
+        #: Whether the running daemon was started on saved frames (``--image``)
+        #: rather than live capture, recorded when it starts. The header field
+        #: can be edited while it runs, and the icon must describe the daemon
+        #: that is running, not the one the next Start would make.
+        self.daemon_offline = False
 
         #: Requests from other threads -- the tray icon's menu, and a second
         #: launch asking this window to come forward -- as action names.
@@ -491,6 +501,7 @@ class GuiApp:
             self.set_status(str(exc), "error")
             return False
         self._daemon_sink = sink
+        self.daemon_offline = bool(str(values.get("image") or "").strip())
         self.daemon.start(commands.full_command(argv), cwd=self.project_root)
         return True
 
@@ -525,21 +536,45 @@ class GuiApp:
         except Exception as exc:  # noqa: BLE001 - a handler must not kill the loop
             self._poll_failed(exc)
         finally:
-            self.root.after(POLL_MS, self._poll)
+            if not self.quitting:
+                self.root.after(POLL_MS, self._poll)
 
     def drain_children(self) -> None:
-        """One pass over both children's queues, dispatching what they said.
+        """One pass over both children's queues and the action queue.
 
         Split out from :meth:`_poll` so the polling above contains nothing but
         the keeping-alive, and so a test can drive a drain without waiting on
         the event loop.
+
+        Each event, and each of the three stages, fails on its own. One
+        raising handler used to lose the rest of its batch -- the Finished
+        that puts the buttons back among them -- and a handler that raised on
+        every poll meant the actions after it were never drained at all, so
+        the tray's Open, Start and Quit silently stopped working.
         """
+        for stage in (self._drain_daemon, self._drain_task, self.drain_actions):
+            if self.quitting:
+                return
+            try:
+                stage()
+            except Exception as exc:  # noqa: BLE001 - one stage must not starve the next
+                self._poll_failed(exc)
+
+    def _drain_daemon(self) -> None:
         for event in self.daemon.drain():
             if self._daemon_sink is not None:
-                self._daemon_sink(event)
+                self._dispatch(self._daemon_sink, event)
+
+    def _drain_task(self) -> None:
         for event in self.task.drain():
-            self._task_event(event)
-        self.drain_actions()
+            self._dispatch(self._task_event, event)
+
+    def _dispatch(self, handler: Callable[[Any], None], item: Any) -> None:
+        """``handler(item)``, with a failure counted and reported, not raised."""
+        try:
+            handler(item)
+        except Exception as exc:  # noqa: BLE001 - see drain_children
+            self._poll_failed(exc)
 
     def _poll_failed(self, exc: BaseException) -> None:
         """Report a handler that raised, rather than swallowing it.
@@ -611,9 +646,22 @@ class GuiApp:
                 action = self.actions.get_nowait()
             except queue.Empty:
                 break
-            self.handle_action(action)
+            self._dispatch(self.handle_action, action)
+            if self.quitting:
+                # The root is gone: nothing after Quit may touch Tk.
+                return
         icon = self.tray
-        if icon is not None and self.window_hidden and icon.overdue():
+        if icon is None or not self.window_hidden:
+            return
+        if icon.failed:
+            # Whichever way the failure arrived -- a FAILED on the queue, or
+            # set directly by a start() that raised -- a hidden window with no
+            # icon to bring it back from is a process nobody can see.
+            self.show_window()
+            self.set_status(
+                f"The notification-area icon could not be shown ({icon.failed}), so "
+                "the window was opened instead.", "warning")
+        elif icon.overdue():
             self.show_window()
             self.set_status(
                 "The notification-area icon did not appear, so the window was opened "
@@ -670,7 +718,7 @@ class GuiApp:
             return
         self.tray.update(tray.TrayState(
             running=running, healthy=healthy, detail=detail,
-            offline=bool(self.image_source.get().strip()),
+            offline=running and self.daemon_offline,
             waiting=waiting, aircraft=aircraft, radios=radios,
         ))
 
@@ -735,6 +783,7 @@ class GuiApp:
         self.save_prefs()
         if self.tray is not None:
             self.tray.stop()
+        self.quitting = True
         self.root.destroy()
 
     def save_prefs(self) -> None:

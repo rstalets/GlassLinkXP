@@ -316,6 +316,12 @@ class PystrayBackend:
         self._pystray = pystray_module
         self._icon: Any = None
         self._thread: threading.Thread | None = None
+        #: The entries the icon's menu was last built from: a rebuild is only
+        #: sent when they change (see :meth:`update`).
+        self._entries: tuple[MenuEntry, ...] | None = None
+        #: Set by :meth:`stop` before it stops the icon, so the loop returning
+        #: afterwards is told apart from the loop ending on its own.
+        self._stopping = threading.Event()
 
     def _menu(self, entries: tuple[MenuEntry, ...], on_action: Callable[[str], None]) -> Any:
         pystray = self._pystray
@@ -330,14 +336,20 @@ class PystrayBackend:
 
     def start(self, *, title, image, entries, on_action, on_ready, on_failed) -> None:
         self._on_action = on_action
-        self._icon = self._pystray.Icon(APP_NAME, image, title,
-                                        menu=self._menu(entries, on_action))
+        self._entries = tuple(entries)
+        icon = self._icon = self._pystray.Icon(APP_NAME, image, title,
+                                               menu=self._menu(entries, on_action))
+        reported = threading.Event()
+
+        def failed(why: str) -> None:
+            reported.set()
+            on_failed(why)
 
         def setup(icon: Any) -> None:
             try:
                 icon.visible = True
             except Exception as exc:  # noqa: BLE001 - reported, not raised, across a thread
-                on_failed(f"{type(exc).__name__}: {exc}")
+                failed(f"{type(exc).__name__}: {exc}")
                 return
             on_ready()
 
@@ -348,9 +360,17 @@ class PystrayBackend:
             # menu posts to a queue nobody drains. pystray documents run() off
             # the main thread as safe on Windows.
             try:
-                self._icon.run(setup)
+                icon.run(setup)
             except Exception as exc:  # noqa: BLE001
-                on_failed(f"{type(exc).__name__}: {exc}")
+                failed(f"{type(exc).__name__}: {exc}")
+                return
+            # run() returning is only expected after stop(). pystray 0.19.5's
+            # win32 _mainloop catches whatever its message loop raises, logs
+            # it, and returns normally (read from its source, not run): the
+            # icon is gone and nothing else would say so, while the window
+            # believes it can hide into it.
+            if not self._stopping.is_set() and not reported.is_set():
+                failed("the icon's message loop ended")
 
         self._thread = threading.Thread(target=loop, name="tray", daemon=True)
         self._thread.start()
@@ -361,6 +381,14 @@ class PystrayBackend:
             return
         icon.icon = image
         icon.title = title
+        entries = tuple(entries)
+        if entries == self._entries:
+            # Not rebuilt for a tooltip or colour change: the menu is set
+            # from this (Tk) thread, and pystray's own thread updates it after
+            # a click too -- a rebuild nobody needed is one more chance for
+            # the two to cross.
+            return
+        self._entries = entries
         # Rebuilt rather than made dynamic: the win32 backend builds its
         # HMENU when the menu is set, not when it is shown.
         icon.menu = self._menu(entries, self._on_action)
@@ -371,6 +399,7 @@ class PystrayBackend:
             icon.notify(message, APP_NAME)
 
     def stop(self) -> None:
+        self._stopping.set()
         icon, self._icon = self._icon, None
         if icon is not None:
             icon.stop()
@@ -448,6 +477,12 @@ class TrayController:
         except Exception as exc:  # noqa: BLE001 - the window must survive its icon
             self._backend = None
             self.failed = f"{type(exc).__name__}: {exc}"
+            # Said on the queue as well as set here, so the failure reaches
+            # the app the way an asynchronous one does: a background launch
+            # hides its window *after* this returns, and only a FAILED drained
+            # later brings it back -- without one, overdue() is False (failed
+            # is set) and the window stayed hidden for good.
+            self._post(f"{FAILED}:{self.failed}")
 
     def handle(self, action: str) -> bool:
         """Absorb the backend's own READY / FAILED. True if it was one."""
@@ -501,6 +536,9 @@ class TrayController:
     def stop(self) -> None:
         backend, self._backend = self._backend, None
         self.ready = False
+        # Not started any more, so never late: without this, overdue() turns
+        # True ten seconds after start once ready is cleared here.
+        self._deadline = 0.0
         if backend is None:
             return
         try:

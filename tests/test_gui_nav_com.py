@@ -251,3 +251,39 @@ def test_saving_nothing_to_a_profile_that_inherits_changes_nothing(nav_com):
     tab.save()
     assert path.read_text(encoding="utf-8") == before
     assert "Nothing to save" in app.status._text.get()
+
+
+def test_boxes_for_a_profile_that_vanished_are_not_saved_to_the_default(nav_com, monkeypatch):
+    """Falling back to config.toml silently, with the boxes kept, made one
+    aircraft's boxes every aircraft's on the next Save."""
+    app, tab, _frame = nav_com
+    tab.check = lambda: None
+    tab.select_target("sr22")
+    _draw(tab, "com", synth.RADIO_REGIONS["com"])
+    (app.project_root / "profiles" / "sr22.toml").unlink()
+    tab.refresh()
+    assert tab.target.get() == tabs.NO_TARGET
+    assert "sr22" in app.status._text.get()
+    assert ("pfd", "com") in tab._regions, "the drawing is kept"
+    warned = []
+    monkeypatch.setattr("tkinter.messagebox.showwarning",
+                        lambda *a, **k: warned.append(a[1]))
+    tab.save()
+    assert warned and "Save to" in warned[0]
+    assert load_config(app.config_path).radios == ()
+
+    # An explicit choice of the default, keeping the boxes, saves them there.
+    monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **k: True)
+    tab.target.set(tabs.DEFAULT_TARGET)
+    tab._target_chosen()
+    tab.save()
+    (region,) = load_config(app.config_path).radios
+    assert region.box == "com"
+
+
+def test_a_profile_that_vanished_with_nothing_drawn_shows_the_default(nav_com):
+    app, tab, _frame = nav_com
+    tab.select_target("sr22")
+    (app.project_root / "profiles" / "sr22.toml").unlink()
+    tab.refresh()
+    assert tab.target.get() == tabs.DEFAULT_TARGET and not tab.unsaved()

@@ -7,6 +7,8 @@ cannot be imported -- which, on Linux, is anywhere without an X display.
 """
 
 import os
+import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -314,9 +316,11 @@ def test_an_icon_that_never_comes_up_is_noticed():
 
 
 def test_a_backend_that_fails_to_start_does_not_take_the_window_with_it():
-    controller, backend, _ = _controller(FakeBackend(fail_start=True))
+    controller, backend, posted = _controller(FakeBackend(fail_start=True))
     controller.start()
     assert "no shell" in controller.failed
+    assert posted == [f"{tray.FAILED}:OSError: no shell"], \
+        "said on the queue too, so a window hidden after start() comes back"
     assert not controller.usable and not controller.overdue()
     controller.update(tray.TrayState(running=True))  # no backend: must not raise
     controller.notify("x")
@@ -352,6 +356,17 @@ def test_stopping_stops_the_backend_once():
     assert not controller.usable
 
 
+def test_a_stopped_icon_is_never_overdue():
+    """Quit stops the icon and clears ready; it must not then read as an icon
+    that never came up, and bring a destroyed window back."""
+    clock = Clock()
+    controller, _, _ = _controller(clock=clock)
+    controller.start()
+    controller.stop()
+    clock.now += tray.READY_TIMEOUT_S * 2
+    assert not controller.overdue()
+
+
 # -- the pystray adapter -------------------------------------------------------
 
 
@@ -376,15 +391,26 @@ class FakePystray:
             self.visible = False
             self.notes = []
             self.stopped = False
+            self._ended = threading.Event()
 
         def run(self, setup):
+            # Like the real one: the message loop runs until stop().
             setup(self)
+            self._ended.wait(5)
 
         def notify(self, message, title):
             self.notes.append((title, message))
 
         def stop(self):
             self.stopped = True
+            self._ended.set()
+
+
+def _wait_for(posted, count=1, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while len(posted) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return posted
 
 
 def test_each_menu_entry_posts_its_own_action():
@@ -404,10 +430,9 @@ def test_the_adapter_runs_updates_notifies_and_stops_an_icon():
     backend.start(title="t", image="img", entries=tray.menu(tray.TrayState()),
                   on_action=posted.append, on_ready=lambda: posted.append(tray.READY),
                   on_failed=lambda why: posted.append(why))
-    backend._thread.join(timeout=5)
     icon = backend._icon
+    assert _wait_for(posted) == [tray.READY]
     assert icon.visible is True
-    assert posted == [tray.READY]
     backend.update(title="t2", image="img2", entries=tray.menu(tray.TrayState(running=True)))
     assert (icon.title, icon.icon) == ("t2", "img2")
     assert [i.text for i in icon.menu.items if hasattr(i, "text")][1] == "Stop monitoring"
@@ -415,6 +440,43 @@ def test_the_adapter_runs_updates_notifies_and_stops_an_icon():
     assert icon.notes == [("GlassLinkXP", "hello")]
     backend.stop()
     assert icon.stopped
+    backend._thread.join(timeout=5)
+    assert posted == [tray.READY], "a loop that ends because of stop() is not a failure"
+
+
+def test_a_message_loop_that_ends_by_itself_is_reported_as_a_failure():
+    """pystray 0.19.5's win32 _mainloop catches what its loop raises and
+    returns normally: the icon is gone, and only run() returning says so."""
+    class Ends(FakePystray.Icon):
+        def run(self, setup):
+            setup(self)  # and then the loop dies quietly
+
+    class Module(FakePystray):
+        Icon = Ends
+
+    posted = []
+    backend = tray.PystrayBackend(Module)
+    backend.start(title="t", image="i", entries=(), on_action=posted.append,
+                  on_ready=lambda: posted.append(tray.READY),
+                  on_failed=lambda why: posted.append(f"failed {why}"))
+    backend._thread.join(timeout=5)
+    assert posted == [tray.READY, "failed the icon's message loop ended"]
+
+
+def test_an_unchanged_menu_is_not_rebuilt():
+    """Set from the Tk thread while pystray's thread may be updating it after
+    a click: a rebuild nobody needed is a chance for the two to cross."""
+    backend = tray.PystrayBackend(FakePystray)
+    entries = tray.menu(tray.TrayState(running=True))
+    backend.start(title="t", image="i", entries=entries, on_action=lambda _a: None,
+                  on_ready=lambda: None, on_failed=lambda _w: None)
+    icon = backend._icon
+    first = icon.menu
+    backend.update(title="t2", image="i2", entries=tray.menu(tray.TrayState(running=True)))
+    assert icon.menu is first and icon.title == "t2"
+    backend.update(title="t3", image="i3", entries=tray.menu(tray.TrayState()))
+    assert icon.menu is not first
+    backend.stop()
 
 
 def test_an_icon_that_cannot_be_shown_reports_it_rather_than_raising():
@@ -436,8 +498,10 @@ def test_an_icon_that_cannot_be_shown_reports_it_rather_than_raising():
     backend.start(title="t", image="i", entries=(), on_action=posted.append,
                   on_ready=lambda: posted.append(tray.READY),
                   on_failed=lambda why: posted.append(f"failed {why}"))
+    assert _wait_for(posted) == ["failed OSError: Shell_NotifyIcon failed"]
+    backend.stop()
     backend._thread.join(timeout=5)
-    assert posted == ["failed OSError: Shell_NotifyIcon failed"]
+    assert posted == ["failed OSError: Shell_NotifyIcon failed"], "said once"
 
 
 def _real_pystray():

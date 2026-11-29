@@ -244,6 +244,44 @@ def test_quit_from_the_icon_stops_everything_without_asking(window, monkeypatch,
     assert (tmp_path / "gui.json").exists(), "the preferences were written on the way out"
 
 
+def test_nothing_after_quit_touches_the_destroyed_window(window, monkeypatch):
+    """Quit arrives mid-drain. Before the quitting flag the loop went on to the
+    next action and the overdue check -- Tk calls on a destroyed root, counted
+    as a poll failure -- and rescheduled itself on it."""
+    app = window()
+    _ready(app)
+    app.tray._deadline = 1.0  # long past, as it is after a while in the tray
+    scheduled = []
+    monkeypatch.setattr(app.root, "after", lambda ms, fn: scheduled.append(fn))
+    app.post_action(tray.QUIT)
+    app.post_action(tray.SHOW)
+    app._poll()
+    assert app.poll_failures == 0, app.last_poll_error
+    assert scheduled == [], "no poll scheduled on a destroyed window"
+    assert not app.tray.overdue(), "a stopped icon is not a late one"
+
+
+def test_the_icon_says_saved_frames_by_what_the_daemon_was_started_with(window, tmp_path):
+    """Not by the header field at update time: editing it while the daemon
+    runs does not change what the daemon is reading."""
+    starts = []
+    app = window(daemon_starts=starts)
+    run = _tab(app, "RunTab")
+    app.image_source.set(str(tmp_path / "frames"))
+    run.start()
+    assert starts and "--image" in starts[-1]
+    app.image_source.set("")
+    run.on_event(Line("12:00:00 INFO    glasslinkxp: something"))
+    run._show_status()
+    assert app.tray.state.offline, "still reading saved frames"
+    run.on_event(Finished(0))
+
+    run.start()  # live this time
+    app.image_source.set(str(tmp_path / "frames"))
+    run._show_status()
+    assert not app.tray.state.offline
+
+
 # -- closing -------------------------------------------------------------------
 
 
@@ -362,6 +400,28 @@ def test_an_icon_that_fails_brings_a_hidden_window_back(window):
     app.drain_children()
     assert not app.window_hidden
     assert "Shell_NotifyIcon failed" in app.status._text.get()
+
+
+def test_an_icon_whose_start_raises_brings_a_hidden_window_back(window, monkeypatch):
+    """start() raising synchronously set ``failed`` but posted nothing, and
+    overdue() is False once failed is set: the background launch stayed
+    hidden for good, with the daemon running and no icon."""
+    def explode(self, **_kwargs):
+        raise OSError("no shell yet")
+
+    monkeypatch.setattr(FakeBackend, "start", explode)
+    app = window(background=True)
+    assert app.window_hidden, "hidden by build, after the icon failed"
+    app.drain_children()
+    assert not app.window_hidden
+    assert "no shell yet" in app.status._text.get()
+
+
+def test_a_failed_icon_never_leaves_the_window_hidden(window):
+    app = window(background=True)
+    app.tray.failed = "set without a message on the queue"
+    app.drain_children()
+    assert not app.window_hidden
 
 
 def test_an_icon_that_never_appears_brings_a_hidden_window_back(window):

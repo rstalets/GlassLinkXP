@@ -118,7 +118,7 @@ APP = Group(
                 "naming it -- by ICAO code, or by part of its .acf file name -- replaces "
                 "the default pages from the Pages file. With no profile matching, the "
                 "default pages apply exactly as before. A relative path is relative to "
-                "config.toml. Edits take effect the next time an aircraft loads. "
+                "config.toml. While monitoring, a saved edit takes effect within a few seconds. "
                 "The profiles command (glasslinkxp profiles) lists them and says which one an "
                 "aircraft would get."),
     ),

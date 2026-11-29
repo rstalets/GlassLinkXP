@@ -128,7 +128,7 @@ def test_a_recorded_page_goes_into_the_editor_not_the_file(aircraft, capsys, tmp
     tab.save()
     (page,) = load_profile(path, ["pfd", "mfd"]).screens
     assert page.name == "pfd-top" and page.display == "pfd"
-    assert "when the aircraft changes" in app.status._text.get()
+    assert "within a few seconds" in app.status._text.get()
 
 
 def test_saving_text_that_will_not_load_asks_first(aircraft, monkeypatch):
@@ -187,3 +187,152 @@ def test_draw_its_boxes_opens_the_nav_com_tab_on_that_profile(aircraft):
     radios = app.root.nametowidget(app.notebook.tabs()[tabs.tab_index("RadiosTab")])
     assert app.notebook.index("current") == tabs.tab_index("RadiosTab")
     assert radios.target_key() == "example"
+
+
+# -- the file under the editor ---------------------------------------------------
+
+
+def _edit(tab, key, note="# my note\n"):
+    tab.tree.selection_set(key)
+    tab.app.root.update()
+    tab.text.insert("end", note)
+    assert tab.unsaved()
+
+
+def _boxes_saved_from_the_nav_com_tab(app, key, monkeypatch, asked):
+    """Record a page, draw its NAV/COM boxes, Save there -- as reported."""
+    radios = app.root.nametowidget(app.notebook.tabs()[tabs.tab_index("RadiosTab")])
+    radios.check = lambda: None
+    radios.select_target(key)
+    radios._regions[("pfd", "com")] = (0.70, 0.01, 0.15, 0.09)
+    monkeypatch.setattr("tkinter.messagebox.askokcancel",
+                        lambda *a, **k: (asked.append(a[1]), True)[1])
+    radios.save()
+    monkeypatch.undo()
+
+
+def test_saving_the_editor_over_boxes_the_nav_com_tab_saved_asks_first(aircraft, monkeypatch):
+    """The editor's text is the whole file: saved without a check, it wiped
+    the [radios] the NAV/COM tab had just written to the same profile."""
+    app, tab, folder = aircraft
+    path = folder / "example.toml"
+    _edit(tab, "example")
+    asked = []
+    _boxes_saved_from_the_nav_com_tab(app, "example", monkeypatch, asked)
+    assert asked and "unsaved edits to example.toml" in asked[0], \
+        "the NAV/COM tab warns before writing a file the editor has edits to"
+    with_boxes = path.read_text(encoding="utf-8")
+    assert load_profile(path, ["pfd", "mfd"]).radios
+
+    answers = []
+    monkeypatch.setattr("tkinter.messagebox.askyesnocancel",
+                        lambda *a, **k: (answers.append(a[1]), None)[1])
+    tab.save()  # Cancel
+    assert answers and "changed on disk" in answers[0]
+    assert path.read_text(encoding="utf-8") == with_boxes
+    assert tab.unsaved(), "the edits are still here"
+
+    monkeypatch.setattr("tkinter.messagebox.askyesnocancel", lambda *a, **k: False)
+    tab.save()  # No: reload
+    assert path.read_text(encoding="utf-8") == with_boxes
+    assert tab.text.get("1.0", "end-1c") == with_boxes and not tab.unsaved()
+
+
+def test_overwriting_a_file_changed_on_disk_is_a_choice(aircraft, monkeypatch):
+    app, tab, folder = aircraft
+    path = folder / "example.toml"
+    _edit(tab, "example")
+    path.write_text(path.read_text(encoding="utf-8") + "# from elsewhere\n", encoding="utf-8")
+    monkeypatch.setattr("tkinter.messagebox.askyesnocancel", lambda *a, **k: True)
+    tab.save()
+    after = path.read_text(encoding="utf-8")
+    assert "# my note" in after and "# from elsewhere" not in after
+
+
+def test_an_unchanged_file_saves_without_asking(aircraft, monkeypatch):
+    _app, tab, folder = aircraft
+    _edit(tab, "example")
+    monkeypatch.setattr("tkinter.messagebox.askyesnocancel",
+                        lambda *a, **k: pytest.fail("nothing changed on disk"))
+    tab.save()
+    assert (folder / "example.toml").read_text(encoding="utf-8").endswith("# my note\n")
+
+
+def test_a_profile_renamed_while_open_is_said_and_not_looked_up_again(aircraft, monkeypatch):
+    """Save used to look the file up again by key: a KeyError after a rename
+    and Reload, swallowed under pythonw.exe, so Save silently did nothing."""
+    app, tab, folder = aircraft
+    _edit(tab, "example")
+    path = folder / "example.toml"
+    path.rename(folder / "renamed.toml")
+    tab.refresh()  # the Reload button
+    assert "no longer exists" in tab.path_text.get()
+    assert "no longer exists" in app.status._text.get()
+    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: False)
+    tab.save()
+    assert not path.exists()
+    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
+    tab.save()
+    assert path.read_text(encoding="utf-8").endswith("# my note\n"), \
+        "written back where it was opened, and only when asked"
+
+
+def test_a_change_of_profiles_folder_does_not_retarget_the_editor(aircraft, monkeypatch,
+                                                                    tmp_path):
+    """After the folder changed, the same key named a different file -- and
+    Save wrote the editor's text over it."""
+    app, tab, folder = aircraft
+    _edit(tab, "example")
+    other = tmp_path / "other"
+    other.mkdir()
+    theirs = other / "example.toml"
+    theirs.write_text(EXAMPLE.read_text(encoding="utf-8") + "# theirs\n", encoding="utf-8")
+    app.document["app"]["profiles_dir"] = "other"
+    app.notify_config_changed()
+    assert "not in the profiles folder" in tab.path_text.get()
+    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
+    tab.save()
+    assert theirs.read_text(encoding="utf-8").endswith("# theirs\n")
+    assert (folder / "example.toml").read_text(encoding="utf-8").endswith("# my note\n")
+
+
+def test_creating_a_profile_asks_before_discarding_unsaved_edits(aircraft, monkeypatch):
+    _app, tab, folder = aircraft
+    _edit(tab, "example")
+    asked = []
+    monkeypatch.setattr("tkinter.messagebox.askyesno",
+                        lambda *a, **k: (asked.append(a[1]), False)[1])
+    tab.icao.set("E55P")
+    tab.create()
+    assert asked and "Discard" in asked[0]
+    assert not (folder / "e55p.toml").exists()
+    assert tab._key == "example" and "# my note" in tab.text.get("1.0", "end")
+
+    monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **k: True)
+    tab.create()
+    assert (folder / "e55p.toml").is_file() and tab._key == "e55p"
+
+
+def test_a_recorded_page_goes_to_the_profile_it_was_recorded_for(aircraft, monkeypatch,
+                                                                  capsys, tmp_path):
+    """screen-template is asynchronous: it used to land in whichever profile
+    happened to be open when it finished."""
+    app, tab, _folder = aircraft
+    tab.tree.selection_set("example")
+    app.root.update()
+    finished = []
+    monkeypatch.setattr(app, "run_task",
+                        lambda spec, values, pane, on_finish: finished.append(on_finish))
+    tab.page_name.set("pfd-top")
+    tab.record_page()
+    tab.tree.selection_set("broken")
+    app.root.update()
+    assert tab._key == "broken"
+    before = tab.text.get("1.0", "end-1c")
+    frame = tmp_path / "pfd.png"
+    cv2.imwrite(str(frame), synth.render_menu("pfd_top"))
+    lines = _printed(capsys, ["-c", str(tmp_path / "config.toml"), "screen-template",
+                              "--image", str(frame), "--display", "pfd", "--name", "pfd-top"])
+    finished[0](0, lines)
+    assert tab.text.get("1.0", "end-1c") == before
+    assert "not added" in app.status._text.get()

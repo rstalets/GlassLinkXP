@@ -65,6 +65,19 @@ see. So the loop survives a handler that raises, and says so in the status
 bar with a count and the traceback kept on the app (`poll_failures`,
 `last_poll_error`) -- kept alive is not the same as kept quiet.
 
+The same holds one level down. Each event, each tray action, and each of the
+three stages of a drain (the daemon, the one-shot command, the action queue)
+fails on its own and is counted the same way. With one `try` around the whole
+drain, a raising handler lost the rest of its batch -- the `Finished` among
+it -- and one that raised on every poll meant the action queue after it was
+never drained, so the tray's Open, Start and Quit silently stopped working.
+
+Quit is the one action that ends the drain it arrives in: it destroys the
+root, so `quit_app` sets `app.quitting` first, and nothing after it -- the next
+action, the icon's overdue check, the reschedule -- runs. (The Tcl interpreter
+outlives `root.destroy()`, so the reschedule would not even fail; it would just
+keep polling a window that is gone.)
+
 ## Stopping the daemon
 
 Stop, Quit and the tray's Stop all end in `CommandRunner.stop()`, and for the
@@ -180,7 +193,13 @@ wrong:
   exactly as before. A background launch withdraws the window first and then
   waits for the icon: if it fails, or has not appeared within ten seconds, the
   window comes back with a status line saying why. A process with no window
-  and no icon is one the user cannot see, stop or even tell is there.
+  and no icon is one the user cannot see, stop or even tell is there. "Fails"
+  covers every way it can: a `start()` that raises at once (which posts
+  `tray-failed` too, and the drain shows a hidden window whenever the icon
+  says it failed, however that was learnt), a setup callback that raises, and
+  pystray's loop returning without `stop()` having been called -- its win32
+  message loop catches what it raises and returns normally, so the return
+  itself is the only signal. A stopped icon is never "overdue".
 * **Only on Windows.** `tray.load_backend` returns no icon on any other
   platform, and that is measured rather than cautious: under Xvfb pystray's X11
   backend logs "Failed to dock icon" and then calls the setup callback with
@@ -199,6 +218,13 @@ decisions is `tray.launch_plan`, tested without a display.
 When the daemon stops on its own while the window is hidden, the icon shows a
 notification saying so -- with the window gone it is the only place left to
 say it.
+
+"Saved frames, not X-Plane" on the icon is what the running daemon was
+started with (`app.daemon_offline`, recorded by `start_daemon`), not what the
+*Frame source* field says now: the field can be edited while the daemon runs,
+and the icon describes the daemon. The menu is rebuilt only when its entries
+change, not for every tooltip or colour change: it is set from the Tk thread
+while pystray's own thread may be updating it after a click.
 
 ### Starting at login
 
@@ -252,6 +278,15 @@ surprise. The token means a stale file pointing at a port some other program
 now owns cannot be mistaken for an answer. If nobody answers, the second
 launch still does not open: the lock says somebody is running, and a message
 box says where to look.
+
+Two details keep that honest. A first window running elevated makes a mutex
+an ordinary launch is not allowed to open, and `CreateMutexW` then returns no
+handle with `ERROR_ACCESS_DENIED` -- which is counted as "somebody is
+running", not as a failed call (only other failures fail open). And the
+listener compares the token as bytes and wraps each connection in its own
+`try`: as text, one stray non-ASCII byte made `hmac.compare_digest` raise
+`TypeError` and ended the listener thread, after which every later launch was
+told "already running" and nothing came forward.
 
 ## What the daemon says about itself
 
@@ -671,8 +706,17 @@ with tomlkit and leaves every byte outside `[radios]` as it was -- see
 different things to the daemon (config.toml's boxes apply / this aircraft has
 none), so the editor keeps them apart: clearing the last box leaves an empty
 table, and **Use config.toml's boxes** removes the table. config.toml is read
-when the daemon starts; a profile when the aircraft changes; the status line
-says which after a save.
+when the daemon starts; a running daemon picks up a saved profile within a few
+seconds; the status line says which after a save.
+
+Saving into a profile the Aircraft tab holds unsaved edits to asks first: the
+two tabs write the same file, and the editor's text is the whole of it (the
+Aircraft tab then asks again on its own Save -- see *Aircraft profiles*). And
+if the profile *Save to* names disappears from the folder while boxes drawn
+for it are unsaved, *Save to* becomes "(choose where to save)" and Save
+refuses until a target is picked. Falling back to config.toml quietly, with
+the boxes kept, would have applied one aircraft's boxes to every aircraft on
+the next press.
 
 Boxes drawn and not saved survive another tab saving the configuration (the
 tab re-reads only what they are compared against). Choosing a different
@@ -721,8 +765,30 @@ treats it as that:
   `app.daemon_status` (*What the daemon says about itself*); the profile it
   names is marked in the list.
 
-Saving says when it takes effect: the daemon re-reads the folder when the
-loaded aircraft changes, and when it starts -- not on a save.
+Saving says when it takes effect: a running daemon re-reads the folder within
+a few seconds of a file in it changing (one aircraft-identity poll), and reads
+it whenever it starts -- no aircraft reload or restart needed.
+
+**The editor holds one file, and remembers which.** It keeps the `Path` it
+opened, not just the key, and every write goes there. Looking it up again by
+key from the latest listing raised `KeyError` after a rename and Reload --
+swallowed under `pythonw.exe`, so Save silently did nothing -- or, after
+`profiles_dir` changed, wrote the editor's text over a *different* folder's
+file with the same name. Now a refresh that finds the file gone, or no longer
+in the folder the configuration names, says so on the path line and in the
+status bar and leaves the text where it is; Save then asks before writing it
+back where it came from.
+
+**Save checks the disk first.** The text it last read or saved is kept, and if
+the file now says something else -- the NAV/COM tab saving boxes into this
+profile, or another editor -- Save asks: *Yes* overwrites, *No* reloads and
+discards the edits here, *Cancel* does neither. Without it, *Record a page ->
+Draw its NAV/COM boxes -> Save there -> back -> Save* wiped the boxes just saved.
+**Create** asks before discarding unsaved edits, as choosing another profile
+does, and a page recorded with *Read it in* goes to the profile that was open
+when it was asked for: if a different one is open when `screen-template`
+finishes, the block is not added anywhere and the status bar says so (it is
+still in the output pane).
 
 ## The couplings, and what holds them
 
