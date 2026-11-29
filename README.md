@@ -214,9 +214,9 @@ On the **Aircraft** tab, with the aircraft loaded in X-Plane:
    **Read it in**: the page is added to the profile in the editor. Check its
    labels -- it is what a shaky key will be corrected to -- then **Save**.
    **Validate** checks the file exactly as GlassLinkXP will read it.
-3. Reload the aircraft (or restart GlassLinkXP): profiles are re-read whenever
-   the aircraft changes. *In use now* at the top of the tab, and the Run tab,
-   then say `E55P (Phenom300.acf): profile 'phenom300'`.
+3. While monitoring, a saved profile is picked up within a few seconds -- no
+   need to reload the aircraft or restart. *In use now* at the top of the tab,
+   and the Run tab, then say `E55P (Phenom300.acf): profile 'phenom300'`.
 
 **Draw its NAV/COM boxes** opens the NAV/COM tab saving into that profile.
 By hand instead: copy `profiles\example.toml` and follow its comments;

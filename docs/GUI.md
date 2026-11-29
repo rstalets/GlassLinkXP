@@ -706,8 +706,17 @@ with tomlkit and leaves every byte outside `[radios]` as it was -- see
 different things to the daemon (config.toml's boxes apply / this aircraft has
 none), so the editor keeps them apart: clearing the last box leaves an empty
 table, and **Use config.toml's boxes** removes the table. config.toml is read
-when the daemon starts; a profile when the aircraft changes; the status line
-says which after a save.
+when the daemon starts; a running daemon picks up a saved profile within a few
+seconds; the status line says which after a save.
+
+Saving into a profile the Aircraft tab holds unsaved edits to asks first: the
+two tabs write the same file, and the editor's text is the whole of it (the
+Aircraft tab then asks again on its own Save -- see *Aircraft profiles*). And
+if the profile *Save to* names disappears from the folder while boxes drawn
+for it are unsaved, *Save to* becomes "(choose where to save)" and Save
+refuses until a target is picked. Falling back to config.toml quietly, with
+the boxes kept, would have applied one aircraft's boxes to every aircraft on
+the next press.
 
 Boxes drawn and not saved survive another tab saving the configuration (the
 tab re-reads only what they are compared against). Choosing a different
@@ -756,8 +765,30 @@ treats it as that:
   `app.daemon_status` (*What the daemon says about itself*); the profile it
   names is marked in the list.
 
-Saving says when it takes effect: the daemon re-reads the folder when the
-loaded aircraft changes, and when it starts -- not on a save.
+Saving says when it takes effect: a running daemon re-reads the folder within
+a few seconds of a file in it changing (one aircraft-identity poll), and reads
+it whenever it starts -- no aircraft reload or restart needed.
+
+**The editor holds one file, and remembers which.** It keeps the `Path` it
+opened, not just the key, and every write goes there. Looking it up again by
+key from the latest listing raised `KeyError` after a rename and Reload --
+swallowed under `pythonw.exe`, so Save silently did nothing -- or, after
+`profiles_dir` changed, wrote the editor's text over a *different* folder's
+file with the same name. Now a refresh that finds the file gone, or no longer
+in the folder the configuration names, says so on the path line and in the
+status bar and leaves the text where it is; Save then asks before writing it
+back where it came from.
+
+**Save checks the disk first.** The text it last read or saved is kept, and if
+the file now says something else -- the NAV/COM tab saving boxes into this
+profile, or another editor -- Save asks: *Yes* overwrites, *No* reloads and
+discards the edits here, *Cancel* does neither. Without it, *Record a page ->
+Draw its NAV/COM boxes -> Save there -> back -> Save* wiped the boxes just saved.
+**Create** asks before discarding unsaved edits, as choosing another profile
+does, and a page recorded with *Read it in* goes to the profile that was open
+when it was asked for: if a different one is open when `screen-template`
+finishes, the block is not added anywhere and the status bar says so (it is
+still in the output pane).
 
 ## The couplings, and what holds them
 

@@ -1392,6 +1392,9 @@ class CalibrateTab(Tab):
 #: aircraft without boxes of its own uses, or "Profile: <key>".
 DEFAULT_TARGET = "Default (config.toml)"
 PROFILE_TARGET_PREFIX = "Profile: "
+#: Shown in "Save to" when the profile the boxes were drawn for has gone from
+#: the folder: not a target, so Save refuses until one is chosen.
+NO_TARGET = "(choose where to save)"
 
 #: How each box is named on screen, in RADIO_BOXES order.
 RADIO_BOX_LABELS = {"com": "COM", "nav": "NAV"}
@@ -1467,6 +1470,9 @@ class RadiosTab(Tab):
         #: The target the boxes on screen belong to, so a switch can tell
         #: whether there are drawn boxes it would otherwise throw away.
         self._shown_target = DEFAULT_TARGET
+        #: The profile the unsaved boxes were drawn for, when it has gone
+        #: from the folder since; None otherwise. While set, Save refuses.
+        self._lost_target: str | None = None
         self.save_button = ttk.Button(saving, text="Save", width=8, command=self.save)
         self.save_button.pack(side="left", padx=(8, 0))
         ttk.Button(saving, text="Check", width=8, command=self.check).pack(side="left",
@@ -1548,8 +1554,26 @@ class RadiosTab(Tab):
         self._profiles = {p.key: p.path for p in found.profiles}
         choices = [DEFAULT_TARGET, *(PROFILE_TARGET_PREFIX + k for k in self._profiles)]
         self.target_box.configure(values=choices)
-        if self.target.get() not in choices:
+        if self.target.get() not in choices and self.target.get() != NO_TARGET:
+            lost = self.target.get().removeprefix(PROFILE_TARGET_PREFIX)
+            if self.unsaved():
+                # Falling back to config.toml here would keep one aircraft's
+                # boxes on screen with Save now pointing at the default --
+                # so one press would apply them to every aircraft.
+                self._lost_target = lost
+                self.target.set(NO_TARGET)
+                self.app.set_status(
+                    f"The profile '{lost}' is no longer in the profiles folder. The boxes "
+                    "you drew for it are still here: choose where to save them in Save to.",
+                    "warning")
+                self._show_box()
+                self._show_live()
+                return
             self.target.set(DEFAULT_TARGET)
+        if self._lost_target is not None:
+            self._show_box()
+            self._show_live()
+            return
         if self.unsaved():
             # Something else changed the configuration (a save on another
             # tab): keep the boxes being drawn here, and only re-read what
@@ -1586,8 +1610,9 @@ class RadiosTab(Tab):
         to the new target rather than thrown away: drawing first and then
         deciding where they belong is the natural order."""
         chosen = self.target.get()
-        if chosen == self._shown_target:
+        if chosen == self._shown_target and self._lost_target is None:
             return
+        self._lost_target = None
         drawn = self.unsaved() and bool(self._regions)
         if drawn and messagebox.askyesno(
             "GlassLinkXP",
@@ -1606,6 +1631,9 @@ class RadiosTab(Tab):
         self.load_target()
 
     def load_target(self) -> None:
+        self._lost_target = None
+        if self.target.get() == NO_TARGET:
+            self.target.set(DEFAULT_TARGET)
         self._shown_target = self.target.get()
         try:
             saved = self._saved_regions()
@@ -1684,7 +1712,10 @@ class RadiosTab(Tab):
     def _show_target_note(self) -> None:
         key = self.target_key()
         parts = []
-        if key is not None and self._saved is None:
+        if self._lost_target is not None:
+            parts.append(f"'{self._lost_target}' is gone from the profiles folder: "
+                         "choose where to save these.")
+        elif key is not None and self._saved is None:
             parts.append(f"'{key}' has no boxes of its own, so config.toml's apply to it.")
         elif key is not None:
             parts.append(f"Only '{key}' uses these boxes.")
@@ -1692,9 +1723,10 @@ class RadiosTab(Tab):
             parts.append("Every aircraft without boxes in its own profile uses these.")
         if self.unsaved():
             parts.append("Not saved yet.")
-        self.target_note.configure(text=" ".join(parts),
-                                   foreground=WARN_COLOR if self.unsaved() else HELP_COLOR)
-        if key is not None and self._saved is not None:
+        self.target_note.configure(
+            text=" ".join(parts),
+            foreground=WARN_COLOR if self.unsaved() or self._lost_target else HELP_COLOR)
+        if key is not None and self._saved is not None and self._lost_target is None:
             self.inherit_button.pack(side="left", padx=(8, 0), before=self.target_note)
         else:
             self.inherit_button.pack_forget()
@@ -1702,6 +1734,16 @@ class RadiosTab(Tab):
     # -- saving --------------------------------------------------------------
 
     def save(self) -> None:
+        if self._lost_target is not None or self.target.get() == NO_TARGET:
+            messagebox.showwarning(
+                "GlassLinkXP",
+                f"The profile '{self._lost_target}' these boxes were drawn for is no longer "
+                "in the profiles folder.\n\nChoose where to save them in Save to first -- "
+                "the default (config.toml) applies them to every aircraft without boxes "
+                "of its own.",
+                parent=self.app.root,
+            )
+            return
         key = self.target_key()
         regions = self.regions()
         if key is not None and self._saved is None and not regions:
@@ -1752,6 +1794,15 @@ class RadiosTab(Tab):
 
     def _save_to_profile(self, key: str, regions: list[RadioRegion] | None) -> None:
         path = self._profiles[key]
+        if tab_widget(self.app, "AircraftTab").has_unsaved_edits_to(path) and \
+                not messagebox.askokcancel(
+                    "GlassLinkXP",
+                    f"The Aircraft tab has unsaved edits to {path.name}.\n\n"
+                    "Saving the boxes writes that file now. When you then save on the "
+                    "Aircraft tab, it will say the file changed and ask which to keep -- "
+                    "its text, or these boxes.\n\nSave the boxes anyway?",
+                    parent=self.app.root, icon="warning", default="cancel"):
+            return
         try:
             text = path.read_text(encoding="utf-8")
             new = profileio.set_radios(text, regions)
@@ -1779,7 +1830,7 @@ class RadiosTab(Tab):
         self.app.set_status(
             f"{path.name}: {what}"
             + (f" (previous version kept as {backup.name})" if backup else "")
-            + ". The daemon reads profiles when the aircraft changes, or when it restarts."
+            + f". {PROFILE_PICKED_UP}"
         )
         self.load_target()
         self.check()
@@ -2380,6 +2431,12 @@ class PagesTab(Tab):
 #: that font lacks came out as a blank under Xvfb.
 ACTIVE_MARK = "> "
 
+#: When a saved profile takes effect, said after every save that writes one.
+#: The daemon re-reads the folder within one identity poll of a file in it
+#: changing, so there is no need to reload the aircraft or restart.
+PROFILE_PICKED_UP = ("A running daemon picks up the change within a few seconds; "
+                     "otherwise it is read when monitoring starts.")
+
 
 class AircraftTab(Tab):
     """Per-aircraft profiles: which exist, which one is in use, and editing one.
@@ -2407,11 +2464,19 @@ class AircraftTab(Tab):
         self.live_text = tk.StringVar(value="")
         self.path_text = tk.StringVar(value="No profile open.")
         self._found = None
-        #: The profile open in the editor (its key), and its text as last
-        #: read or saved -- which is what "unsaved" is measured against.
+        #: The profile open in the editor: its key, the file it was read
+        #: from, and its text as last read or saved -- which is what both
+        #: "unsaved" and "changed on disk since" are measured against.
+        #: The path is kept rather than looked up by key again: after a
+        #: rename, or a change of profiles folder, the key would name a
+        #: different file or none, and Save would write over the wrong one.
         self._key: str | None = None
+        self._path: Path | None = None
         self._loaded_text = ""
         self._paths: dict[str, Path] = {}
+        #: What was last said about the open file having moved, so a refresh
+        #: does not say it again every time.
+        self._moved_note = ""
 
         top = ttk.Frame(self)
         top.pack(fill="x")
@@ -2522,16 +2587,49 @@ class AircraftTab(Tab):
         if self.page_display.get() not in keys:
             self.page_display.set(keys[-1] if keys else "")
         self._fill_list()
-        if self._key is not None and self._key in self._paths and not self.unsaved():
-            self._open(self._key)
+        self._follow_open_file()
         self._show_live()
 
     def _profiles_changed(self) -> None:
         """Another tab saved a profile: re-list, and re-read the open one if
         it has no edits of its own here to lose."""
         self._fill_list()
-        if self._key is not None and self._key in self._paths and not self.unsaved():
-            self._open(self._key)
+        self._follow_open_file()
+
+    def _where_it_went(self) -> str:
+        """Why the open file is no longer the one the daemon reads, or ""."""
+        path = self._path
+        if path is None:
+            return ""
+        if not path.is_file():
+            return "no longer exists -- it was renamed or deleted"
+        try:
+            moved = path.parent.resolve() != self.folder().resolve()
+        except OSError:
+            moved = path.parent != self.folder()
+        if moved:
+            return f"is not in the profiles folder the configuration names now ({self.folder()})"
+        return ""
+
+    def _follow_open_file(self) -> None:
+        """Re-read the open profile from where it was opened, if it is still
+        there and has no edits here to lose; say so if it is not there."""
+        if self._key is None or self._path is None:
+            return
+        gone = self._where_it_went()
+        if gone:
+            self.path_text.set(f"{self._path} -- {gone}")
+            if gone != self._moved_note:
+                self._moved_note = gone
+                self.app.set_status(
+                    f"{self._path.name} {gone}. It is still in the editor; Save asks "
+                    "before writing it back there.", "warning")
+            return
+        self._moved_note = ""
+        if not self.unsaved():
+            self._open_path(self._key, self._path)
+        else:
+            self.path_text.set(str(self._path))
 
     def _fill_list(self) -> None:
         folder = self.folder()
@@ -2561,7 +2659,8 @@ class AircraftTab(Tab):
                              values=("", "not loaded", "", "", ""), tags=("error",))
         if not self.tree.get_children():
             self.path_text.set(f"No profiles yet in {folder}. Make one below.")
-        if selected is not None and self.tree.exists(selected):
+        if (selected is not None and self.tree.exists(selected)
+                and self._paths.get(selected) == self._path):
             self.tree.selection_set(selected)
 
     def _active_key(self) -> str | None:
@@ -2605,16 +2704,35 @@ class AircraftTab(Tab):
     def unsaved(self) -> bool:
         return self._key is not None and self.text.get("1.0", "end-1c") != self._loaded_text
 
+    def has_unsaved_edits_to(self, path: Path) -> bool:
+        """The editor holds edits not yet saved to ``path`` -- which the
+        NAV/COM tab asks before it writes the same file."""
+        if not self.unsaved() or self._path is None:
+            return False
+        try:
+            return self._path.resolve() == Path(path).resolve()
+        except OSError:
+            return self._path == Path(path)
+
+    def _discard_ok(self) -> bool:
+        """True if there are no unsaved edits, or the user agreed to lose them."""
+        return not self.unsaved() or messagebox.askyesno(
+            "GlassLinkXP",
+            f"Discard your unsaved changes to {self._path.name if self._path else self._key}?",
+            parent=self.app.root, default="no",
+        )
+
     def _selected(self) -> None:
         chosen = self.tree.selection()
-        if not chosen or chosen[0] == self._key:
+        if not chosen or (chosen[0] == self._key
+                          and self._paths.get(chosen[0]) == self._path):
             return
-        if self.unsaved() and not messagebox.askyesno(
-            "GlassLinkXP",
-            f"Discard your unsaved changes to {self._key}.toml?",
-            parent=self.app.root, default="no",
-        ):
-            self.tree.selection_set(self._key)
+        if not self._discard_ok():
+            if self._key is not None and self.tree.exists(self._key) \
+                    and self._paths.get(self._key) == self._path:
+                self.tree.selection_set(self._key)
+            else:
+                self.tree.selection_remove(*chosen)
             return
         self._open(chosen[0])
 
@@ -2622,19 +2740,24 @@ class AircraftTab(Tab):
         path = self._paths.get(key)
         if path is None:
             return
+        self._open_path(key, path)
+
+    def _open_path(self, key: str, path: Path) -> None:
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, ValueError) as exc:
             self.app.set_status(f"Could not read {path}: {exc}", "error")
             return
         self._key = key
+        self._path = path
+        self._moved_note = ""
         self._loaded_text = text
         self.text.delete("1.0", "end")
         self.text.insert("1.0", text)
         self.text.edit_reset()
         self.path_text.set(str(path))
         self._show_check(profileio.check_text(text, path, self.app.display_keys()))
-        profile = next((p for p in self._found.profiles if p.key == key), None) \
+        profile = next((p for p in self._found.profiles if p.path == path), None) \
             if self._found else None
         self.toggle_button.configure(
             state="normal" if profile is not None else "disabled",
@@ -2659,10 +2782,11 @@ class AircraftTab(Tab):
         self.check_label.configure(text=text, foreground=colour)
 
     def _current_path(self) -> Path | None:
-        if self._key is None:
+        """The file the editor was opened from -- never looked up again by key."""
+        if self._key is None or self._path is None:
             self.app.set_status("Pick a profile from the list first.", "warning")
             return None
-        return self._paths[self._key]
+        return self._path
 
     def validate(self) -> profileio.Check | None:
         path = self._current_path()
@@ -2679,6 +2803,15 @@ class AircraftTab(Tab):
     def save(self) -> None:
         path = self._current_path()
         if path is None:
+            return
+        gone = self._where_it_went()
+        if gone and not messagebox.askokcancel(
+            "GlassLinkXP",
+            f"{path.name} {gone}.\n\nSave the text here to {path} anyway?",
+            parent=self.app.root, icon="warning", default="cancel",
+        ):
+            return
+        if not gone and not self._disk_still_matches(path):
             return
         text = self.text.get("1.0", "end-1c")
         if not text.endswith("\n"):
@@ -2698,13 +2831,46 @@ class AircraftTab(Tab):
             messagebox.showerror("GlassLinkXP", str(exc), parent=self.app.root)
             return
         self._loaded_text = text
+        self._moved_note = ""
         self.text.delete("1.0", "end")
         self.text.insert("1.0", text)
         self.app.notify_profiles_changed()
         self.app.set_status(
             f"Saved {path.name}" + (f" (previous version kept as {backup.name})" if backup
                                    else "")
-            + ". The daemon reads profiles when the aircraft changes, or when it restarts.")
+            + f". {PROFILE_PICKED_UP}")
+
+    def _disk_still_matches(self, path: Path) -> bool:
+        """True to go on saving. If the file changed on disk since it was
+        opened here, the user chooses: overwrite, reload, or neither.
+
+        The editor's text is the whole file, so saving it over a file that
+        somebody else has written since -- the NAV/COM tab saving boxes into
+        this same profile is the easy way -- would silently put back the old
+        version of whatever they changed.
+        """
+        try:
+            on_disk = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return True  # gone, or unreadable: the write says what is wrong
+        if on_disk == self._loaded_text:
+            return True
+        answer = messagebox.askyesnocancel(
+            "GlassLinkXP",
+            f"{path.name} has changed on disk since it was opened here -- the NAV/COM "
+            "tab, or another editor, has saved to it.\n\n"
+            "Yes: overwrite it with the text here (what was saved there is lost).\n"
+            "No: reload it, discarding your edits here.\n"
+            "Cancel: do neither.",
+            parent=self.app.root, icon="warning", default="cancel",
+        )
+        if answer is None:
+            return False
+        if answer is False:
+            self._open_path(self._key or path.stem, path)
+            self.app.set_status(f"Reloaded {path.name} from disk; your edits were discarded.")
+            return False
+        return True
 
     def revert(self) -> None:
         if self._key is not None:
@@ -2717,7 +2883,13 @@ class AircraftTab(Tab):
         if self.unsaved():
             self.app.set_status("Save or revert your edits first.", "warning")
             return
-        profile = next((p for p in self._found.profiles if p.key == self._key), None)
+        gone = self._where_it_went()
+        if gone:
+            self.app.set_status(f"{path.name} {gone}; press Reload and open it again.",
+                                "warning")
+            return
+        profile = next((p for p in self._found.profiles if p.path == path), None) \
+            if self._found else None
         if profile is None:
             return
         try:
@@ -2727,13 +2899,18 @@ class AircraftTab(Tab):
             self.app.set_status(f"Could not change {path.name}: {exc}", "error")
             return
         self.app.notify_profiles_changed()
-        self._open(self._key)
+        self._open_path(self._key, path)
         self.app.set_status(
-            f"{path.name} switched {'on' if not profile.enabled else 'off'}. The daemon "
-            "reads profiles when the aircraft changes, or when it restarts.")
+            f"{path.name} switched {'on' if not profile.enabled else 'off'}. "
+            + PROFILE_PICKED_UP)
 
     def _to_radios(self) -> None:
-        tab = self.app.root.nametowidget(self.app.notebook.tabs()[tab_index("RadiosTab")])
+        gone = self._where_it_went() if self._key is not None else ""
+        if gone:
+            self.app.set_status(f"{self._path.name} {gone}; press Reload and open the "
+                                "profile again.", "warning")
+            return
+        tab = tab_widget(self.app, "RadiosTab")
         tab.select_target(self._key)
         self.app.select_tab(tab_index("RadiosTab"))
 
@@ -2781,6 +2958,10 @@ class AircraftTab(Tab):
         except ProfileError as exc:
             self.app.set_status(str(exc), "warning")
             return
+        # The new file opens in the editor, so whatever is there now goes --
+        # asked first, as choosing another profile from the list asks.
+        if not self._discard_ok():
+            return
         folder = self.folder()
         key = profileio.suggest_key(icao, acf, self._paths)
         path = profileio.path_for(folder, key)
@@ -2792,15 +2973,15 @@ class AircraftTab(Tab):
             self.app.set_status(f"Could not create {path}: {exc}", "error")
             return
         self._key = None
+        self._path = None
         self.app.notify_profiles_changed()
         self._fill_list()
+        self._open_path(key, path)
         if self.tree.exists(key):
             self.tree.selection_set(key)
-        self._open(key)
         self.app.set_status(
             f"Created {path.name}. Record its softkey pages below, and draw its NAV/COM "
-            "boxes if they differ from the default; the daemon reads it when the aircraft "
-            "next changes, or when it restarts.")
+            f"boxes if they differ from the default. {PROFILE_PICKED_UP}")
 
     # -- recording a page ----------------------------------------------------
 
@@ -2811,13 +2992,23 @@ class AircraftTab(Tab):
         if not name:
             self.app.set_status("Give the page a name first, e.g. mfd-main.", "warning")
             return
+        # Which profile the page is for is decided now, not when it lands:
+        # screen-template takes a while, and the editor may have moved on to
+        # another profile by the time it finishes.
+        target = self._path
         self.app.run_task(
             commands.SCREEN_TEMPLATE, {"display": self.page_display.get(), "name": name},
-            self.output, on_finish=self._recorded)
+            self.output, on_finish=lambda code, lines: self._recorded(code, lines, target))
 
-    def _recorded(self, code: int, lines: list[str]) -> None:
+    def _recorded(self, code: int, lines: list[str], target: Path | None = None) -> None:
         block = parse_screen_block(lines)
         if code != 0 or not block:
+            return
+        if target is not None and target != self._path:
+            self.app.set_status(
+                f"The page was read for {target.name}, which is no longer open, so it was "
+                "not added anywhere. Its block is in the output below: open "
+                f"{target.name} and read it in again, or copy it from there.", "warning")
             return
         self.add_block(block)
 
@@ -3296,6 +3487,11 @@ def tab_index(class_name: str) -> int:
         if cls.__name__ == class_name:
             return index
     raise KeyError(f"no tab class named {class_name!r}")
+
+
+def tab_widget(app, class_name: str) -> Tab:
+    """The live tab of that class, for the few places one tab asks another."""
+    return app.root.nametowidget(app.notebook.tabs()[tab_index(class_name)])
 
 
 def build_tabs(app) -> list[Tab]:

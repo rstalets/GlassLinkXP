@@ -170,8 +170,8 @@ def new_profile_text(icao: str, acf: str, name: str = "") -> str:
     lines = [
         f"# Aircraft profile for {title}, made by the GlassLinkXP window.",
         "#",
-        "# The daemon reads this folder when the loaded aircraft changes, and when it",
-        "# starts: save, then reload the aircraft in X-Plane (or restart GlassLinkXP).",
+        "# A running daemon re-reads this folder within a few seconds of a file in it",
+        "# changing, and reads it whenever it starts: saving is all it takes.",
         "",
         "[aircraft]",
         f"name = {_toml(title)}",
