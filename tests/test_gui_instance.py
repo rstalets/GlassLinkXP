@@ -74,6 +74,48 @@ def test_the_mutex_is_per_login_session():
     assert instance.MUTEX_NAME.startswith("Local\\")
 
 
+class FakeMutexApi:
+    """What ``CreateMutexW`` hands back, scripted: (handle, last error)."""
+
+    def __init__(self, handle, error):
+        self.result = (handle, error)
+        self.closed = []
+
+    def create(self, name):
+        return self.result
+
+    def close(self, handle):
+        self.closed.append(handle)
+
+
+def test_the_mutex_is_first_when_it_created_it():
+    api = FakeMutexApi(handle=7, error=0)
+    mutex = instance.WindowsMutex(api=api)
+    assert mutex.acquire() is True
+    mutex.release()
+    assert api.closed == [7]
+
+
+def test_the_mutex_is_not_first_when_it_already_existed():
+    api = FakeMutexApi(handle=7, error=instance.ERROR_ALREADY_EXISTS)
+    assert instance.WindowsMutex(api=api).acquire() is False
+    assert api.closed == [7], "the handle to somebody else's mutex is not kept"
+
+
+def test_a_mutex_made_by_an_elevated_window_means_one_is_running():
+    """CreateMutexW gives no handle and ERROR_ACCESS_DENIED when the mutex
+    exists but belongs to a process with more rights -- a first window run as
+    administrator. That is somebody running, not a call that failed."""
+    api = FakeMutexApi(handle=None, error=instance.ERROR_ACCESS_DENIED)
+    assert instance.ERROR_ACCESS_DENIED == 5
+    assert instance.WindowsMutex(api=api).acquire() is False
+
+
+def test_a_mutex_call_that_fails_for_any_other_reason_fails_open():
+    api = FakeMutexApi(handle=None, error=87)  # ERROR_INVALID_PARAMETER
+    assert instance.WindowsMutex(api=api).acquire() is True
+
+
 # -- the channel ---------------------------------------------------------------
 
 
@@ -106,6 +148,44 @@ def test_the_wrong_token_is_not_answered(tmp_path):
         assert instance.ask(forged, instance.SHOW) is False
         assert instance.ask(endpoint, "format-c-drive") is False
         assert heard == []
+    finally:
+        listener.close()
+
+
+def test_bytes_that_are_not_ascii_do_not_end_the_listener(tmp_path):
+    """Compared as text, a stray 0xFF decoded to U+FFFD, compare_digest raised
+    TypeError on a non-ASCII str, and the listener thread died -- so every
+    later launch was told "already running" and nothing came forward."""
+    endpoint = tmp_path / "gui-instance.json"
+    heard = []
+    listener = instance.Listener(endpoint, heard.append)
+    assert listener.start()
+    try:
+        port = json.loads(endpoint.read_text())["port"]
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as conn:
+            conn.sendall(b"\xff\xfe hello")
+            assert conn.recv(16).strip() == b"no"
+        assert instance.ask(endpoint, instance.SHOW) is True
+        assert _wait_for(heard) == [instance.SHOW]
+    finally:
+        listener.close()
+
+
+def test_a_callback_that_raises_does_not_end_the_listener(tmp_path):
+    endpoint = tmp_path / "gui-instance.json"
+    heard = []
+
+    def on_request(request):
+        heard.append(request)
+        if len(heard) == 1:
+            raise RuntimeError("the window was busy")
+
+    listener = instance.Listener(endpoint, on_request)
+    assert listener.start()
+    try:
+        assert instance.ask(endpoint, instance.SHOW) is True
+        assert instance.ask(endpoint, instance.SHOW) is True
+        assert _wait_for(heard, 2) == [instance.SHOW, instance.SHOW]
     finally:
         listener.close()
 
@@ -213,3 +293,8 @@ def test_the_answer_shares_the_trays_action_name():
     from glasslinkxp.gui import tray
 
     assert instance.SHOW == tray.SHOW
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="kernel32 is there to load on Windows")
+def test_a_mutex_with_no_kernel32_to_load_fails_open():
+    assert instance.WindowsMutex().acquire() is True

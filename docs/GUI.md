@@ -253,6 +253,15 @@ now owns cannot be mistaken for an answer. If nobody answers, the second
 launch still does not open: the lock says somebody is running, and a message
 box says where to look.
 
+Two details keep that honest. A first window running elevated makes a mutex
+an ordinary launch is not allowed to open, and `CreateMutexW` then returns no
+handle with `ERROR_ACCESS_DENIED` -- which is counted as "somebody is
+running", not as a failed call (only other failures fail open). And the
+listener compares the token as bytes and wraps each connection in its own
+`try`: as text, one stray non-ASCII byte made `hmac.compare_digest` raise
+`TypeError` and ended the listener thread, after which every later launch was
+told "already running" and nothing came forward.
+
 ## What the daemon says about itself
 
 The daemon reports its state in log lines -- waiting for X-Plane, a window

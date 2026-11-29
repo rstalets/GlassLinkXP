@@ -28,8 +28,9 @@ Two parts, kept separate because they answer different questions:
   reach it.
 
 Everything is injectable -- the lock, the endpoint file, the listener's
-callback -- and the POSIX lock and the socket are exercised for real in the
-tests. The Windows mutex is not, there being no Windows here.
+callback, the two kernel32 calls -- and the POSIX lock and the socket are
+exercised for real in the tests. The Windows mutex's decision is driven over
+fake kernel32 results; the real calls are not, there being no Windows here.
 """
 
 from __future__ import annotations
@@ -57,6 +58,9 @@ SHOW = "show"
 REQUESTS = (SHOW,)
 
 ERROR_ALREADY_EXISTS = 183
+#: What ``CreateMutexW`` reports, with no handle, for a mutex that exists but
+#: was created by a process with rights this one lacks.
+ERROR_ACCESS_DENIED = 5
 
 
 class Lock(Protocol):
@@ -66,42 +70,77 @@ class Lock(Protocol):
     def release(self) -> None: ...
 
 
-class WindowsMutex:
-    """A named mutex. Never executed here."""
+class MutexApi(Protocol):
+    """The two kernel32 calls :class:`WindowsMutex` makes, so the decision it
+    takes over their results can be tested without Windows."""
 
-    def __init__(self, name: str = MUTEX_NAME) -> None:
-        self.name = name
-        self._handle: Any = None
-        self._kernel32: Any = None
+    def create(self, name: str) -> tuple[Any, int]:
+        """``CreateMutexW(NULL, FALSE, name)``: the handle, and the last error."""
 
-    def acquire(self) -> bool:
+    def close(self, handle: Any) -> None: ...
+
+
+class Win32MutexApi:
+    """The real calls. Never executed here."""
+
+    def __init__(self) -> None:
         import ctypes  # noqa: PLC0415
         from ctypes import wintypes  # noqa: PLC0415
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        create = kernel32.CreateMutexW
-        create.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
-        create.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
         kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
         kernel32.CloseHandle.restype = wintypes.BOOL
+        self._ctypes = ctypes
         self._kernel32 = kernel32
-        handle = create(None, False, self.name)
-        error = ctypes.get_last_error()  # type: ignore[attr-defined]
+
+    def create(self, name: str) -> tuple[Any, int]:
+        handle = self._kernel32.CreateMutexW(None, False, name)
+        return handle, self._ctypes.get_last_error()
+
+    def close(self, handle: Any) -> None:
+        self._kernel32.CloseHandle(handle)
+
+
+class WindowsMutex:
+    """A named mutex. The decision is tested over a fake :class:`MutexApi`;
+    the real calls are never executed here."""
+
+    def __init__(self, name: str = MUTEX_NAME, api: MutexApi | None = None) -> None:
+        self.name = name
+        self._api = api
+        self._handle: Any = None
+
+    def acquire(self) -> bool:
+        try:
+            api = self._api if self._api is not None else Win32MutexApi()
+        except Exception:  # noqa: BLE001 - fail open, as below
+            return True
+        self._api = api
+        handle, error = api.create(self.name)
         if not handle:
+            if error == ERROR_ACCESS_DENIED:
+                # The mutex exists, but was made by a process this one may
+                # not open -- a first window running elevated ("Run as
+                # administrator", or launched from an elevated X-Plane). That
+                # is somebody running, not a failure to ask: carrying on would
+                # be the two windows and two daemons this module prevents.
+                return False
             # Could not even ask. Failing open -- carrying on as if first --
             # is the lesser harm: refusing would mean GlassLinkXP does not
             # start at all over a call that has nothing to do with it.
             return True
         if error == ERROR_ALREADY_EXISTS:
-            kernel32.CloseHandle(handle)
+            api.close(handle)
             return False
         self._handle = handle
         return True
 
     def release(self) -> None:
         handle, self._handle = self._handle, None
-        if handle and self._kernel32 is not None:
-            self._kernel32.CloseHandle(handle)
+        if handle and self._api is not None:
+            self._api.close(handle)
 
 
 class FileLock:
@@ -192,24 +231,38 @@ class Listener:
                 continue
             except OSError:
                 return
-            with conn:
-                conn.settimeout(2.0)
-                try:
-                    data = conn.recv(256).decode("ascii", "replace").strip()
-                except OSError:
-                    continue
-                token, _, request = data.partition(" ")
-                if hmac.compare_digest(token, self.token) and request in REQUESTS:
-                    try:
-                        conn.sendall(b"ok\n")
-                    except OSError:
-                        pass
-                    self.on_request(request)
-                else:
-                    try:
-                        conn.sendall(b"no\n")
-                    except OSError:
-                        pass
+            # Anything one connection does -- bytes that are not ASCII, a
+            # callback that raises -- ends that connection, never the loop.
+            # This thread is the only ear the window has: if it dies, every
+            # later launch is told "already running" and nothing comes forward.
+            try:
+                with conn:
+                    self._answer(conn)
+            except Exception:  # noqa: BLE001 - see above
+                continue
+
+    def _answer(self, conn: socket.socket) -> None:
+        conn.settimeout(2.0)
+        try:
+            data = conn.recv(256).strip()
+        except OSError:
+            return
+        # Compared as bytes. As text, a non-ASCII byte decodes to U+FFFD, and
+        # ``hmac.compare_digest`` raises TypeError for a str that is not ASCII
+        # -- which ended this thread for good on a single stray connection.
+        token, _, request = data.partition(b" ")
+        wanted = request.decode("ascii", "replace")
+        if hmac.compare_digest(token, self.token.encode("ascii")) and wanted in REQUESTS:
+            try:
+                conn.sendall(b"ok\n")
+            except OSError:
+                pass
+            self.on_request(wanted)
+        else:
+            try:
+                conn.sendall(b"no\n")
+            except OSError:
+                pass
 
     def close(self) -> None:
         self._stopping.set()

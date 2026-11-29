@@ -794,7 +794,11 @@ have **never been executed**:
     console at login).
   * **The named mutex** (`CreateMutexW`, `Local\GlassLinkXP.gui`), and the
     loopback listener under Windows Firewall -- loopback is not expected to
-    prompt, but that is not checked.
+    prompt, but that is not checked. What `instance.WindowsMutex` decides
+    over each result (created, `ERROR_ALREADY_EXISTS`, and no handle with
+    `ERROR_ACCESS_DENIED` from a first window running elevated) is tested
+    over a fake; that Windows returns exactly that for an elevated first
+    window is from Microsoft's documentation, not run.
   * **Focus.** Bringing the window forward from the tray or from a second
     launch uses `deiconify`/`lift`/`focus_force`; Windows' foreground-lock
     rules may leave it behind other windows, flashing on the taskbar.
