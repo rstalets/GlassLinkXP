@@ -803,6 +803,58 @@ def test_dump_radios_can_measure_a_profiles_boxes(frames, tmp_path, capsys):
                  "--out", str(tmp_path / "r"), "--profile", "nope"]) == 2
 
 
+def test_dump_radios_measures_a_rectangle_it_is_given_instead_of_a_saved_one(
+        frames, tmp_path, capsys):
+    """How the NAV/COM tab checks a box it has drawn and not saved: the GUI
+    writes each rectangle with config.region_argument, and this reads it back
+    through the real parser and command."""
+    from glasslinkxp.config import RadioRegion, region_argument
+    from glasslinkxp.gui import commands, logparse
+
+    drawn = [RadioRegion("pfd", box, *synth.RADIO_REGIONS[box]) for box in ("com", "nav")]
+    argv = commands.build_argv(
+        commands.DUMP_RADIOS,
+        {"image": str(frames / "radios.png"), "out": str(tmp_path / "r"),
+         "region": [region_argument(r) for r in drawn], "profile": "ignored"},
+    )
+    # No config file at all: nothing is saved anywhere, and it still measures.
+    assert main(argv) == 0
+    printed = capsys.readouterr().out
+    assert "as drawn" in printed and "'ignored' is not read" in printed
+    dumps = logparse.parse_radio_dump(printed.splitlines())
+    assert {d.box: d.verdict for d in dumps} == {"com": 1, "nav": 2}
+    assert {d.box: d.rect for d in dumps}["com"] == pytest.approx(synth.RADIO_REGIONS["com"])
+
+
+@pytest.mark.parametrize("bad", [
+    "pfd:com:0.1,0.2,0.3",            # three numbers
+    "pfd:com:a,b,c,d",                # not numbers
+    "com:0.1,0.2,0.3,0.4",            # no display
+    "pfd:adf:0.1,0.2,0.3,0.4",        # not a box this version reads
+    "pfd:com:0.9,0.2,0.3,0.4",        # past the edge
+    "nope:com:0.1,0.2,0.3,0.4",       # no such display
+])
+def test_a_region_argument_that_would_not_load_is_refused(bad):
+    from glasslinkxp.config import parse_region_arguments
+
+    with pytest.raises(ConfigError):
+        parse_region_arguments([bad], ["pfd", "mfd"])
+
+
+def test_a_region_argument_round_trips_even_with_a_colon_in_the_display_key():
+    from glasslinkxp.config import RadioRegion, parse_region_arguments, region_argument
+
+    region = RadioRegion("left:pfd", "nav", 0.0273, 0.5, 0.1, 0.0675)
+    assert parse_region_arguments([region_argument(region)]) == (region,)
+
+
+def test_the_same_box_twice_in_region_arguments_is_refused():
+    from glasslinkxp.config import parse_region_arguments
+
+    with pytest.raises(ConfigError):
+        parse_region_arguments(["pfd:com:0,0,0.1,0.1", "pfd:com:0.2,0,0.1,0.1"])
+
+
 def test_profiles_lists_each_profiles_radio_boxes(tmp_path, capsys):
     folder = tmp_path / "profiles"
     folder.mkdir()

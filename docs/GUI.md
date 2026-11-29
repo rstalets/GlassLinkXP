@@ -150,7 +150,9 @@ flowchart TB
     H -->|start| START["the Run tab's own start()<br/>same argv as the button"]
     H -->|stop| STOP["app.stop_daemon()<br/>same as the Stop button"]
     H -->|quit| QUIT["stop the daemon, save<br/>gui.json, remove the icon"]
-    RUN["Run tab state line<br/>Running / No frames from mfd / Stopped"] -->|monitoring_changed| ICON["icon colour,<br/>tooltip, menu"]
+    RUN["Run tab feeds every daemon line<br/>to app.daemon_status"] --> STATUS["status.DaemonStatus<br/>state line, aircraft, NAV/COM rows"]
+    STATUS -->|monitoring_changed| ICON["icon colour,<br/>tooltip, menu"]
+    STATUS -->|notify_daemon_status| TABS2["Aircraft and<br/>NAV/COM tabs"]
 ```
 
 Four things hold it together, and each is the answer to a way it could go
@@ -166,7 +168,8 @@ wrong:
 * **The tray presses the Run tab's buttons; it has none of its own.** Start
   on the menu calls `RunTab.start`, the method the button calls, so the argv
   is the same to the character (`test_gui_background.py` compares them), and
-  the icon's tooltip is the Run tab's state line. The icon cannot describe the
+  the icon's tooltip starts with the Run tab's state line (see *What the
+  daemon says about itself* below for the rest of it). The icon cannot describe the
   daemon differently from the tab, or start it differently from the button.
   That is also why the Run tab's rate and *Stage timings* are now remembered
   (with the publisher, which already was): a daemon started at login must use
@@ -250,13 +253,62 @@ now owns cannot be mistaken for an answer. If nobody answers, the second
 launch still does not open: the lock says somebody is running, and a message
 box says where to look.
 
+## What the daemon says about itself
+
+The daemon reports its state in log lines -- waiting for X-Plane, a window
+captured or lost, a display starved of frames, the aircraft profile it
+selected, the NAV/COM row it read -- each built from a format constant in the
+module that logs it, and each read back by a parser in `gui/logparse.py`
+whose test runs the real producer. Several places want to show them: the Run
+tab's state line and its *Aircraft* / *NAV/COM* row, the Aircraft tab's
+*In use now*, the NAV/COM tab's "the running daemon reads", and the tray
+icon's colour and tooltip.
+
+So there is one place they are kept: `status.DaemonStatus`, on the app as
+`app.daemon_status`. The Run tab owns the daemon's output, exactly as it owns
+the board rows, so it is the only thing that feeds it -- every line goes to
+`DaemonStatus.feed` (a label row only says "frames are arriving", through
+`saw_frames`, so it is not parsed twice per frame) -- and when something
+changed it repaints itself, updates the icon, and calls
+`app.notify_daemon_status()` for every tab listening. None of them parses the
+log a second time, so none of them can disagree with another.
+
+| What it says | From | State line | Icon |
+| --- | --- | --- | --- |
+| stopped | the Run tab, not the daemon | Stopped | grey |
+| `waiting for X-Plane` | `monitor.WAITING_FOR_XPLANE` | Waiting for X-Plane | blue |
+| a window lost or not found | `monitor.WINDOW_LOST` / `WINDOW_MISSING` | Waiting for the mfd window | amber |
+| `no frames from mfd after ...` | `main.cmd_run` | No frames from mfd | amber |
+| `X-Plane found`, then `pfd capturing` | `monitor` | X-Plane found, then Running | green |
+| `aircraft E55P (Phenom300.acf): profile 'phenom300'` | `aircraft.AIRCRAFT_*` | -- (the *Aircraft* row) | in the tooltip |
+| `radio com: 1 (pfd)` | `radios.RADIO_SELECTED` / `RADIO_UNKNOWN` | -- (the *NAV/COM* row) | in the tooltip |
+
+Two rules:
+
+* **Nothing outlives the run that said it.** Start and Stop both forget
+  everything. A stopped daemon has not "selected profile sr22", and a label
+  still saying so would describe a process that no longer exists. Lines
+  drained after the Run tab has seen the daemon stop are shown in the log but
+  not believed.
+* **Waiting for X-Plane hides the rest from the tooltip.** The last aircraft
+  and rows are history while the sim is away, so the short forms the icon
+  uses leave them out: `GlassLinkXP: Waiting for X-Plane`, not a stale
+  `· SR22 · COM1`.
+
+The tooltip is `GlassLinkXP: <state> · <aircraft> · <rows>` --
+`GlassLinkXP: monitoring · E55P (phenom300) · COM1 NAV2` -- and it has to fit
+`NOTIFYICONDATAW.szTip`, 128 WCHARs including the terminator, which pystray
+passes to ctypes as is (a longer string raises inside pystray's own thread).
+`tray.tooltip` keeps it within 127 by dropping the rows, then the aircraft,
+before it ever cuts a word; `test_gui_tray.py` holds that.
+
 ## The setup wizard is a bar, not a tab
 
-Setup is six steps done in five different tabs, and the first version of it
+Setup is seven steps done in six different tabs, and the first version of it
 was a list of them on the **Start here** tab with a "go there" button each.
 That is not a walkthrough. It can send somebody off to do a step and then has
 nothing further to say: they finish, and finding out what came next meant
-navigating back to a tab they had left and remembering which of six things
+navigating back to a tab they had left and remembering which of the steps
 they had already done.
 
 So the walkthrough is a band across the top of the window instead, above the
@@ -272,6 +324,7 @@ flowchart LR
     W --> STEP
     R --> STEP
     STEP["show step:<br/>select its tab"] -->|Next| CHECK{"does it<br/>look done?"}
+    STEP -->|"Next, on a step<br/>with no check (optional,<br/>or judged by eye)"| STEP
     CHECK -->|yes| STEP
     CHECK -->|no| ASK["ask, do not refuse"]
     ASK -->|"go on anyway"| STEP
@@ -289,13 +342,22 @@ Three things make it a wizard rather than a nag:
   closing the window half way through setup is not the same as abandoning it;
   the bar comes back where it was, and the Start here tab's button says which
   step it would resume at.
-* **The checks ask, they never block.** Two of the six steps are somebody
+* **The checks ask, they never block.** Two of the steps are somebody
   looking at a picture and deciding it is right, which nothing here can see,
   and the two checks that do exist (a window chosen per display; a strip
   position moved off the built-in default) can be fooled by a hand-edited
   config. A check that cannot tell a finished step from an unusual one, but
   refuses anyway, only teaches people to click past it -- the same reasoning
   as the calibration editor's clipping warning.
+
+One step is optional, and says so in its title: **marking the NAV and COM
+boxes**, after the Cells step. It has no check at all. "Not drawn" is a
+finished answer for anybody who does not want the radio datarefs, so a
+question there could only ever be a nag. It comes after Cells rather than
+straight after the strip because the Cells step's instruction sends people
+Back to fix the strip. Aircraft profiles have no step: they are needed only
+once a second aircraft's pages disagree with the first's, which is not a
+first-run problem, and the README says where to find them.
 
 The steps live in `gui/wizard.py` with no Tk in it, so the list, its order and
 the checks are testable without a display (`tests/test_gui_wizard.py`); the
@@ -312,16 +374,23 @@ cannot leave a step pointing somewhere else.
 | Run | `run` | Start/stop, the publisher, the rate, debug output, and a live board of the twelve softkeys per display. Under *In the background*: close to the tray, start monitoring when opened, and start with Windows -- see [Running in the background](#running-in-the-background). |
 | Find windows | `list-windows`, `manage-windows` | Pick the pop-out windows off a list; applying one writes `window_title` into the config. Only X-Plane's own windows are listed unless *Show every window* is ticked. *Set up pop-outs* opens, sizes and places the PFD and MFD, then lists again -- what you are here to do is pick a window, and the ones worth picking are the ones that now exist. Windows only. |
 | Calibrate | `calibrate` | Draw the strip on the captured frame with the mouse, judge it in a magnified close-up, and work through three steps. The MFD copies the PFD unless told otherwise. See below. |
+| NAV/COM | `calibrate`, `dump-radios` | Draw where the NAV and COM frequency boxes are, on the same picture, see which row `dump-radios` reads as selected, and save them to config.toml or to one aircraft's profile. See *The NAV/COM editor*. |
 | Cells | `dump-cells`, `tune` | Every cell as Tesseract receives it, next to the raw crop. Type what a cell should read, queue the page, repeat on other pages, then Run tuning searches sharpening/upscale/threshold settings that fix a queued cell without breaking another. See below. |
 | Colours | `dump-colors` | Each cell's ring BGR/HSV and how it classified, with the rows drawn in the colour they were called. |
+| Aircraft | `profiles`, `screen-template` | The aircraft profiles: which exist, which the running daemon chose, a new one for the loaded aircraft, each edited as text and checked with the daemon's parser, switched on and off, and a softkey page recorded straight into one. See *Aircraft profiles*. |
 | Vocabulary | -- | `labels.txt` in an editor. |
-| Settings | -- | Every setting in the config file, as a form, plus a raw TOML editor. `[radios]` -- the NAV/COM box rectangles -- is not in the form (`schema.NOT_IN_THE_FORM` says why; they want drawing on a frame) but is carried through a save untouched, and the Raw file tab edits it. |
+| Settings | -- | Every setting in the config file, as a form, plus a raw TOML editor. `[radios]` -- the NAV/COM box rectangles -- is not in the form (`schema.NOT_IN_THE_FORM` says why; they are drawn on the NAV/COM tab) but is carried through a save untouched, and the Raw file tab edits it. |
 | Tools | `bench`, `synth` | Timings, and synthetic frames. |
 
 `PagesTab` (`screen-template`, records a softkey page into `screens.toml`) is
 still defined and tested but deliberately left out of `TAB_CLASSES` in
-`tabs.py` -- the page-lookup feature it authors for stays on, it just is not
-exposed to users yet.
+`tabs.py`. Recording a page is now on the Aircraft tab instead, into a
+profile, because a page belongs to an aircraft: the case that made profiles
+necessary was a page recorded in one aircraft "correcting" another's. A page
+recorded into the shared default from a tab of its own would be exactly the
+page that does that, so that tab stays hidden. Eleven tabs fit across the
+window at its 940-pixel minimum (seen under Xvfb); a twelfth would be a reason
+to look again.
 
 ## The Cells tab: true resolution over density
 
@@ -527,6 +596,134 @@ it to a PNG or a folder of PNGs and every tab reads from saved pictures instead
 of a live window, which is how the whole GUI can be used -- and is tested --
 with no Windows and no X-Plane.
 
+## The NAV/COM editor
+
+Which row of the NAV and COM boxes is selected is read from one rectangle per
+box, over the standby column of both rows (`radios.py`; *NAV/COM* in
+[PIPELINE.md](PIPELINE.md)). Like the softkey strip, nobody can look at
+`x = 0.77` and say whether it is right, so the rectangle is drawn on a
+captured frame -- on a tab of its own rather than inside the Calibrate tab.
+
+**Why a sibling tab.** The strip editor is one rectangle per display with
+cells in it, a three-step walk, and a "the MFD copies the PFD" link. The
+radio boxes are up to two plain rectangles per display, and they belong to an
+*aircraft* -- the SR22 has COM on the PFD and NAV on the MFD, a C172 both on
+each -- so they need something the strip never does: a choice of where to save
+them, config.toml's `[radios]` (every aircraft without its own) or one
+aircraft's profile. Threading that choice and a `dump-radios` verdict through
+the strip's step panel would make both harder to follow. What the two tabs
+share is the part that must not differ: the picture (`calibrate`'s
+`<display>_raw.png`, from the same folder, so a picture taken on either tab is
+the one both show) and the drawing code -- `widgets.RegionCanvas` is a
+`GeometryCanvas`, and a box is held as a one-cell, untrimmed `StripGeometry`
+(`geometry.region_geometry`), so drawing, moving, the handles and the clamping
+are the strip editor's own.
+
+**What is drawn is what is counted.** The box is `strip_pixels` of that
+geometry and its halves are `geometry.half_pixels`, and
+`tests/test_gui_geometry.py` checks both against `radios.region_rect` and
+`radios.half_rects` -- the functions `dump-radios` and `run` crop with --
+over several frame sizes, including an odd pixel height, where the middle row
+belongs to neither half. The dashed line is drawn where the counting splits,
+not where it looks as if it ought to; `tests/test_gui_nav_com.py` reads it
+back off the canvas.
+
+**The verdict is `dump-radios`'s, spawned.** Check runs the command and
+`logparse.parse_radio_dump` reads what it printed; nothing here measures a
+pixel. The half the verdict picked is tinted (stippled, because a Tk canvas
+has no transparency and the digits under it are what the verdict is about),
+and the crop and the cyan mask the command wrote are shown beside it at their
+true size -- `ImageView(allow_shrink=False)`, for the reason the Cells tab
+gives: a smoothed-down picture of a mask is a different mask. Move the box
+after checking and the tint goes and the sentence says to check again; a
+verdict about other pixels is not a verdict about these.
+
+```mermaid
+flowchart LR
+    DRAW["box drawn on<br/>the picture"] --> Q{"saved?"}
+    Q -->|"no: as drawn"| REGION["dump-radios<br/>--region pfd:com:x,y,w,h"]
+    Q -->|"yes, to a profile"| PROFILE["dump-radios<br/>--profile sr22"]
+    Q -->|"yes, to config.toml"| DEFAULT["dump-radios"]
+    REGION --> PARSE["parse_radio_dump"]
+    PROFILE --> PARSE
+    DEFAULT --> PARSE
+    PARSE --> SHOW["tint the half it picked;<br/>crop and mask at 1:1"]
+    SAVE["Save"] --> TARGET{"target"}
+    TARGET -->|"Default"| CFG["config.toml [radios]<br/>tomli-w, via configio"]
+    TARGET -->|"Profile"| PROF["profiles/sr22.toml [radios]<br/>tomlkit, comments kept"]
+    CFG --> Q
+    PROF --> Q
+```
+
+Before a box is saved it is measured with `dump-radios --region`, which takes
+rectangles on the command line (`config.region_argument` writes them,
+`config.parse_region_arguments` reads them through the same validator as
+`[radios]`), so the check is of exactly what is on screen. Once saved, Check
+asks with `--profile` when the target is a profile: that measures what
+`profiles.radios_for` selects -- the rule `run` applies -- so it would show a
+profile whose boxes were not where the editor thinks they are.
+
+**Saving.** To config.toml through `configio.set_radios` and the usual
+validate-then-`save` (tomli-w, no comments, `.bak` kept: the form owns that
+file). To a profile through `profileio.set_radios`, which edits the file
+with tomlkit and leaves every byte outside `[radios]` as it was -- see
+*Aircraft profiles*. In a profile, no `[radios]` and an empty `[radios]` mean
+different things to the daemon (config.toml's boxes apply / this aircraft has
+none), so the editor keeps them apart: clearing the last box leaves an empty
+table, and **Use config.toml's boxes** removes the table. config.toml is read
+when the daemon starts; a profile when the aircraft changes; the status line
+says which after a save.
+
+Boxes drawn and not saved survive another tab saving the configuration (the
+tab re-reads only what they are compared against). Choosing a different
+*Save to* with boxes drawn and not saved asks whether to keep them for the
+new target: drawing first and then deciding which aircraft they belong to is
+the natural order, and silently swapping the drawing for the target's own
+boxes would lose it.
+
+## Aircraft profiles
+
+A profile (`profiles.py`) is one aircraft's softkey pages and NAV/COM boxes,
+in a TOML file people write by hand and fill with notes. The Aircraft tab
+treats it as that:
+
+* **Edited as text, like the vocabulary**, not turned into a form. A form
+  would have to rewrite the file, and the notes are the point of it.
+* **Validate is the daemon's own parser.** `profileio.check_text` runs
+  `profiles.parse_profile` in this process -- `profiles.py` imports the
+  config and screens modules and nothing heavier, so this is reading a TOML
+  file, not running the pipeline -- and hands back the warnings it would log
+  (an unknown section, a misspelt `[aircraft]` key) rather than leaving them
+  in a log nobody reads. The list is `profiles.load_profiles` over the folder
+  `config.profiles_directory` resolves, so the tab cannot list a profile the
+  daemon would skip, or miss one it would load. A file that will not load is
+  listed in red, opens in the editor, and says why; saving one asks first and
+  does not refuse -- every other profile still loads.
+* **Two changes are made for you, and they keep the comments.** *Switch
+  on/off* sets `[aircraft] enabled`, and the NAV/COM tab writes `[radios]`.
+  Both go through `profileio` and tomlkit, which edits a parsed document in
+  place and writes back everything it was not asked to change.
+  `tests/test_gui_profileio.py` holds that to the byte over the shipped,
+  heavily commented example: switching it on changes exactly one line, and
+  adding boxes then removing them gives back the original file.
+* **A new profile** is made from an ICAO code and an `.acf` name -- typed, or
+  filled in by **Ask X-Plane**, which spawns `profiles --live` and reads the
+  aircraft off its line with `parse_profile_line` (that command prints the
+  same sentence `run` logs, from `aircraft.selection_message`). The file is
+  commented like the example, matches that aircraft, and starts with no pages
+  and `include_default_screens = false`: a new aircraft with no pages has
+  page lookup off, which corrects nothing, rather than the default pages,
+  which is the bug profiles exist to fix.
+* **Record a page** spawns `screen-template` and appends its block to the
+  *editor*, not the file. It was read off a display and may be wrong, and
+  Save is where somebody decides it is right.
+* **In use now** is the running daemon's own profile line, through
+  `app.daemon_status` (*What the daemon says about itself*); the profile it
+  names is marked in the list.
+
+Saving says when it takes effect: the daemon re-reads the folder when the
+loaded aircraft changes, and when it starts -- not on a save.
+
 ## The couplings, and what holds them
 
 The GUI reads several things it did not write. Both are pinned by a test, so a
@@ -538,10 +735,13 @@ change to either fails the suite rather than the user's window:
 | the daemon's `[pfd] 1:INSET \| ...` log rows | `main._format_row()` | `tests/test_gui_logparse.py` formats a `DisplayResult` with `_format_row` and parses it back |
 | the `list-windows` lines the Find windows tab lists | `capture.WindowInfo.__str__()` | `tests/test_gui_logparse.py` formats a real `WindowInfo` and parses it back, over titles with quotes, backslashes and non-ASCII in them, and over the negative screen coordinates a second monitor is addressed by |
 | what `calibrate`, `dump-colors` and `screen-template` print | `main.cmd_calibrate` / `cmd_dump_colors` / `cmd_screen_template` | `tests/test_gui_logparse.py` runs each command over the synthetic frames and parses exactly what it printed |
-| the waiting daemon's state lines (`waiting for X-Plane`, `pfd capturing`, ...) | the format constants in `monitor.py` | `tests/test_gui_logparse.py` runs a real `CaptureMonitor` through a whole session over a fake desktop, lays the records out with `main.LOG_FORMAT`, and parses each back. `parse_capture_state` is not read by any tab yet; it is there for the tray |
-| the daemon's aircraft-profile lines (`aircraft E55P (Phenom300.acf): profile 'phenom300'`, ...) | the format constants in `aircraft.py` | `tests/test_gui_logparse.py` runs a real `ProfileTracker` through a series of aircraft, lays the records out with `main.LOG_FORMAT`, and parses each back. `parse_profile_line` is not read by any tab yet; `profiles` is in `commands.py`, so the argv is covered, but has no tab of its own |
-| the daemon's radio lines (`radio com: 1 (pfd)`, and `-v`'s `pfd radio com: 1  cyan ...`) | the format constants in `radios.py` | `tests/test_gui_logparse.py` runs a real `RadioBoard` and a real `DisplayPipeline` over synthetic frames, lays the records out with `main.LOG_FORMAT`, and parses each back. `parse_radio_line` and `parse_radio_detail` are not read by any tab yet |
-| what `dump-radios` prints | `radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`, printed by `main.cmd_dump_radios` | `tests/test_gui_logparse.py` runs the real command over a synthetic frame with two displays' boxes and parses what it printed. `dump-radios` is in `commands.py` (so the argv is covered) but has no tab yet |
+| the waiting daemon's state lines (`waiting for X-Plane`, `pfd capturing`, ...) | the format constants in `monitor.py` | `tests/test_gui_logparse.py` runs a real `CaptureMonitor` through a whole session over a fake desktop, lays the records out with `main.LOG_FORMAT`, and parses each back; `tests/test_gui_status.py` feeds the same session to `DaemonStatus` and checks the state line and icon level at every step |
+| the daemon's aircraft-profile lines (`aircraft E55P (Phenom300.acf): profile 'phenom300'`, ...), and `profiles`' answer, which is the same sentence | the format constants in `aircraft.py` | `tests/test_gui_logparse.py` runs a real `ProfileTracker` through a series of aircraft and parses each line back; `tests/test_gui_aircraft.py` hands the Aircraft tab what the real `profiles --icao --acf` printed |
+| the daemon's radio lines (`radio com: 1 (pfd)`, and `-v`'s `pfd radio com: 1  cyan ...`) | the format constants in `radios.py` | `tests/test_gui_logparse.py` runs a real `RadioBoard` and a real `DisplayPipeline` over synthetic frames and parses each back; `test_gui_status.py` and `test_gui_background.py` take a real board's lines to the Run tab's row and the tooltip. `parse_radio_detail` is not read by any tab yet |
+| what `dump-radios` prints | `radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`, printed by `main.cmd_dump_radios` | `tests/test_gui_logparse.py` runs the real command over a synthetic frame with two displays' boxes and parses what it printed; `tests/test_gui_nav_com.py` hands the NAV/COM tab what the real command printed for the argv the tab built |
+| the `--region` rectangles the NAV/COM tab passes to `dump-radios` (a coupling the other way: the GUI writes, the CLI reads) | `config.region_argument`, read by `config.parse_region_arguments` | `tests/test_main.py` builds the argv with `commands.build_argv` from `region_argument`s and runs the real command; `tests/test_gui_nav_com.py` reads the tab's own argv back through `parse_region_arguments` |
+| where a radio box and its two rows are | `radios.region_rect` / `radios.half_rects` | `tests/test_gui_geometry.py` compares `geometry.region_geometry` / `half_pixels` with them; `tests/test_gui_nav_com.py` reads the box and its midline back off the canvas |
+| a profile, read and checked | `profiles.load_profiles` / `parse_profile` | not reimplemented: `profileio` calls them, and every file `test_gui_profileio.py` writes is read back with `profiles.load_profile` |
 | the `[tuning_result]` block `tune` prints | `tuning.result_block` | `tests/test_gui_logparse.py` and `tests/test_tuning.py` both round-trip it through the real TOML parser |
 | every config setting | the dataclasses in `config.py` | `tests/test_gui_schema.py` fails if a field is neither in `gui/schema.py` nor in `NOT_IN_THE_FORM` with a reason |
 | where the strip and its cells are | `strip.strip_rect` / `strip.cell_rects` | `tests/test_gui_geometry.py` compares the editor's pixels with theirs; `tests/test_gui_canvas.py` reads the drawn boxes back off the canvas |
@@ -583,7 +783,8 @@ glasslinkxp/gui/
   tabs.py       one class per tab
   widgets.py    output pane, image view, the softkey board, form helpers
   commands.py   every subcommand the GUI can run, as data, and argv building
-  geometry.py   fractions ↔ frame pixels ↔ canvas pixels, and the clamping (no Tk)
+  geometry.py   fractions ↔ frame pixels ↔ canvas pixels, and the clamping; a
+                radio box as a one-cell geometry, and its two halves (no Tk)
   checks.py     runs the daemon's crop over the frame and reports clipped cells
   runner.py     child process + reader thread + event queue, and the stop
                 sequence: close stdin, signal, terminate, kill (no Tk)
@@ -592,11 +793,17 @@ glasslinkxp/gui/
                 list-windows, calibrate, dump-colors, dump-radios,
                 screen-template
   schema.py     every config setting, with the text that explains it
-  configio.py   config.toml in and out, including the small TOML writer
+  configio.py   config.toml in and out (tomli-w), including its [radios]
   prefs.py      which config file was open last, the frame source, the debug
                 flag, the publisher, the rate and timings, whether the
                 displays share a calibration, and the background choices;
                 not stored in config.toml
+  status.py     what the running daemon has said about itself -- X-Plane and
+                the windows, starved displays, the aircraft profile, the
+                NAV/COM rows -- fed by the Run tab, read by everything else
+  profileio.py  aircraft profiles for the window: the folder, listing and
+                checking with the daemon's own parser, a new one, and
+                comment-keeping edits (enabled, [radios]) with tomlkit
   tray.py       the notification-area icon: state -> tooltip, colour and menu,
                 close-or-hide, what a background launch does, and the thin
                 pystray adapter (no Tk; pystray imported only on Windows)
@@ -668,3 +875,7 @@ in and out of a form -- plus three small things worth naming:
 Comments in an existing file are still lost when the form saves, so `save`
 keeps the previous version as `<name>.bak`, and the **Raw file** tab writes
 text through untouched for anyone who keeps notes in there.
+
+Aircraft profiles are the opposite case -- files written by hand, which the
+window changes in two small places -- and are edited with tomlkit, which
+keeps everything it was not asked to change; see *Aircraft profiles* above.

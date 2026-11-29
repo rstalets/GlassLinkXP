@@ -149,9 +149,10 @@ cell_pad_y = 0.12
 #
 # One rectangle per box, as FRACTIONS of the display's client area (like the
 # strip geometry), covering the STANDBY column of BOTH rows: the top half is
-# row 1, the bottom half row 2. Measure it on your own frame -- e.g. open
-# calibration/pfd_raw.png from `glasslinkxp calibrate` in an image editor and
-# divide the pixel corners by the image size -- then check it with
+# row 1, the bottom half row 2. The window's NAV/COM tab draws them on a
+# captured frame, checks them, and writes them here or into a profile. By
+# hand: open calibration/pfd_raw.png from `glasslinkxp calibrate` in an image
+# editor and divide the pixel corners by the image size -- then check it with
 #
 #     glasslinkxp -c config.toml dump-radios
 #

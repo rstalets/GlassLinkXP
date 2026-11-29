@@ -429,9 +429,19 @@ def _radio_regions_for_dump(args: argparse.Namespace, config: AppConfig):
     config.toml's ``[radios]``, or with ``--profile`` the regions that
     profile would select -- the same rule ``run`` applies, through the same
     function, so what is measured here is what the daemon would watch.
+
+    ``--region`` measures exactly the rectangles it is given instead, saved
+    nowhere: it is how the GUI's editor asks about a box it has drawn and not
+    yet saved. They go through the same validator as ``[radios]``.
     """
+    from .config import parse_region_arguments
     from .profiles import Selection, load_profiles, radios_for
 
+    if getattr(args, "region", None):
+        if args.profile:
+            print(f"--region given, so profile {args.profile!r} is not read")
+        regions = parse_region_arguments(args.region, [d.key for d in config.displays])
+        return regions, "--region (as drawn, not saved anywhere)"
     if not args.profile:
         return config.radios, "config.toml [radios]"
     found = load_profiles(profiles_directory(config), [d.key for d in config.displays])
@@ -1275,6 +1285,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="measure the boxes this aircraft profile selects (its file name without .toml) "
              "instead of config.toml's [radios]",
     )
+    radios.add_argument(
+        "--region", action="append", metavar="DISPLAY:BOX:X,Y,W,H",
+        help="measure this rectangle instead of any saved one, e.g. pfd:com:0.8,0.02,0.1,0.07 "
+             "(fractions of the window; repeat for more boxes). How the GUI checks a box "
+             "it has drawn before saving it",
+    )
     radios.set_defaults(func=cmd_dump_radios)
 
     bench = sub.add_parser("bench", help="measure per-stage timings", parents=[common])
@@ -1283,7 +1299,9 @@ def build_parser() -> argparse.ArgumentParser:
     bench.set_defaults(func=cmd_bench)
 
     template = sub.add_parser(
-        "screen-template", help="print a [[screen]] block from the current display",
+        "screen-template",
+        help="print a [[screen]] block from the current display, for screens.toml or an "
+             "aircraft profile",
         parents=[common],
     )
     add_image(template)

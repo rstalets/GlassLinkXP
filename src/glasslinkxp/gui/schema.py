@@ -43,7 +43,7 @@ NOT_IN_THE_FORM: dict[str, str] = {
     "AppConfig.window_management": "a subsection",
     "AppConfig.radios": "the NAV/COM frequency box rectangles, [radios.<display>]: "
                         "rectangles on a picture of the display, so they are drawn on a "
-                        "frame rather than typed as numbers (a calibration editor), and "
+                        "frame rather than typed as numbers (the NAV/COM tab), and "
                         "an aircraft profile can replace them -- a form of four numbers "
                         "per box would offer the wrong tool for both",
 }

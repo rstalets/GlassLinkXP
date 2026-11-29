@@ -8,7 +8,9 @@
 # for the SR22 "corrects" the Phenom's SYSTEM to ENGINE. Put each aircraft's
 # pages in its own profile and that cannot happen.
 #
-# To make one for your aircraft:
+# The window's Aircraft tab does steps 1 to 4 for you (Ask X-Plane, Create,
+# Record a page, Validate), and its NAV/COM tab draws the [radios] boxes. By
+# hand, to make one for your aircraft:
 #   1. Copy this file in this folder, named after the aircraft
 #      (e.g. phenom300.toml -- the name is what the log calls it).
 #   2. Find out what X-Plane calls the aircraft. With it loaded, run

@@ -30,7 +30,9 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     gui/          the window: one tab per command, over the same CLI, plus the
                   setup wizard bar (wizard.py), and the tray icon, start at
                   login and one-window-per-session (tray.py, autostart.py,
-                  instance.py) -- see docs/GUI.md
+                  instance.py), what the running daemon has said (status.py),
+                  and aircraft profiles edited keeping their comments
+                  (profileio.py) -- see docs/GUI.md
     capture.py    WGC backend (Windows) + PNG backend (offline dev/test)
     windowmgr.py  opens, sizes and places the PFD/MFD pop-outs
     monitor.py    per-display waiting/capturing state for a long-running
@@ -190,12 +192,15 @@ python -m glasslinkxp.main synth --out frames
 python -m glasslinkxp.main run --image frames/pfd_top.png --publisher console --once
 python -m glasslinkxp.main dump-colors --image frames/alerts.png
 python -m glasslinkxp.main -c radios.toml dump-radios --image frames/radios.png
+python -m glasslinkxp.main dump-radios --image frames/radios.png --region pfd:com:0.77,0.012,0.11,0.088
 python -m glasslinkxp.main bench --image frames/pfd_menu.png -n 50
 ```
 
 `radios.toml` there is any config with a `[radios]` table; the rectangles
 `frames/radios.png` is drawn for are `synth.RADIO_REGIONS`
-(`synth.radio_region_tables("pfd")` gives them as the table).
+(`synth.radio_region_tables("pfd")` gives them as the table). `--region`
+measures a rectangle given on the command line instead, which needs no
+config at all -- it is what the GUI's NAV/COM tab runs before a box is saved.
 
 `--image` accepts a PNG or a directory of PNGs (a directory is cycled, one
 frame per loop iteration; a file named `<display>.png` in it is used for that
@@ -610,6 +615,25 @@ says:
   refuses a callback with a third (defaulted) parameter, which a test pins.
   `main -c broken.toml gui` exits 1 or 2 with no window, which is why the
   login entry runs `-m glasslinkxp.gui` instead.
+* **Aircraft profiles and the NAV/COM boxes, in the window.** With
+  `/tmp/frames/radios.png` (synthetic) as the frame source, at the 940x640
+  minimum: on the Aircraft tab a profile was created from a typed ICAO and
+  `.acf` name, a page recorded with **Read it in** (a real `screen-template`
+  over the synthetic PFD strip) landed in the editor with its "CHECK THESE"
+  notes, validated, and saved; on the NAV/COM tab a picture was taken (real
+  `calibrate`), COM and NAV boxes were put on `synth.RADIO_REGIONS`, **Check**
+  ran a real `dump-radios --region ...` and tinted row 1 of COM, with the crop
+  and the cyan mask at 1:1, and **Save** to that profile wrote `[radios]`
+  under the untouched commented text and re-checked with `--profile`. The
+  Run tab, fed the lines a real `CaptureMonitor`, `ProfileTracker` and
+  `RadioBoard` log, showed the aircraft and rows and the tooltip read
+  `GlassLinkXP: monitoring · E55P (phenom300) · COM1 NAV2`. Each tab was
+  screenshotted and looked at; the first NAV/COM layout squeezed its output
+  pane to nothing and cut the verdict off at the minimum size, and the first
+  Run tab row overflowed and left the log one line tall, and each was changed
+  because of it. The arrow drawn beside the profile in use came out blank in
+  Xvfb's font and became `> `. tomlkit 0.13.3 round-trips the shipped example
+  byte for byte, and switching it on changes one line (both are tests).
 * The tests cover this without a display too: over 690 of them, most of which
   need Tk and skip themselves when there is no display. Several are there to
   stop the GUI drifting from the daemon -- every argv the GUI can build is
@@ -637,6 +661,16 @@ have **never been executed**:
   frequency, say, would only help, but a cyan element on the *other* row
   would read as unknown. No rectangle has been measured on a real pop-out,
   which is why none ships. `dump-radios` against a live capture is the check.
+* **The GUI's new tabs on Windows, and against a live sim.** The Aircraft
+  tab's **Ask X-Plane** is `profiles --live`, which has only ever been run
+  against a stub of the Web API. The NAV/COM editor has only seen synthetic
+  frames, whose boxes are drawn in plausible colours, so neither a box drawn
+  on a real pop-out nor the verdict on one has been seen. The stippled tint
+  over the selected half is a Tk canvas `stipple`, which works under X11;
+  whether Tk on Windows draws a stippled rectangle as a stipple, solid, or
+  not at all has not been checked -- the verdict sentence says the row either
+  way. The tooltip's `·` separator is passed to `Shell_NotifyIconW` as a
+  WCHAR string by pystray, which should show it; nobody has hovered over it.
 * **Windows Graphics Capture** (`WgcCapture`). The `windows-capture` callback
   wiring, the BGRA frame layout, `draw_border=False` behaviour on Windows 10
   vs 11, and capture of an occluded X-Plane pop-out are all unexercised.

@@ -37,7 +37,15 @@ import tomllib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..config import AppConfig, StripGeometry, default_config, from_mapping, radios_document
+from ..config import (
+    AppConfig,
+    RadioRegion,
+    StripGeometry,
+    default_config,
+    from_mapping,
+    parse_radios,
+    radios_document,
+)
 from . import schema
 
 class ConfigIoError(Exception):
@@ -377,6 +385,28 @@ def set_geometry(document: dict[str, Any], display: str, geometry: StripGeometry
     for field in GEOMETRY_FIELDS:
         set_in(document, ("display", display, "geometry", field),
                _plain(getattr(geometry, field)))
+
+
+def radios_in(document: Mapping[str, Any]) -> tuple[RadioRegion, ...]:
+    """The NAV/COM boxes config.toml's ``[radios]`` holds, unchecked against
+    the displays (the editor shows what the file says; validation is
+    ``validate``'s). Raises ConfigError for a table that does not parse."""
+    raw = document.get("radios", {})
+    return parse_radios(raw if raw is not None else {}, None)
+
+
+def set_radios(document: dict[str, Any], regions: Sequence[RadioRegion]) -> None:
+    """Make ``document``'s ``[radios]`` hold exactly ``regions``.
+
+    No regions removes the table: in config.toml an empty ``[radios]`` and no
+    ``[radios]`` both mean "no boxes", and the shorter file is the one people
+    read -- the same choice ``document_from_config`` makes. (A profile is
+    different, which is why ``profileio.set_radios`` keeps an empty one.)
+    """
+    if regions:
+        document["radios"] = radios_document(regions)
+    else:
+        document.pop("radios", None)
 
 
 def _toml_literal(value: Any) -> str:

@@ -64,8 +64,8 @@ src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
 src/glasslinkxp/
   main.py       CLI: run [--stop-on-eof], gui [--tray], list-windows,
                      manage-windows, calibrate, dump-cells, dump-colors,
-                     dump-radios, bench, screen-template, profiles, tune,
-                     synth, migrate-config
+                     dump-radios [--profile] [--region], bench,
+                     screen-template, profiles, tune, synth, migrate-config
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
                 are injectable, so the policy is tested without Windows
@@ -90,7 +90,7 @@ src/glasslinkxp/
                 onto its profile's pages, resetting the change gate, and its
                 radio boxes ([radios]), which need no reset
   config.py     frozen dataclasses + TOML loader (reading only; the GUI
-                writes with tomli-w)
+                writes config.toml with tomli-w, and profiles with tomlkit)
   version.py    reads the VERSION file the release build stamps; logged on the
                 first line of every command
   configmigrate.py  reconciles a kept config.toml with the settings this
@@ -100,9 +100,15 @@ src/glasslinkxp/
                 setup wizard (wizard.py: the steps, no Tk in it), and running
                 in the background: the tray icon (tray.py), start at Windows
                 login (autostart.py) and one window per session
-                (instance.py). Only app.py, tabs.py and widgets.py import Tk;
-                the rest, geometry.py, wizard.py and those three included, is
-                tested without a display
+                (instance.py); the NAV/COM box editor (a RegionCanvas over the
+                strip editor's drawing code), the Aircraft tab (profileio.py:
+                profiles listed and checked with the daemon's own parser,
+                edited with tomlkit so their comments survive), and
+                status.py, the one place the daemon's state lines are kept
+                for the Run tab, those two tabs and the tray. Only app.py,
+                tabs.py and widgets.py import Tk; the rest, geometry.py,
+                wizard.py, status.py, profileio.py and the three above
+                included, is tested without a display
 ```
 
 `src/` and an installed copy are the same shape: `uv sync` runs *in* `src/`
@@ -389,7 +395,11 @@ None of these couplings is visible to the type checker:
 | the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
 | the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
 | the radio lines in `radios.py` (`RADIO_SELECTED`, `RADIO_UNKNOWN`, `RADIO_DETAIL`) | `test_gui_logparse.py` -- `parse_radio_line` / `parse_radio_detail` are fed the records a real `RadioBoard` and a real `DisplayPipeline` log over synthetic frames |
-| what `dump-radios` prints (`radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`) | `test_gui_logparse.py` -- `parse_radio_dump` is fed the real command's output over a synthetic frame with boxes on two displays |
+| what `dump-radios` prints (`radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`) | `test_gui_logparse.py` -- `parse_radio_dump` is fed the real command's output over a synthetic frame with boxes on two displays; `test_gui_nav_com.py` hands the NAV/COM tab the real command's output for the argv the tab built |
+| `dump-radios --region` (`config.region_argument` / `parse_region_arguments`) | `test_main.py` -- the GUI's argv, built from `region_argument`s, is run through the real command; `test_gui_nav_com.py` reads the tab's own `--region` values back through the parser |
+| `radios.region_rect` or `half_rects` | `test_gui_geometry.py` -- `geometry.region_geometry` / `half_pixels` (what the NAV/COM editor draws) are compared with them over several frame sizes; `test_gui_nav_com.py` reads the box and its midline back off the canvas |
+| any state, profile or radio line the Run tab shows | `test_gui_status.py` -- `DaemonStatus` is fed the real producers' lines; `test_gui_background.py` takes them through the Run tab to the tray tooltip |
+| `profiles.parse_profile` / `load_profiles`, or the profile format | `test_gui_profileio.py` -- every file the window writes (new, switched on, `[radios]` added or removed) is read back with `profiles.load_profile`, and the shipped commented example must survive an edit byte for byte outside the part changed |
 | the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
 | the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a save from the Settings form, and `document_from_config` writes one back through `radios_document`; `test_config_migrate.py` -- an update keeps it as written |
 | which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |

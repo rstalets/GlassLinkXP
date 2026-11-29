@@ -290,3 +290,36 @@ def drag_handle(
 def inside(canvas_x: float, canvas_y: float, rect: tuple[float, float, float, float]) -> bool:
     x0, y0, x1, y1 = rect
     return x0 <= canvas_x <= x1 and y0 <= canvas_y <= y1
+
+
+# ---------------------------------------------------------------------------
+# NAV/COM boxes
+# ---------------------------------------------------------------------------
+#
+# A radio box is a rectangle and nothing more, so the editor holds one as a
+# StripGeometry with a single cell and no trim -- which lets every function
+# above (drawing, dragging a handle, nudging, clamping) serve it unchanged.
+# ``radios.region_rect`` rounds a region through ``strip.strip_rect``, the
+# same function :func:`strip_pixels` mirrors, so the box drawn is the box
+# cropped; ``tests/test_gui_geometry.py`` checks both that and the halves
+# against the real ``radios`` functions.
+
+
+def region_geometry(x: float, y: float, w: float, h: float) -> StripGeometry:
+    """A radio rectangle (fractions) as an editable, clamped geometry."""
+    return clamp(StripGeometry(x=x, y=y, w=w, h=h, cells=1, cell_pad_x=0.0, cell_pad_y=0.0))
+
+
+def region_fractions(geometry: StripGeometry) -> tuple[float, float, float, float]:
+    """The rectangle back out of a geometry: (x, y, w, h)."""
+    return (geometry.x, geometry.y, geometry.w, geometry.h)
+
+
+def half_pixels(
+    x: int, y: int, w: int, h: int,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Row 1's and row 2's halves of a pixel rectangle, as ``radios.half_rects``
+    splits them: the top ``h // 2`` rows and the bottom ``h // 2``, so with an
+    odd height the middle row belongs to neither."""
+    half = h // 2
+    return (x, y, w, half), (x, y + h - half, w, half)

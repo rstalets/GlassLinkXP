@@ -13,6 +13,11 @@ dependencies = [
     "websocket-client>=1.7,<2",
     # The GUI writes config.toml; tomllib reads TOML and does not write it.
     "tomli-w>=1.0,<2",
+    # ...and tomli-w writes no comments, which is right for config.toml (the
+    # GUI's form owns that file) and wrong for an aircraft profile, which is
+    # a hand-written, commented file the GUI only adds a [radios] table to.
+    # tomlkit edits a document in place and keeps everything it did not touch.
+    "tomlkit>=0.12,<0.14",
     # The notification-area icon the window can close to, so monitoring
     # carries on with no window open. On Windows it is pure ctypes over
     # Shell_NotifyIcon and draws its icon with Pillow, which is already here.

@@ -16,6 +16,8 @@ def _sample(option: commands.Option):
     """A plausible value for an option, so a full argv can be built."""
     if option.kind == "flag":
         return True
+    if option.kind == "multi":
+        return ["value", "another"]
     if option.choices:
         return option.choices[0]
     if option.default is not None:
@@ -161,3 +163,13 @@ def test_child_interpreter_leaves_an_ordinary_interpreter_alone():
 def test_quoted_command_survives_a_path_with_spaces():
     quoted = commands.quote_command(["/opt/my python/python", "-m", "x", "--out", "a b"])
     assert quoted == '"/opt/my python/python" -m x --out "a b"'
+
+
+def test_a_repeated_option_is_passed_once_per_value():
+    argv = commands.build_argv(commands.DUMP_RADIOS,
+                               {"region": ["pfd:com:0.1,0.2,0.3,0.4", " ", "mfd:nav:0,0,1,1"]})
+    assert argv == ["dump-radios", "--region", "pfd:com:0.1,0.2,0.3,0.4",
+                    "--region", "mfd:nav:0,0,1,1"]
+    assert build_parser().parse_args(argv).region == ["pfd:com:0.1,0.2,0.3,0.4",
+                                                      "mfd:nav:0,0,1,1"]
+    assert commands.build_argv(commands.DUMP_RADIOS, {"region": []}) == ["dump-radios"]

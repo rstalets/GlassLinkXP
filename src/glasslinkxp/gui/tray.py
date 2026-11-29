@@ -87,14 +87,25 @@ class TrayState:
     #: then set GlassLinkXP to start at login would otherwise be "monitoring"
     #: a folder of pictures every day and not know why nothing updates.
     offline: bool = False
+    #: Monitoring, and waiting for X-Plane to start: nothing is wrong, and
+    #: nothing is being read either.
+    waiting: bool = False
+    #: The aircraft in a word or two ("E55P (phenom300)"), and the selected
+    #: NAV/COM rows ("COM1 NAV2") -- ``status.DaemonStatus``'s short forms,
+    #: "" when there is nothing current to say.
+    aircraft: str = ""
+    radios: str = ""
 
     @property
     def level(self) -> str:
-        """``stopped``, ``running`` or ``warning`` -- picks the icon colour."""
+        """``stopped``, ``waiting``, ``running`` or ``warning`` -- picks the
+        icon colour."""
         if not self.running:
             return "stopped"
         if not self.healthy or self.offline:
             return "warning"
+        if self.waiting:
+            return "waiting"
         return "running"
 
 
@@ -103,22 +114,39 @@ class TrayState:
 #: is still running and will pick the window back up.
 ICON_COLORS = {
     "stopped": "#6b6b6b",
+    "waiting": "#2f6db3",
     "running": "#1f8a3a",
     "warning": "#c27c00",
 }
 
 
+#: Between the parts of the tooltip. One character either side of a dot, so
+#: "monitoring · SR22 · COM1 NAV2" reads as three things at a glance.
+TOOLTIP_SEPARATOR = " \u00b7 "
+
+
 def tooltip(state: TrayState) -> str:
-    """The hover text: the app's name and a short status, always under 128."""
+    """The hover text: the app's name and a short status, always under 128.
+
+    ``GlassLinkXP: monitoring · E55P (phenom300) · COM1 NAV2`` -- the state
+    first, because it is the one thing always worth saying, then the aircraft
+    and the radio rows when there is something current to say about them.
+    Waiting for X-Plane says only that. Too long for the buffer, the radios
+    go first, then the aircraft, and only then is the text itself cut.
+    """
     if not state.running:
-        text = f"{APP_NAME}: stopped"
-    else:
-        detail = state.detail.strip()
-        if not detail or detail.lower() == "running":
-            detail = "monitoring"
-        text = f"{APP_NAME}: {detail}"
-        if state.offline:
-            text += " (saved frames, not X-Plane)"
+        return f"{APP_NAME}: stopped"
+    detail = state.detail.strip()
+    if not detail or detail.lower() == "running":
+        detail = "monitoring"
+    suffix = " (saved frames, not X-Plane)" if state.offline else ""
+    extras = [] if state.waiting else [p.strip() for p in (state.aircraft, state.radios)
+                                        if p.strip()]
+    while True:
+        text = f"{APP_NAME}: " + TOOLTIP_SEPARATOR.join([detail, *extras]) + suffix
+        if len(text) <= TOOLTIP_MAX or not extras:
+            break
+        extras.pop()
     if len(text) > TOOLTIP_MAX:
         text = text[: TOOLTIP_MAX - 3] + "..."
     return text

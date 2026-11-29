@@ -400,6 +400,48 @@ def parse_radios(
     return tuple(regions)
 
 
+def region_argument(region: RadioRegion) -> str:
+    """One region as ``dump-radios --region`` takes it: ``pfd:com:x,y,w,h``.
+
+    The inverse of :func:`parse_region_arguments`. Here rather than in the GUI
+    so the two halves of the format sit side by side; the GUI's calibration
+    editor writes it, the CLI reads it, and ``tests/test_main.py`` runs one
+    through the other.
+    """
+    numbers = ",".join(repr(float(getattr(region, key))) for key in RADIO_RECT_KEYS)
+    return f"{region.display}:{region.box}:{numbers}"
+
+
+def parse_region_arguments(
+    values: Iterable[str], displays: Iterable[str] | None = None
+) -> tuple[RadioRegion, ...]:
+    """``dump-radios --region`` values as regions, checked by :func:`parse_radios`.
+
+    Split from the right, so a display key with a colon in it still parses;
+    then handed to the same validator config.toml's ``[radios]`` goes through,
+    so a rectangle the editor can measure is one the daemon would accept.
+    """
+    table: dict[str, dict[str, dict[str, float]]] = {}
+    for text in values:
+        parts = str(text).rsplit(":", 2)
+        if len(parts) != 3:
+            raise ConfigError(
+                f"--region {text!r}: expected DISPLAY:BOX:X,Y,W,H, e.g. pfd:com:0.8,0.02,0.1,0.07"
+            )
+        display, box, numbers = parts
+        fields = numbers.split(",")
+        if len(fields) != len(RADIO_RECT_KEYS):
+            raise ConfigError(f"--region {text!r}: expected four numbers, x,y,w,h")
+        try:
+            rect = {key: float(value) for key, value in zip(RADIO_RECT_KEYS, fields)}
+        except ValueError as exc:
+            raise ConfigError(f"--region {text!r}: {exc}") from exc
+        if box in table.get(display, {}):
+            raise ConfigError(f"--region gives {display}:{box} more than once")
+        table.setdefault(display, {})[box] = rect
+    return parse_radios(table, displays, where="--region")
+
+
 def radios_document(regions: Iterable[RadioRegion]) -> dict[str, dict[str, dict[str, float]]]:
     """Regions back into the ``{display: {box: rect}}`` shape TOML holds.
 

@@ -22,7 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from ..config import ConfigError
-from . import autostart, commands, configio, prefs, tray, wizard
+from . import autostart, commands, configio, prefs, status, tray, wizard
 from .logparse import classify
 from .runner import CommandRunner, Event, Failed, Finished, Line, Started
 from .widgets import OutputPane, StatusBar, WizardBar, help_label
@@ -75,6 +75,16 @@ class GuiApp:
         self._task_lines: list[str] = []
         self._task_done: Callable[[int, list[str]], None] | None = None
         self._daemon_sink: Callable[[Event], None] | None = None
+        #: What the running daemon has said about itself -- X-Plane and the
+        #: windows, the aircraft profile, the NAV/COM rows. Fed by the Run tab,
+        #: which owns the daemon's output; read by every tab that shows any of
+        #: it and by the tray, so none of them parses the log a second time.
+        self.daemon_status = status.DaemonStatus()
+        self._status_listeners: list[Callable[[], None]] = []
+        #: Told when a profile file is created or saved, so every tab listing
+        #: profiles re-reads the folder -- without the whole-window refresh a
+        #: config change sets off, which would discard other tabs' unsaved work.
+        self._profile_listeners: list[Callable[[], None]] = []
         #: How many times an event handler has raised inside the poll loop,
         #: and the last traceback. Kept because the loop deliberately carries
         #: on afterwards: without a count, "the log went strange for a moment"
@@ -637,13 +647,31 @@ class GuiApp:
         widget = self.notebook.tabs()[tabs.tab_index("RunTab")]
         self.root.nametowidget(widget).start()
 
-    def monitoring_changed(self, running: bool, healthy: bool = True, detail: str = "") -> None:
+    def on_profiles_changed(self, callback: Callable[[], None]) -> None:
+        self._profile_listeners.append(callback)
+
+    def notify_profiles_changed(self) -> None:
+        for callback in list(self._profile_listeners):
+            callback()
+
+    def on_daemon_status(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` whenever :attr:`daemon_status` changes."""
+        self._status_listeners.append(callback)
+
+    def notify_daemon_status(self) -> None:
+        for callback in list(self._status_listeners):
+            callback()
+
+    def monitoring_changed(self, running: bool, healthy: bool = True, detail: str = "",
+                           *, waiting: bool = False, aircraft: str = "",
+                           radios: str = "") -> None:
         """The Run tab's view of the daemon changed; show it on the icon."""
         if self.tray is None:
             return
         self.tray.update(tray.TrayState(
             running=running, healthy=healthy, detail=detail,
             offline=bool(self.image_source.get().strip()),
+            waiting=waiting, aircraft=aircraft, radios=radios,
         ))
 
     def monitoring_ended(self, returncode: int | None, message: str = "") -> None:

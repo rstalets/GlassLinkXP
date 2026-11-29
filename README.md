@@ -70,7 +70,7 @@ retunes something, the notes will say so and you can set it yourself.
 
 Start X-Plane with your aircraft **on the ground**, then open GlassLinkXP
 from the desktop shortcut. With nothing configured yet it starts setup: a bar
-across the top of the window that takes you through six steps, one at a time,
+across the top of the window that takes you through seven steps, one at a time,
 opening the right tab for each and staying put while you work in it.
 
 1. Start X-Plane, aircraft on the ground (this creates your config file).
@@ -78,8 +78,10 @@ opening the right tab for each and staying put while you work in it.
 3. Draw a box around the softkey strip — the step that decides whether
    anything reads correctly.
 4. Check what is actually being read, and tune it if a label comes out wrong.
-5. Watch the labels locally, without touching X-Plane.
-6. Publish them to X-Plane.
+5. Optional: mark the NAV and COM frequency boxes (see *Which COM and NAV row
+   the knobs tune*). Skip it with Next if you do not want those buttons.
+6. Watch the labels locally, without touching X-Plane.
+7. Publish them to X-Plane.
 
 Press **Next** to move on; it warns you if a step looks unfinished, but never
 stops you. **Close setup** puts the bar away and remembers where you were —
@@ -94,8 +96,10 @@ Once the labels read correctly, GlassLinkXP can stay out of the way. On the
 Run tab, under *In the background*:
 
 * **Close to the tray** — closing the window leaves GlassLinkXP running as an
-  icon by the clock: green while monitoring, amber if a pop-out is not
-  delivering frames, grey when stopped. Click it to open the window;
+  icon by the clock: green while monitoring, blue while it waits for X-Plane
+  to start, amber if a pop-out is not delivering frames, grey when stopped.
+  Hover over it for the state, the aircraft and the selected rows
+  (`GlassLinkXP: monitoring · SR22 · COM1 NAV2`). Click it to open the window;
   right-click for Start/Stop monitoring and **Quit**.
 * **Start monitoring when opened** — presses Start for you.
 * **Start with Windows, in the tray, monitoring** — opens GlassLinkXP hidden
@@ -151,28 +155,24 @@ neither row is clearly the selected one.
 
 It is off until you tell it where the boxes are, because that depends on the
 aircraft (the SR22 has COM on the PFD and NAV on the MFD; a C172 has both on
-the PFD) and on your pop-outs. For now that is done by hand -- a GUI editor
-for it is coming:
+the PFD) and on your pop-outs. On the **NAV/COM** tab, with the aircraft
+loaded and the pop-outs open:
 
-1. In `config.toml`, add one rectangle per box, as fractions of the pop-out
-   (like the softkey strip), covering the **standby** frequency column of
-   **both** rows -- the top half is row 1, the bottom half row 2:
+1. **Take a picture**, pick the display and the box (COM or NAV).
+2. Drag a box over the **standby** frequencies of **both** rows. The dashed
+   line splits it: the top half is row 1, the bottom half row 2.
+3. **Check** measures it and tints the half it reads as selected, with the
+   crop and the pixels that counted as cyan at their real size. The selected
+   row should be the tinted one.
+4. Choose where to **Save** it: *Default (config.toml)* for every aircraft
+   without boxes of its own, or one aircraft's profile (see *A profile for
+   your aircraft*), which then replaces the default for that aircraft.
+   config.toml is read when the daemon starts; a profile when the aircraft
+   changes.
 
-   ```toml
-   [radios.pfd]
-   com = { x = 0.770, y = 0.012, w = 0.110, h = 0.088 }   # an example, not a calibration
-   ```
-
-   `config.example.toml` has the details. To measure one, open
-   `calibration\pfd_raw.png` (from the Calibrate tab) in an image editor and
-   divide the corner's pixel position by the image's size.
-2. Run `.\glasslinkxp.cmd dump-radios` with the aircraft loaded and the
-   pop-outs open. For each box it prints how much of each row is cyan and the
-   verdict, and writes `radios\pfd_radios_overlay.png` with your rectangles
-   drawn on the frame. The selected row should show cyan and the other none.
-3. If your aircraft puts the boxes somewhere else, put a `[radios]` section in
-   its profile instead (see *A profile for your aircraft*); it replaces the one
-   in `config.toml` for that aircraft. `dump-radios --profile <name>` checks it.
+From a prompt, the same rectangles go under `[radios]` in `config.toml` or a
+profile (`config.example.toml` shows the shape), and
+`.\glasslinkxp.cmd dump-radios [--profile <name>]` checks them.
 
 The colour thresholds (`radio_*` under `[color]`) were set from a screenshot,
 not a live capture: if `dump-radios` disagrees with what you see, it prints
@@ -206,19 +206,21 @@ aircraft, and while X-Plane runs GlassLinkXP reads which aircraft is loaded
 and uses its profile; with no profile matching, the default pages apply as
 before.
 
-1. Load the aircraft in X-Plane and run `.\glasslinkxp.cmd profiles --live`.
-   It prints what X-Plane calls it, e.g.
-   `aircraft E55P (Phenom300.acf): no profile matches, using the default pages`.
-2. Copy `profiles\example.toml` in your install folder to, say,
-   `profiles\phenom300.toml`, and follow the comments in it: put the ICAO
-   code (`E55P`) and/or part of the `.acf` file name (`Phenom`) in
-   `[aircraft]`, delete `enabled = false`, and replace the example page with
-   your aircraft's (`glasslinkxp screen-template --display mfd` prints one
-   from the screen).
-3. Check it with `.\glasslinkxp.cmd profiles --icao E55P`, then reload the
-   aircraft (or restart GlassLinkXP) -- profiles are re-read whenever the
-   aircraft changes. The log says `aircraft E55P (Phenom300.acf): profile
-   'phenom300'`.
+On the **Aircraft** tab, with the aircraft loaded in X-Plane:
+
+1. **Ask X-Plane** fills in its ICAO code and `.acf` file name (or type them),
+   and **Create** makes a profile for it in the `profiles` folder.
+2. Put each softkey page this aircraft shows on screen, name it, and press
+   **Read it in**: the page is added to the profile in the editor. Check its
+   labels -- it is what a shaky key will be corrected to -- then **Save**.
+   **Validate** checks the file exactly as GlassLinkXP will read it.
+3. Reload the aircraft (or restart GlassLinkXP): profiles are re-read whenever
+   the aircraft changes. *In use now* at the top of the tab, and the Run tab,
+   then say `E55P (Phenom300.acf): profile 'phenom300'`.
+
+**Draw its NAV/COM boxes** opens the NAV/COM tab saving into that profile.
+By hand instead: copy `profiles\example.toml` and follow its comments;
+`.\glasslinkxp.cmd profiles --live` prints what X-Plane calls the aircraft.
 
 Matching on the `.acf` name needs the X-Plane plugin from this version; with
 an older one, profiles match on the ICAO code only and the log says so --
@@ -239,8 +241,8 @@ re-run `scripts\install-xplane-plugin.ps1` to update it.
 | `N of 50 datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, or failed to load. Check `Log.txt` and `XPPython3.log` in the X-Plane folder, or re-run `scripts\install-xplane-plugin.ps1` from your install folder. |
 | Labels are garbage or empty | Almost always geometry. Open the Calibrate tab and check the boxes, or the Cells tab to see exactly what is being read. |
 | One cell is always wrong | A missing entry in `labels.txt`, or a label the sim draws on two lines (not supported -- see known limitations). |
-| A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. `profiles --live` says which profile, if any, is in use. |
-| `glasslinkxp/radio/com` (or `/nav`) stays `0` | No `[radios]` rectangle for it, or it is on the wrong pixels: run `dump-radios` and look at the overlay PNG. `radio boxes from ...: none configured` in the log means none applies to this aircraft. |
+| A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. The Aircraft tab (or `profiles --live`) says which profile, if any, is in use. |
+| `glasslinkxp/radio/com` (or `/nav`) stays `0` | No box drawn for it, or it is on the wrong pixels: **Check** it on the NAV/COM tab (or run `dump-radios` and look at the overlay PNG). `radio boxes from ...: none configured` in the log means none applies to this aircraft. |
 | `profiles ... match equally well, using the default pages` | Two profiles name the same aircraft at the same strength. Make one more specific (an `acf` match beats an `icao` one) or disable one. |
 | The window says "this Python has no Tk support" | Re-run the installer; the command line still works without it. |
 | Opening GlassLinkXP does nothing, or says it is already running | It is already open, probably as an icon by the clock (check the `^` overflow). Only one copy runs at a time. |

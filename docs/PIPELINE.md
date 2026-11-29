@@ -549,6 +549,12 @@ boxes in plausible colours, not X-Plane's. `dump-radios` prints, for each
 configured box, each row's cyan fraction and the median HSV of its coloured
 pixels of any hue -- the measurement to check the defaults against -- and
 writes the crop, its mask and an overlay of every rectangle on the frame.
+`--profile <name>` measures the boxes that profile selects; `--region
+DISPLAY:BOX:X,Y,W,H` (repeatable) measures exactly the rectangles given,
+saved nowhere -- which is how the GUI's NAV/COM tab checks a box before it is
+saved, and how the rectangles can be tried from a prompt without editing a
+file. The rectangles are drawn there on a captured frame (see
+[GUI.md](GUI.md), *The NAV/COM editor*).
 
 ## Reading the debug output
 
@@ -661,7 +667,10 @@ with both halves' cyan fractions and the reason:
 
 The format strings are constants in `radios.py`, and
 `gui/logparse.parse_radio_line` / `parse_radio_detail` read them back;
-`parse_radio_dump` reads what `dump-radios` prints.
+`parse_radio_dump` reads what `dump-radios` prints. The `radio <box>` lines
+are what the Run tab's *NAV/COM* row and the tray tooltip show
+(`gui/status.py`); `dump-radios`' blocks are what the NAV/COM tab's verdict
+is.
 
 ### One line per cell
 

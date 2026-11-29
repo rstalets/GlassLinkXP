@@ -7,6 +7,7 @@ cannot be imported -- which, on Linux, is anywhere without an X display.
 """
 
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -53,9 +54,42 @@ def test_the_tooltip_always_fits_the_windows_buffer():
 
 
 def test_every_level_has_its_own_colour():
-    levels = {"stopped", "running", "warning"}
+    levels = {"stopped", "waiting", "running", "warning"}
     assert set(tray.ICON_COLORS) == levels
     assert len(set(tray.ICON_COLORS.values())) == len(levels)
+    from glasslinkxp.gui import status
+
+    assert {status.STOPPED, status.WAITING, status.RUNNING, status.WARNING} == levels
+
+
+def test_the_tooltip_names_the_aircraft_and_the_radio_rows():
+    state = tray.TrayState(running=True, detail="Running", aircraft="SR22 (sr22)",
+                           radios="COM1 NAV2")
+    assert tray.tooltip(state) == "GlassLinkXP: monitoring \u00b7 SR22 (sr22) \u00b7 COM1 NAV2"
+    assert state.level == "running"
+
+
+def test_waiting_for_x_plane_says_only_that():
+    """The last aircraft and rows are history while the sim is not there."""
+    state = tray.TrayState(running=True, detail="Waiting for X-Plane", waiting=True,
+                           aircraft="SR22", radios="COM1")
+    assert tray.tooltip(state) == "GlassLinkXP: Waiting for X-Plane"
+    assert state.level == "waiting"
+
+
+def test_waiting_is_not_a_warning_but_a_starved_display_is():
+    assert tray.TrayState(running=True, waiting=True).level == "waiting"
+    assert tray.TrayState(running=True, waiting=True, healthy=False).level == "warning"
+
+
+def test_a_tooltip_too_long_for_the_buffer_drops_the_extras_before_cutting_words():
+    state = tray.TrayState(running=True, detail="Running", aircraft="A" * 60,
+                           radios="COM1 NAV2" + " x" * 40)
+    text = tray.tooltip(state)
+    assert len(text) <= tray.TOOLTIP_MAX
+    assert text == "GlassLinkXP: monitoring \u00b7 " + "A" * 60, "radios go first"
+    state = replace(state, aircraft="A" * 200)
+    assert tray.tooltip(state) == "GlassLinkXP: monitoring"
 
 
 @pytest.mark.parametrize("level", sorted(tray.ICON_COLORS))

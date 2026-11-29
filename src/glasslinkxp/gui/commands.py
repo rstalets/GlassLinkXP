@@ -40,6 +40,7 @@ class Option:
     flag: str
     #: flag   -- passed on its own when true
     #: value  -- passed as "--flag value"
+    #: multi  -- a list, passed as "--flag a --flag b" (argparse's append)
     kind: str = "value"
     label: str = ""
     help: str = ""
@@ -49,8 +50,9 @@ class Option:
     required: bool = False
 
     def __post_init__(self) -> None:
-        if self.kind not in ("flag", "value"):
-            raise ValueError(f"{self.key}: kind must be 'flag' or 'value', got {self.kind!r}")
+        if self.kind not in ("flag", "value", "multi"):
+            raise ValueError(
+                f"{self.key}: kind must be 'flag', 'value' or 'multi', got {self.kind!r}")
         if not self.label:
             object.__setattr__(self, "label", self.key.replace("_", " "))
 
@@ -202,6 +204,10 @@ DUMP_RADIOS = CommandSpec(
         Option("profile", "--profile", label="Aircraft profile",
                help="Measure the boxes this profile selects (its file name without .toml) "
                     "instead of the ones in config.toml."),
+        Option("region", "--region", kind="multi", label="Rectangles as drawn",
+               help="Measure these rectangles (DISPLAY:BOX:X,Y,W,H, written by "
+                    "config.region_argument) instead of any saved ones -- how the NAV/COM "
+                    "tab checks a box before it is saved."),
     ),
 )
 
@@ -220,7 +226,9 @@ BENCH = CommandSpec(
 SCREEN_TEMPLATE = CommandSpec(
     name="screen-template",
     title="Screen template",
-    summary="Read the display and print a [[screen]] block ready to paste into screens.toml.",
+    summary="Read the display and print a [[screen]] block ready to paste into screens.toml "
+            "-- or, for a page only one aircraft has, into that aircraft's profile (the "
+            "Aircraft tab's \"Record a page\" does that).",
     needs_windows=True,
     options=(
         IMAGE,
@@ -324,6 +332,14 @@ def build_argv(
         if option.kind == "flag":
             if raw:
                 argv.append(option.flag)
+            continue
+        if option.kind == "multi":
+            items = [] if raw is None else [raw] if isinstance(raw, str) else list(raw)
+            texts = [str(item).strip() for item in items if str(item).strip()]
+            if not texts and option.required:
+                raise MissingOption(f"{spec.title}: {option.label} is required")
+            for text in texts:
+                argv += [option.flag, text]
             continue
         text = "" if raw is None else str(raw).strip()
         if not text:

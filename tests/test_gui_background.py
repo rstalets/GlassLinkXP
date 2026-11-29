@@ -135,6 +135,37 @@ def test_the_icon_shows_what_the_run_tab_shows(window):
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: stopped"
 
 
+def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window, tmp_path):
+    """From the daemon's own lines -- a real ProfileTracker's and RadioBoard's
+    -- through the Run tab, to the tooltip."""
+    import logging
+
+    from test_gui_logparse import _logged, _monitor_log_lines, _profile_log_lines, _reading
+
+    from glasslinkxp import radios
+    from glasslinkxp.profiles import AircraftIdentity
+
+    app = window()
+    run = _tab(app, "RunTab")
+    run._set_running(True)
+    (tmp_path / "p").mkdir()
+    (profile,) = _profile_log_lines(tmp_path / "p", [AircraftIdentity("E55P", "Phenom.acf")])
+    board = radios.RadioBoard()
+    rows = _logged("glasslinkxp.radios", logging.INFO, lambda: board.update(
+        [_reading("pfd", "com", 1), _reading("mfd", "nav", 2)]))
+    for line in [profile, *rows]:
+        run.on_event(Line(line))
+    title = window.backend.updates[-1]["title"]
+    assert title == "GlassLinkXP: monitoring \u00b7 E55P (phenom300) \u00b7 COM1 NAV2"
+    assert run.aircraft_text.get() == "E55P (Phenom.acf): profile 'phenom300'"
+    assert run.radio_text.get() == "COM 1 (pfd), NAV 2 (mfd)"
+
+    run.on_event(Line(_monitor_log_lines()[0]))         # X-Plane goes away
+    assert window.backend.updates[-1]["title"] == "GlassLinkXP: Waiting for X-Plane"
+    assert app.tray.state.level == "waiting"
+    assert run.state_text.get() == "Waiting for X-Plane"
+
+
 def test_a_daemon_that_dies_while_the_window_is_hidden_is_said_on_the_icon(window):
     app = window()
     _ready(app)
