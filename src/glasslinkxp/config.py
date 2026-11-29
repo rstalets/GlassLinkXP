@@ -319,11 +319,32 @@ class PublishConfig:
     retry_interval: float = 5.0
 
 
+#: Where aircraft profiles are looked for when the config does not say: a
+#: folder beside config.toml. See ``profiles.py``.
+DEFAULT_PROFILES_DIR = "profiles"
+
+
 @dataclass(frozen=True)
 class AppConfig:
     loop_hz: float = 28.0
     change_gating: bool = True
     change_tolerance: int = 6
+    #: The folder of per-aircraft profile files (``profiles.py``). Relative
+    #: paths resolve against the config file's own folder, like the other
+    #: paths here; with no config file at all, against the folder the package
+    #: sits in, which is where config.toml lives in a checkout and an install
+    #: alike. In [app] rather than [ocr] because a profile is a container of
+    #: aircraft-specific settings -- softkey pages are only the first of them.
+    profiles_dir: str = DEFAULT_PROFILES_DIR
+    #: The folder the config file was read from, or None for the built-in
+    #: defaults. Not a setting -- nothing reads it from TOML -- but what a
+    #: relative ``profiles_dir`` is relative to. Kept beside the setting
+    #: rather than resolved into it, so the value stays what the user wrote
+    #: ("profiles") and a config read and written back by the GUI does not
+    #: turn into an absolute path pinned to one install. ``compare=False``
+    #: because two configs that say the same thing are equal wherever they
+    #: were read from.
+    config_dir: Path | None = field(default=None, compare=False)
     displays: tuple[DisplayConfig, ...] = ()
     ocr: OcrConfig = field(default_factory=OcrConfig)
     color: ColorConfig = field(default_factory=ColorConfig)
@@ -339,6 +360,21 @@ class AppConfig:
     @property
     def active_displays(self) -> tuple[DisplayConfig, ...]:
         return tuple(d for d in self.displays if d.enabled)
+
+
+def profiles_directory(config: AppConfig) -> Path:
+    """``app.profiles_dir`` as a real folder.
+
+    A relative path is relative to the config file's folder, like every other
+    path in it -- so the default, "profiles", is a folder beside config.toml.
+    With no config file at all it is relative to the folder the package sits
+    in, which is where config.toml lives in a checkout and an install alike.
+    """
+    path = Path(config.profiles_dir)
+    if path.is_absolute():
+        return path
+    base = config.config_dir if config.config_dir is not None else PACKAGE_DIR.parent
+    return (Path(base) / path).resolve()
 
 
 def default_displays() -> tuple[DisplayConfig, ...]:
@@ -435,7 +471,9 @@ def from_mapping(raw: Mapping[str, Any], base_dir: Path | None = None) -> AppCon
         color=_build(ColorConfig, color_data),
         publish=_build(PublishConfig, publish_data),
         window_management=_build(WindowManagementConfig, window_data),
-        **{k: v for k, v in app_data.items() if k in {"loop_hz", "change_gating", "change_tolerance"}},
+        config_dir=base_dir,
+        **{k: v for k, v in app_data.items()
+           if k in {"loop_hz", "change_gating", "change_tolerance", "profiles_dir"}},
     )
     if config.loop_hz <= 0:
         raise ConfigError("app.loop_hz must be > 0")

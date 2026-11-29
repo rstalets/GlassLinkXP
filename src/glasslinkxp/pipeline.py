@@ -166,7 +166,8 @@ class DisplayPipeline:
         if self.reader.config.screen_confidence <= 0:
             return "disabled (ocr.screen_confidence = 0)"
         if not len(self.screens):
-            return f"no page definitions loaded from {self.reader.config.screens_file}"
+            source = self.screens.source or self.reader.config.screens_file
+            return f"no page definitions loaded from {source}"
 
         # Nothing to help, so do not go looking for a page. Identification only
         # ever serves cells that read below the threshold; when every cell is
@@ -230,6 +231,21 @@ class DisplayPipeline:
     def reset(self) -> None:
         self._previous_cells = None
         self._previous_results = None
+
+    def use_screens(self, screens: ScreenLibrary) -> None:
+        """Look pages up in ``screens`` from the next frame on.
+
+        Resets the change gate as well, and that is not optional. The gate
+        serves an unchanged cell from cache, and the cache holds results from
+        *after* page lookup -- so a cell the old pages corrected (an SR22's
+        ENGINE written over a Phenom's SYSTEM) would be served, corrected, for
+        as long as its pixels did not move, and page lookup is skipped
+        entirely on a frame where nothing changed. Swapping the pages without
+        dropping the cache would change nothing anybody could see until the
+        pilot pressed a softkey. ``aircraft.ProfileTracker`` is the caller.
+        """
+        self.screens = screens
+        self.reset()
 
     def process(self, frame: np.ndarray) -> DisplayResult:
         timings: dict[str, float] = {}

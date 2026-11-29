@@ -29,6 +29,7 @@ MUST_SHIP = (
     "glasslinkxp.cmd",                    # the launchers
     "glasslinkxp-gui.cmd",
     "config.example.toml",                # what a new config is seeded from
+    "profiles/example.toml",              # the aircraft profile to copy
     "xppython3/PI_GlassLinkXP.py",        # the X-Plane side
     "scripts/install-xplane-plugin.ps1",
     "README.md",
@@ -148,3 +149,36 @@ def test_the_version_file_is_package_data():
     match = re.search(r"(?m)^glasslinkxp = \[([^\]]*)\]", manifest)
     assert match, "no package-data entry for glasslinkxp"
     assert "VERSION" in match.group(1)
+
+
+def test_the_installer_keeps_the_users_aircraft_profiles():
+    """Profiles are the user's files, one per aircraft, in a folder.
+
+    So the folder has to be in the list kept across an update, and copied
+    with -Recurse both ways: Copy-Item copies a folder without it as an empty
+    folder, which would put back a profiles directory with nothing in it.
+    """
+    text = (SHIPPED / "install.ps1").read_text(encoding="utf-8")
+    keep = re.search(r"\$Keep = ((?:'[^']+',?\s*)+)", text)
+    assert keep, "could not find the installer's list of files to keep"
+    assert "profiles" in re.findall(r"'([^']+)'", keep.group(1))
+    set_aside = re.search(r"Copy-Item \$from \(Join-Path \$kept \$name\)([^;]*);", text)
+    assert set_aside and "-Recurse" in set_aside.group(1)
+    put_back = re.search(r"Copy-Item \(Join-Path \$kept '\*'\) \$Target([^\n]*)", text)
+    assert put_back and "-Recurse" in put_back.group(1)
+
+
+def test_the_example_profile_loads_and_can_never_apply():
+    """It ships into the folder the daemon reads, so it must be inert there."""
+    from glasslinkxp.profiles import AircraftIdentity, load_profile, select
+
+    example = load_profile(SHIPPED / "profiles" / "example.toml")
+    assert example.enabled is False
+    assert example.screens, "an example with no page in it shows nothing"
+    # Even switched on, nothing real is called this: ICAO type codes are at
+    # most four characters.
+    enabled = type(example)(**{**example.__dict__, "enabled": True})
+    for code in example.icao:
+        assert len(code) > 4
+    assert select([example], AircraftIdentity(icao=example.icao[0])).profile is None
+    assert select([enabled], AircraftIdentity(icao=example.icao[0])).profile is enabled

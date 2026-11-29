@@ -40,6 +40,12 @@ Compare each cell against the previous frame and only re-read the ones whose pix
 
 How much a pixel has to move (0-255) to count as changed. Too low and anti-aliasing noise re-reads every frame; too high and a real change is missed.
 
+### `profiles_dir`
+
+*Aircraft profiles folder* — text (a path or a name). Default: `'profiles'`.
+
+The folder of aircraft profiles: one TOML file per aircraft, holding the softkey pages that are right for that aircraft and no other. While X-Plane is running the loaded aircraft is read every few seconds, and the profile naming it -- by ICAO code, or by part of its .acf file name -- replaces the default pages from the Pages file. With no profile matching, the default pages apply exactly as before. A relative path is relative to config.toml. Edits take effect the next time an aircraft loads. The profiles command (glasslinkxp profiles) lists them and says which one an aircraft would get.
+
 
 ## Pop-out windows — `[window_management]`
 

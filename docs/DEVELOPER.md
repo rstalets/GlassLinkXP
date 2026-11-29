@@ -26,7 +26,7 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
   glasslinkxp/
     main.py       CLI: run | gui | list-windows | manage-windows | calibrate
                        | dump-cells | dump-colors | bench | screen-template
-                       | tune | synth | migrate-config
+                       | profiles | tune | synth | migrate-config
     gui/          the window: one tab per command, over the same CLI, plus the
                   setup wizard bar (wizard.py) -- see docs/GUI.md
     capture.py    WGC backend (Windows) + PNG backend (offline dev/test)
@@ -35,6 +35,11 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                   `run`: waits for X-Plane and each window, and logs the
                   state lines the GUI reads (see docs/PIPELINE.md)
     command.py    fires X-Plane commands over the web API (the pop-out commands)
+    profiles.py   per-aircraft profile files: loading, and which profile an
+                  aircraft selects (no I/O beyond reading the folder)
+    aircraft.py   reads the loaded aircraft over the web API and swaps every
+                  pipeline onto its profile's pages; logs the profile lines
+                  the GUI reads (see docs/PIPELINE.md)
     strip.py      strip crop, 12-cell split, per-cell preprocessing, auto-detect
     ocr.py        persistent Tesseract API, char whitelist, vocabulary snapping
     color.py      cell background -> black / white / yellow / red, + text colour
@@ -47,6 +52,9 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     labels.txt    the softkey vocabulary (edit this)
     screens.toml  known softkey pages (see PagesTab, hidden from the GUI for now)
   xppython3/PI_GlassLinkXP.py   creates the 48 datarefs (24 labels + 24 colours)
+                                plus read-only glasslinkxp/aircraft/acf
+  profiles/example.toml   a commented, disabled aircraft profile to copy; the
+                only file in profiles/ that ships (tools/make_zip.py)
   scripts/install-xplane-plugin.ps1   installs XPPython3 + the dataref plugin
   glasslinkxp.cmd, glasslinkxp-gui.cmd   run any command / open the window
                                           without activating a venv
@@ -333,7 +341,15 @@ than there really are.
 * One `tesserocr` API instance is shared by both displays and used serially.
   That is fine at typical loop rates; it is not thread safe.
 * The screen/page-lookup mechanism (`screens.toml`, `PagesTab`) exists and is
-  tested but is deliberately not exposed in the GUI yet.
+  tested but is deliberately not exposed in the GUI yet. Nor are aircraft
+  profiles: the `profiles` subcommand and the log lines are the interface
+  for now.
+* No aircraft profile ships for a real aircraft. The Phenom 300 / SR22
+  difference that motivated them was reported from a live display; no page of
+  either has been captured here, so writing one would be the guessing this
+  project keeps paying for.
+* Profiles are re-read when the aircraft changes, not watched: an edited
+  profile takes effect on the next aircraft load or restart.
 * A window-management pass runs on the capture loop. While it waits for a
   pop-out that has not appeared (up to 5 s per missing display), a display
   that *is* captured stops updating. Passes that leave a display missing back
@@ -476,6 +492,21 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   corpus with real Tesseract: the search of ~7,200 candidate ladders across
   32 psm/threshold/upscale combinations took a few seconds.
 
+* Aircraft profiles, offline: loading, the matching rules (an `acf` match
+  outranking an `icao` one, two at one rank selecting neither, a disabled
+  profile never matching, unknown aircraft and no X-Plane falling back to the
+  default pages), `include_default_screens`, malformed files being skipped
+  with the rest still loading, and unknown sections being warned about
+  (`tests/test_profiles.py`). The identity reader against a stub of the Web
+  API endpoints as documented, including a 404 for a dataref the plugin does
+  not have, stale ids and a dead server (`tests/test_aircraft.py`). Switching
+  at runtime with real `DisplayPipeline`s and real Tesseract over a synthetic
+  frame: under the default pages SYSTEM is corrected to ENGINE; after a switch
+  with the cache reset it reads SYSTEM; swapping the pages *without* the reset
+  leaves ENGINE, which is the bug the reset prevents. The `run` lifecycle test
+  shows the profile line logged after `X-Plane found` and the
+  `aircraft unknown` line after the sim quits.
+
 ### The GUI, offline
 
 On the same container, with Tk 8.6 under Xvfb and the synthetic frames as the
@@ -553,6 +584,26 @@ have **never been executed**:
   stub session. In particular, that a restarted X-Plane really numbers its
   datarefs differently is the documented session scoping, not an
   observation.
+* **Reading the aircraft identity from a real X-Plane.** The `filter[name]`
+  lookup, the 404 for an unknown name, and byte-array values coming back as
+  base64 are taken from X-Plane's Web API documentation and tested against a
+  stub of it. Unexercised: that `sim/aircraft/view/acf_ICAO` reads back as
+  documented (NUL-padded, 40 bytes), what it holds while an aircraft is
+  loading, how promptly it changes on an aircraft switch, and what the extra
+  two GETs every five seconds cost the capture loop on a real machine.
+* **`glasslinkxp/aircraft/acf` in X-Plane.** The plugin's read callback
+  calls `xp.getNthAircraftModel(0)` and expects `(file name, full path)`,
+  per the XPPython3 documentation; it is tested against a stubbed SDK only.
+  Unverified: that call's behaviour inside a dataref read callback, that
+  `registerDataAccessor` accepts a read-only (`writable=0`) `Type_Data`
+  dataref with no write callback, and that the Web API reads a
+  plugin-created byte array at all (writing one is confirmed; reading one is
+  not).
+* **The installer keeping the profiles folder.** `install.ps1` now copies
+  `profiles` aside and back with `-Recurse`; no PowerShell was available in
+  this container to even parse it, and the merge of a kept folder over the
+  shipped one (expected: the shipped example, then the user's files over it)
+  is how `Copy-Item -Recurse` is documented to behave, not something run.
 * **The XPPython3 plugin inside X-Plane.** Its buffer handling is tested
   against a stubbed `XPPython3` module; `registerDataAccessor` argument names
   and the `Type_Data` read/write callback contract have not been validated

@@ -1,0 +1,63 @@
+# An EXAMPLE aircraft profile. It is switched off (enabled = false below) and
+# names no real aircraft, so it never applies to anything you fly.
+#
+# Why profiles exist: page lookup corrects a softkey OCR was unsure about to
+# what the page says belongs there -- and a page is a fact about one aircraft,
+# not about the G1000. The SR22's MFD has ENGINE on softkey 1; the Phenom 300's
+# has SYSTEM there, on a page whose other keys read the same, so a page written
+# for the SR22 "corrects" the Phenom's SYSTEM to ENGINE. Put each aircraft's
+# pages in its own profile and that cannot happen.
+#
+# To make one for your aircraft:
+#   1. Copy this file in this folder, named after the aircraft
+#      (e.g. phenom300.toml -- the name is what the log calls it).
+#   2. Find out what X-Plane calls the aircraft. With it loaded, run
+#          glasslinkxp profiles --live
+#      which prints its ICAO code and .acf file name, e.g.
+#          aircraft E55P (Phenom300.acf): no profile matches, using the default pages
+#   3. Fill in [aircraft] below, delete the `enabled = false` line, and replace
+#      the [[screen]] blocks with your aircraft's pages. `glasslinkxp
+#      screen-template --display mfd --name mfd-main` prints a block from
+#      whatever is on screen right now.
+#   4. Check it:  glasslinkxp profiles --icao E55P --acf Phenom300.acf
+#   5. Reload the aircraft in X-Plane (or restart GlassLinkXP). Profiles are
+#      re-read each time the aircraft changes.
+#
+# Which profile applies:
+#   * none matches (or X-Plane is not running) -> the default pages, from
+#     ocr.screens_file, exactly as if there were no profiles at all;
+#   * one matches -> its pages REPLACE the default pages (or are added to them,
+#     with include_default_screens = true, its own page winning a name clash);
+#   * an `acf` match beats an `icao` match -- the ICAO code is shared by every
+#     variant of a type, the file name tells them apart;
+#   * two profiles matching equally well -> neither: the default pages, and a
+#     warning naming both. Make one of them more specific.
+
+[aircraft]
+name = "Example aircraft (does not exist)"
+# The ICAO type code X-Plane reports (sim/aircraft/view/acf_ICAO), e.g. "SR22"
+# or "E55P". Exact, ignoring case; any of the list. Real codes are at most four
+# characters, so this one can never match.
+icao = ["EXAMPLE"]
+# Part of the aircraft's .acf file name, e.g. "Phenom" for Phenom300.acf.
+# Ignoring case; any of the list. Needs the GlassLinkXP X-Plane plugin from
+# this version or later -- an older one cannot report the file name, and then
+# only `icao` is used.
+acf = ["example-aircraft-that-does-not-exist"]
+# true: keep the default pages too, and add these to them.
+include_default_screens = false
+# Delete this line in your own copy. A profile is on unless it says otherwise.
+enabled = false
+
+# The aircraft's softkey pages, in exactly the screens.toml format:
+#   match   cells that must all read exactly this, confidently, to identify
+#           the page
+#   labels  what the page shows; used only for cells OCR was unsure about
+# Cells are numbered from 1. The labels below illustrate the format; they are
+# not a real page of any aircraft.
+
+[[screen]]
+name = "mfd-main"
+display = "mfd"
+match = { 2 = "MAP", 3 = "DCLTR" }
+labels = { 1 = "SYSTEM", 2 = "MAP", 3 = "DCLTR" }

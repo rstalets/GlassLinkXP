@@ -1,5 +1,5 @@
 """CLI entry point: run | gui | list-windows | manage-windows | calibrate | dump-cells
-| dump-colors | bench | screen-template | tune | synth."""
+| dump-colors | bench | screen-template | profiles | tune | synth | migrate-config."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import numpy as np
 
 from . import capture as capture_module
 from . import synth, windowmgr
+from .aircraft import IdentityReader, ProfileTracker
 from .monitor import CaptureMonitor
 from .version import __version__
 from .capture import (
@@ -42,6 +43,7 @@ from .config import (
     DisplayConfig,
     default_config,
     load_config,
+    profiles_directory,
 )
 from .ocr import OcrUnavailable, SoftkeyReader
 from .pipeline import DisplayPipeline, DisplayResult
@@ -537,6 +539,25 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     publisher = create_publisher(config.publish, names)
     pipelines = {d.key: DisplayPipeline(d, reader, config) for d in config.active_displays}
 
+    live = args.image is None
+    # Which aircraft is loaded decides which softkey pages apply (see
+    # aircraft.py). Read from the sim, so only when there is one: a PNG has no
+    # aircraft, and an --image run keeps the default pages throughout.
+    identity = IdentityReader(config.publish) if live else None
+    tracker = ProfileTracker(
+        pipelines.values(), config.ocr.screens_file, profiles_directory(config),
+        reader=identity,
+    )
+    tracker.start()
+
+    def _xplane_lost() -> None:
+        # A new X-Plane session numbers its datarefs afresh, and a label it
+        # has never been sent is not "unchanged" just because the last sim
+        # had it. Told when the sim goes, so the next one starts clean -- and
+        # the next one may be flying something else.
+        publisher.reset()
+        tracker.forget()
+
     stopping = False
 
     def _stop(signum, _frame):  # pragma: no cover - signal path
@@ -555,7 +576,6 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _stop)
 
-    live = args.image is None
     monitor = CaptureMonitor(
         config.active_displays,
         # No window behind a PNG, so nothing to rebuild one on.
@@ -563,10 +583,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         xplane_running=lambda: _xplane_running(config),
         manage=(_WindowManager(config, lambda: stopping)
                 if live and config.window_management.enabled else None),
-        # A new X-Plane session numbers its datarefs afresh, and a label it
-        # has never been sent is not "unchanged" just because the last sim
-        # had it. Told when the sim goes, so the next one starts clean.
-        on_xplane_lost=publisher.reset,
+        on_xplane_lost=_xplane_lost,
         sources=sources,
     )
 
@@ -590,6 +607,10 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
             # few comparisons.
             poll_start = time.perf_counter()
             live_sources = monitor.poll()
+            # Before any frame is read, so a cycle that finds a new aircraft
+            # reads its first frame on that aircraft's pages. Cheap: nothing
+            # at all until a read falls due, every few seconds.
+            tracker.poll(monitor.xplane_up)
             poll_s = time.perf_counter() - poll_start
             for display in config.active_displays:
                 source = live_sources.get(display.key)
@@ -670,6 +691,8 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         publisher.close()
         reader.close()
         monitor.close()
+        if identity is not None:
+            identity.close()
     return 0
 
 
@@ -765,6 +788,70 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
         print("# Correct them in `labels` above, and drop them from `match`.")
     print()
     return 0
+
+
+def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
+    """List the aircraft profiles, and say which one an aircraft would get.
+
+    With ``--icao`` and/or ``--acf`` it answers for that aircraft; with
+    ``--live`` it asks the running X-Plane which aircraft is loaded, through
+    the same reader ``run`` uses. The answer is printed in the very words
+    ``run`` logs when the aircraft changes (``aircraft.selection_message``),
+    so what this says is what the daemon would do.
+
+    Exits 1 when a profile file did not load, so a broken file is not
+    mistaken for a clean listing.
+    """
+    from .aircraft import selection_message
+    from .profiles import AircraftIdentity, load_profiles, select
+    from .screens import ScreenError, load_screens
+
+    directory = profiles_directory(config)
+    found = load_profiles(directory)
+    print(f"profiles in {directory}:")
+    if not found.profiles:
+        print("  (none)")
+    for profile in found.profiles:
+        state = "" if profile.enabled else "  [disabled]"
+        print(f"  {profile.key}: {profile.name}{state}")
+        extra = " + the default pages" if profile.include_default_screens else ""
+        print(f"      icao {', '.join(profile.icao) or '-'}   "
+              f"acf {', '.join(profile.acf) or '-'}   "
+              f"{len(profile.screens)} page(s){extra}")
+    if found.errors:
+        print("not loaded:")
+        for _path, reason in found.errors:
+            print(f"  {reason}")
+    try:
+        default = load_screens(config.ocr.screens_file)
+        print(f"default pages: {len(default)} from {config.ocr.screens_file}")
+    except ScreenError as exc:
+        print(f"default pages: not loaded -- {exc}")
+
+    identity = None
+    if args.live:
+        if args.icao or args.acf:
+            print("--live asks X-Plane, so --icao and --acf are ignored")
+        reader = IdentityReader(config.publish)
+        try:
+            identity = reader.read()
+        finally:
+            reader.close()
+        if identity is None:
+            print(f"X-Plane did not answer at {config.publish.base_url}")
+            return 1
+    elif args.icao or args.acf:
+        identity = AircraftIdentity(icao=args.icao or "", acf=args.acf or "")
+
+    if identity is not None or args.live:
+        selection = select(found.profiles, identity)
+        _level, message = selection_message(selection)
+        print(message)
+        if selection.profile is not None:
+            pages = ", ".join(s.name for s in selection.profile.screens) or "none"
+            print(f"  pages: {pages}"
+                  + (" + the default pages" if selection.profile.include_default_screens else ""))
+    return 1 if found.errors else 0
 
 
 def cmd_gui(args: argparse.Namespace, config: AppConfig) -> int:
@@ -991,6 +1078,19 @@ def build_parser() -> argparse.ArgumentParser:
     template.add_argument("--display", default="pfd")
     template.add_argument("--name", default="unnamed-page", help="a name for this page")
     template.set_defaults(func=cmd_screen_template)
+
+    profiles = sub.add_parser(
+        "profiles",
+        help="list the aircraft profiles, and which one an aircraft would select",
+        parents=[common],
+    )
+    profiles.add_argument("--icao", help="an ICAO type code, as acf_ICAO reports it (e.g. E55P)")
+    profiles.add_argument("--acf", help="an .acf file name (e.g. Phenom300.acf)")
+    profiles.add_argument(
+        "--live", action="store_true",
+        help="ask the running X-Plane which aircraft is loaded (overrides --icao/--acf)",
+    )
+    profiles.set_defaults(func=cmd_profiles)
 
     tune = sub.add_parser(
         "tune", help="search sharpening-ladder settings across one or more captured pages",

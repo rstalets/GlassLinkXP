@@ -4,6 +4,8 @@ colour of the cell each label sits on.
     glasslinkxp/softkey/pfd/1 .. 12        pilot PFD   (sim/GPS/g1000n1_softkeyN)
     glasslinkxp/softkey/mfd/1 .. 12        MFD         (sim/GPS/g1000n3_softkeyN)
     glasslinkxp/softkey/<display>/N/bg     int: 0 black, 1 white, 2 yellow, 3 red
+    glasslinkxp/aircraft/acf               read-only data: the user aircraft's
+                                           .acf file name, e.g. Cessna_172SP.acf
 
 Each label is a fixed 16-byte, NUL-padded UTF-8 field, so PilotsDeck reads it
 as ``glasslinkxp/softkey/pfd/1:s16``. The ``/bg`` datarefs are Int, not byte arrays:
@@ -33,6 +35,18 @@ WebSocket or REST API, both of which have been confirmed against a running
 X-Plane. Having no work of its own to do, the plugin registers no flight-loop
 callback at all: it costs exactly nothing per frame.
 
+``glasslinkxp/aircraft/acf`` goes the other way: the daemon *reads* it, to
+pick the aircraft profile whose softkey pages apply (an SR22's ENGINE key is a
+Phenom 300's SYSTEM). The ICAO type code is a standard dataref; the .acf file
+name is not, and it is the only thing that tells two variants of one type
+apart. It is read-only and has no buffer of its own: every read asks
+``xp.getNthAircraftModel(0)`` -- index 0 is always the user's aircraft, and
+the call returns ``(file name, full path)`` -- so an aircraft change needs no
+message handling, and a read costs one SDK call and only happens when the
+daemon asks, every few seconds. A failure reads as an empty name, never as an
+exception out of a callback. A daemon talking to a copy of this plugin from
+before this dataref existed matches by ICAO code alone, and says so once.
+
 Install: copy this file to  <X-Plane>/Resources/plugins/PythonPlugins/
 
 Note: XPPython3 also ships a higher-level ``datarefs.create_dataref(name,
@@ -49,6 +63,7 @@ from XPPython3 import xp
 DISPLAYS = ("pfd", "mfd")
 CELLS = 12
 FIELD_WIDTH = 16
+ACF_DATAREF = "glasslinkxp/aircraft/acf"
 
 
 class PythonInterface:
@@ -70,6 +85,7 @@ class PythonInterface:
                 self._create_int_dataref(name + "/bg")
         xp.log("created {} softkey datarefs ({} labels of {} bytes + {} colours)".format(
             len(self.accessors), len(self.buffers), FIELD_WIDTH, len(self.ints)))
+        self._create_acf_dataref()
         return self.name, self.sig, self.desc
 
     def XPluginEnable(self):
@@ -118,6 +134,42 @@ class PythonInterface:
         )
         self.accessors.append(accessor)
         self._announce(name)
+
+    def _create_acf_dataref(self):
+        """The read-only dataref the daemon matches aircraft profiles on."""
+        accessor = xp.registerDataAccessor(
+            ACF_DATAREF,
+            xp.Type_Data,
+            0,  # read-only: the sim says which aircraft is loaded, nobody else
+            readData=self.read_acf,
+            readRefCon=ACF_DATAREF,
+        )
+        self.accessors.append(accessor)
+        self._announce(ACF_DATAREF)
+
+    def aircraft_file_name(self):
+        """The user aircraft's .acf file name as UTF-8 bytes; empty on any failure."""
+        try:
+            model = xp.getNthAircraftModel(0)
+            name = model[0] if isinstance(model, (tuple, list)) else model
+            return str(name or "").encode("utf-8")
+        except Exception:  # noqa: BLE001 - nothing may escape a dataref callback
+            return b""
+
+    def read_acf(self, refCon, outValue, offset, maxLength):
+        # Asked afresh on every read rather than cached, so a newly loaded
+        # aircraft is simply the next answer. X-Plane asks for the length
+        # first (outValue None) and then for the bytes, which is two SDK calls
+        # per read -- against a read every few seconds, nothing.
+        name = self.aircraft_file_name()
+        if outValue is None:
+            return len(name)
+        try:
+            chunk = name[offset:offset + maxLength]
+            outValue[:len(chunk)] = chunk
+            return len(chunk)
+        except Exception:  # noqa: BLE001 - nothing may escape a dataref callback
+            return 0
 
     def read_int(self, refCon):
         return self.ints.get(refCon, 0)

@@ -34,6 +34,7 @@ def test_a_thoroughly_non_default_config_round_trips(tmp_path):
         loop_hz=7.5,
         change_gating=False,
         change_tolerance=11,
+        profiles_dir="my profiles",
         displays=(
             DisplayConfig(
                 key="pfd", window_title='the "left" one', enabled=False,

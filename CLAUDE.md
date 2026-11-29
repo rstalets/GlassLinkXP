@@ -57,11 +57,12 @@ also the only way to stop the daemon with a signal it handles: `cmd_run` calls
 
 ```
 src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
-                   .python-version, README.md, LICENSE, config.example.toml
+                   .python-version, README.md, LICENSE, config.example.toml,
+                   profiles/example.toml (the only profile that ships)
 src/glasslinkxp/
   main.py       CLI: run, gui, list-windows, manage-windows, calibrate,
-                     dump-cells, dump-colors, bench, screen-template, tune,
-                     synth, migrate-config
+                     dump-cells, dump-colors, bench, screen-template,
+                     profiles, tune, synth, migrate-config
   capture.py    Windows Graphics Capture, plus a PNG backend for offline work
   windowmgr.py  opens/sizes/places the PFD and MFD pop-outs; the Windows calls
                 are injectable, so the policy is tested without Windows
@@ -73,7 +74,13 @@ src/glasslinkxp/
   color.py      border-ring sampling, HSV background classification
   pipeline.py   DisplayPipeline.process(): one frame -> 12 CellResults
   publish.py    WebSocket / REST / console publishers
-  screens.py    softkey page definitions (screens.toml)
+  screens.py    softkey page definitions (screens.toml), and the one parser
+                of the [[screen]] format that profiles reuse
+  profiles.py   per-aircraft profile files and which one an aircraft selects
+                (acf beats icao, a tie selects nothing, no match = default)
+  aircraft.py   reads the loaded aircraft over the web API (acf_ICAO, and the
+                plugin's glasslinkxp/aircraft/acf) and swaps every pipeline
+                onto its profile's pages, resetting the change gate
   config.py     frozen dataclasses + TOML loader (reading only; the GUI
                 writes with tomli-w)
   version.py    reads the VERSION file the release build stamps; logged on the
@@ -250,6 +257,16 @@ wrong label and blaming the polarity in the debug line for a cell whose
 polarity was fine. Both stages default the same way: ambiguous means the
 common case, which is black. Do not put the centre test back.
 
+**Softkey pages belong to an aircraft, and swapping them resets the gate.**
+`ocr.screens_file` is only the *default* profile; a file in `profiles/` naming
+the loaded aircraft replaces its pages (`aircraft.py`, `profiles.py`). Page
+lookup "corrects" a shaky cell to its page's label, so the wrong aircraft's
+page turns a right reading wrong -- the SR22's ENGINE over the Phenom's
+SYSTEM is the report that made this. Any code that changes which pages a
+pipeline uses must go through `DisplayPipeline.use_screens`, which drops the
+change-gating cache: the cache holds post-lookup results, so the old
+aircraft's corrections would otherwise survive until a softkey was pressed.
+
 **A label missing from `labels.txt` costs more than a wrong reading.** It is
 reported raw, which is usually right, so it looks harmless -- but it can never
 score an exact match, so it never stops the ladder early and walks every
@@ -325,6 +342,8 @@ None of these couplings is visible to the type checker:
 | a tab class name, or the setup steps | `test_gui_wizard.py` -- every step in `gui/wizard.py` names its tab by class name, and the test resolves each through `tabs.tab_index` |
 | a flag `tools/make_zip.py` takes, or how the version is stamped | `test_release.py` -- the workflow's own `python tools/make_zip.py ...` line is parsed by `build_parser()`, and the manifest and the lock are checked to agree about the version |
 | the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
+| the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
+| which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
 
 Fix the GUI in the same commit; do not weaken the test. A GUI that has drifted
@@ -385,6 +404,7 @@ commit, not afterwards.
 | what has been tested on real hardware | the *Verified offline* / *Not verified here* sections of `docs/DEVELOPER.md` |
 | how a release is built, versioned or published | the *Releasing* section of `docs/DEVELOPER.md`, and the short version in `README.md` |
 | what every command prints before it starts | the *Reading the debug output* section of `docs/PIPELINE.md` |
+| the aircraft profile format or its matching rules | the `profiles.py` docstring, `src/profiles/example.toml` (users copy it), the *Per-aircraft profiles* section of `docs/PIPELINE.md`, and `README.md`'s *A profile for your aircraft* |
 | what either installer asks the user, or installs for them | `README.md`'s install steps, and the script's own comment-based help (`.DESCRIPTION`) |
 
 **The Mermaid diagrams in `docs/` must be re-rendered to confirm they still

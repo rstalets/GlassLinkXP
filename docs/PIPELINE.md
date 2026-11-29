@@ -17,6 +17,7 @@ flowchart TD
     CANCAP -->|no| FAIL([Exit 2, saying why])
     CANCAP -->|yes| NOSRC["Every display starts out waiting<br/>nothing needs to be open yet"]
     CFG --> RDR["Build the OCR reader<br/>persistent Tesseract API, labels.txt, screens.toml"]
+    CFG --> PROF["List the aircraft profiles<br/>pipelines start on the default pages"]
     CFG --> PUB[Build the publisher]
 
     PUB --> RESOLVE{"Resolve dataref names to ids<br/>GET /api/v1/datarefs"}
@@ -29,10 +30,12 @@ flowchart TD
     EAGER --> READY
     NOSRC --> READY
     RDR --> READY
+    PROF --> READY
 
     READY --> LOOP{{"Every 1 / loop_hz seconds"}}
     LOOP --> POLL["Bring each display's state up to date:<br/>drop a capture whose window closed,<br/>look for X-Plane and waiting windows when due<br/>see Waiting for X-Plane below"]
-    POLL --> GRAB[Grab a frame per capturing display]
+    POLL --> ACFT["Read the aircraft when due, every 5 s while X-Plane is up;<br/>a different aircraft swaps every display's pages<br/>see Per-aircraft profiles below"]
+    ACFT --> GRAB[Grab a frame per capturing display]
     GRAB --> GOT{"Did a frame arrive?"}
     GOT -->|yes| PROC["Process the frame<br/>see below"]
     GOT -->|"no, for over 3 s"| STARVED["Warn once: the window has to<br/>exist and be rendering"]
@@ -74,7 +77,7 @@ flowchart TD
     DROP --> DUE{"Any display waiting,<br/>and a look due?<br/>every 2 s"}
     DUE -->|no| OUT([Carry on with the displays that have a capture])
     DUE -->|yes| XP{"X-Plane on the desktop?<br/>an X-System window, or a pop-out title"}
-    XP -->|no| NOXP["waiting for X-Plane, once<br/>and if a sim was there, the publisher<br/>forgets that session's dataref ids"]
+    XP -->|no| NOXP["waiting for X-Plane, once<br/>and if a sim was there, the publisher<br/>forgets that session's dataref ids,<br/>and the pages go back to the default"]
     NOXP --> OUT
     XP -->|yes| FOUND["X-Plane found, once per session"]
     FOUND --> MDUE{"window_management on,<br/>and a pass due?"}
@@ -140,6 +143,103 @@ the loop, and end the run with their own message.
 **`--image` and `--once` do not wait.** A PNG has no window to wait for, and a
 single pass that waited would not be a single pass; both open everything up
 front and fail as they always have if something is missing.
+
+## Per-aircraft profiles
+
+Page lookup (the end of *One frame*, below) corrects a cell OCR was unsure
+about to what its page says belongs there. That is only right for the aircraft
+the page was written in. The SR22's MFD has ENGINE on softkey 1; the
+Phenom 300's has SYSTEM there, on a page whose other keys read the same -- so
+a page written for the SR22 identifies the Phenom's page confidently and
+"corrects" SYSTEM to ENGINE. A page is a fact about one aircraft, not about
+the G1000.
+
+So pages can live in an aircraft **profile**: one TOML file per aircraft in
+`app.profiles_dir` (`profiles/` beside config.toml), holding an `[aircraft]`
+table saying which aircraft it is for and `[[screen]]` blocks in exactly the
+`screens.toml` format -- the same parser reads both. `src/profiles/example.toml`
+is the commented reference; `profiles.py` has the rules, each with a test.
+
+```mermaid
+flowchart TD
+    DUE([Every cycle, after the capture states]) --> UP{"X-Plane up, per the monitor,<br/>and a read due?"}
+    UP -->|no| SKIP([Carry on, pages unchanged])
+    UP -->|yes| READ["GET acf_ICAO and glasslinkxp/aircraft/acf<br/>REST, 0.5 s timeout"]
+    READ -->|"no answer"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60"]
+    BACK --> SKIP
+    READ -->|answered| SAME{"The same aircraft<br/>as last time?"}
+    SAME -->|yes| SKIP
+    SAME -->|no| LOAD["Re-read the profiles folder<br/>and the default pages"]
+    LOAD --> RANK{"Which enabled profiles match?<br/>acf substring outranks icao exact"}
+    RANK -->|"one, at the best rank"| PAGES["Its pages, replacing the default,<br/>or added to it with include_default_screens"]
+    RANK -->|"none, or no identity"| DEF["The default pages<br/>ocr.screens_file"]
+    RANK -->|"two at the best rank"| TIE["The default pages,<br/>and a warning naming both"]
+    PAGES --> SWAP["Every pipeline takes the new pages<br/>and drops its change-gating cache"]
+    DEF --> SWAP
+    TIE --> SWAP
+    SWAP --> LINE(["One line: aircraft E55P (Phenom300.acf): profile 'phenom300'"])
+    LOST([X-Plane gone]) --> FORGET["The reader forgets that session's ids;<br/>back to the default pages"]
+```
+
+### Why it is shaped like this
+
+**The default is what there was.** `ocr.screens_file` is the default profile,
+and every way of not having a profile -- no folder, an aircraft nobody wrote
+one for, X-Plane not running, an identity that cannot be read -- ends there.
+An install with no profiles behaves exactly as one from before they existed.
+
+**A profile's pages replace the default, not join it.** The request was for
+the default to apply when no profile is found, and the failure being fixed is
+the default's pages applying where they are wrong: kept alongside, the SR22's
+`mfd-main` would still be there to tie with -- or, worse, to win against --
+the Phenom's. `include_default_screens = true` opts back in for a profile that
+only adds a page or two, and then the profile's page wins a name clash.
+
+**The .acf file name outranks the ICAO code.** `acf_ICAO` is set by the
+aircraft's author and is shared by every variant of a type -- every SR22 says
+SR22 -- while the file name is what tells a G1000 variant from a steam-gauge
+one. So a profile matching by file name beats one matching by ICAO code, and a
+generic per-type profile can sit beside a specific one. No standard dataref
+carries the file name, so the plugin publishes it (`glasslinkxp/aircraft/acf`,
+read lazily from `xp.getNthAircraftModel(0)`); with an older plugin it is not
+there and matching is by ICAO code alone, said once as a warning.
+
+**Two matches at one rank match nothing.** The same rule as
+`ScreenLibrary.identify`, for the same reason: guessing between two aircraft's
+pages is how one aircraft's pages get applied to another, which is the bug
+this exists to fix. The warning names both files.
+
+**The gate's cache goes with the old pages.** The change gate serves an
+unchanged cell from cache, and that cache holds the result from *after* page
+lookup -- so a strip read under the SR22's pages would go on publishing the
+SR22's correction for as long as its pixels did not move, and a frame where
+nothing moved skips page lookup altogether. `DisplayPipeline.use_screens`
+therefore resets the gate as it takes the pages, and `tests/test_aircraft.py`
+shows both halves on a synthetic frame: SYSTEM with the reset, ENGINE without
+it. It costs one full read of each strip per aircraft change.
+
+**Re-read on a change, not watched.** The folder and the default pages are
+read again whenever the aircraft changes -- a handful of small files, once per
+aircraft load -- so an edited profile takes effect the next time an aircraft
+loads, or when GlassLinkXP is restarted. Nothing watches the files: editing a
+profile mid-flight changes nothing until then. A file that does not load is
+reported, once, and skipped; the other profiles still load.
+
+**Cheap, and never in the way.** Two small GETs every five seconds while the
+sim is up, each allowed half a second at most whatever `publish.timeout`
+says, and nothing at all while the monitor says X-Plane is not there -- a
+daemon started before the sim does not knock on a port nobody is listening
+on. A read that fails keeps the pages already in use (flipping to the default
+and back would cost two cache resets and say nothing about the aircraft) and
+backs off to once a minute. Both intervals are judgement, not measurement. An
+`--image` run has no aircraft and keeps the default pages throughout.
+
+**A container, not a page list.** A profile is where anything
+aircraft-specific goes; pages are only the first thing in it. Top-level
+sections this version does not read are warned about by name rather than
+dropped silently, so a section written for a newer version -- or misspelt --
+says so. Adding one is a name in `profiles.SECTIONS` and a field on
+`profiles.Profile`.
 
 ## Managing the pop-out windows
 
@@ -393,6 +493,32 @@ without `-v`:
 
 The wording is a contract: the format strings are constants in `monitor.py`,
 and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
+
+### Which aircraft, and which pages
+
+Also at INFO, once at startup and then once per aircraft change:
+
+```
+20:26:11 INFO    glasslinkxp.aircraft: 1 aircraft profile(s) in C:\Users\me\AppData\Roaming\GlassLinkXP\profiles
+20:27:46 INFO    glasslinkxp.aircraft: aircraft SR22 (Cirrus SR22.acf): no profile matches, using the default pages
+20:52:03 INFO    glasslinkxp.aircraft: aircraft E55P (Phenom300.acf): profile 'phenom300'
+21:30:40 INFO    glasslinkxp.aircraft: aircraft unknown, using the default pages
+```
+
+| line | what it means |
+| --- | --- |
+| `N aircraft profile(s) in <folder>` | what was found at startup; disabled ones are counted separately. |
+| `aircraft <icao> (<acf>): profile '<name>'` | that profile's pages apply now. `<name>` is the file name without `.toml`. |
+| `aircraft <icao> (<acf>): no profile matches, using the default pages` | no enabled profile names this aircraft. |
+| `aircraft <icao> (<acf>): profiles '<a>', '<b>' match equally well, ...` | a WARNING: two profiles match at the same rank, so neither is used. Make one more specific. |
+| `aircraft unknown, using the default pages` | X-Plane has gone, or reported no aircraft yet. |
+| `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once. |
+| `skipping a profile that does not load: ...` | a WARNING naming the file and the problem; the other profiles still load. |
+
+`glasslinkxp profiles --icao <code> --acf <name>` prints the same line for an
+aircraft of your choosing, and `--live` for the one X-Plane has loaded. The
+format strings are constants in `aircraft.py`, and
+`gui/logparse.parse_profile_line` reads them back.
 
 ### One line per cell
 

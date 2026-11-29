@@ -49,6 +49,40 @@ class RecordingPublisher:
         self.closed = True
 
 
+class OfflineIdentity:
+    """Stands in for the aircraft-identity reader: no X-Plane to ask here.
+
+    Autouse, so that no test reaches for localhost:8086 by accident -- a live
+    `run` builds a real reader, and these tests fake the desktop, not the
+    network. A test that wants an aircraft sets ``identity``.
+    """
+
+    identity = None
+    instances: list = []
+
+    def __init__(self, config, session=None):
+        self.resets = 0
+        self.closed = False
+        OfflineIdentity.instances.append(self)
+
+    def read(self):
+        return OfflineIdentity.identity
+
+    def reset(self):
+        self.resets += 1
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def offline_identity(monkeypatch):
+    OfflineIdentity.identity = None
+    OfflineIdentity.instances = []
+    monkeypatch.setattr(main_module, "IdentityReader", OfflineIdentity)
+    return OfflineIdentity
+
+
 @pytest.fixture
 def published(monkeypatch):
     recorder = RecordingPublisher()
@@ -402,7 +436,7 @@ class _WindowedImage:
 
 
 def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
-    frames, monkeypatch, caplog, signals
+    frames, monkeypatch, caplog, signals, offline_identity, tmp_path
 ):
     """The whole lifecycle through `main`, with only the desktop faked.
 
@@ -410,7 +444,23 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
     the captured windows and publishes them; then the sim quits, the windows
     close, the daemon says it is waiting again and tells the publisher to
     forget the session -- and a signal ends it through `finally`.
+
+    The aircraft rides along: once X-Plane is found its identity is read and
+    its profile selected, and when the sim quits the tracker is told too, so
+    the next session starts on the default pages and reads the aircraft
+    afresh.
     """
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "phenom300.toml").write_text(
+        '[aircraft]\nicao = ["E55P"]\n[[screen]]\nname = "p"\ndisplay = "mfd"\n'
+        'match = { 2 = "MAP" }\nlabels = { 1 = "SYSTEM" }\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(main_module, "profiles_directory", lambda config: profiles)
+    from glasslinkxp.profiles import AircraftIdentity
+
+    offline_identity.identity = AircraftIdentity(icao="E55P", acf="Phenom300.acf")
     import signal
 
     from glasslinkxp import monitor as monitor_module
@@ -483,6 +533,82 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
     assert publisher.closed, "and the signal still went through finally"
     assert world.built and all(source.closed for source in world.built)
     assert len(world.managed) >= 1 and all("sleep" in kw for kw in world.managed)
+    profile_lines = [m for m in messages if m.startswith("aircraft ")]
+    assert profile_lines == [
+        "aircraft E55P (Phenom300.acf): profile 'phenom300'",
+        "aircraft unknown, using the default pages",
+    ]
+    assert messages.index(profile_lines[0]) > messages.index("X-Plane found"), \
+        "nothing is asked of a sim that is not there"
+    (reader,) = offline_identity.instances
+    assert reader.resets == 1, "the identity reader forgets the session with the publisher"
+    assert reader.closed
+
+
+# ---------------------------------------------------------------------------
+# profiles
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def profile_folder(tmp_path):
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "phenom300.toml").write_text(
+        '[aircraft]\nname = "Embraer Phenom 300"\nicao = ["E55P"]\nacf = ["Phenom"]\n'
+        '[[screen]]\nname = "mfd-main"\ndisplay = "mfd"\nmatch = { 2 = "MAP" }\n'
+        'labels = { 1 = "SYSTEM" }\n',
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.toml"
+    config.write_text('[app]\nprofiles_dir = "profiles"\n', encoding="utf-8")
+    return config, folder
+
+
+def test_profiles_lists_what_it_found(profile_folder, capsys):
+    config, folder = profile_folder
+    assert main(["-c", str(config), "profiles"]) == 0
+    out = capsys.readouterr().out
+    assert str(folder.resolve()) in out
+    assert "phenom300: Embraer Phenom 300" in out
+    assert "icao E55P" in out and "acf Phenom" in out and "1 page(s)" in out
+
+
+def test_profiles_says_what_an_aircraft_would_select_in_runs_own_words(profile_folder, capsys):
+    from glasslinkxp.gui.logparse import PROFILE_DEFAULT, PROFILE_SELECTED, parse_profile_line
+
+    config, _folder = profile_folder
+    assert main(["-c", str(config), "profiles", "--icao", "e55p"]) == 0
+    out = capsys.readouterr().out
+    line = next(l for l in out.splitlines() if l.startswith("aircraft "))
+    assert parse_profile_line(line).outcome == PROFILE_SELECTED
+    assert parse_profile_line(line).profile == "phenom300"
+    assert "pages: mfd-main" in out
+
+    assert main(["-c", str(config), "profiles", "--acf", "Cirrus_SR22.acf"]) == 0
+    line = next(l for l in capsys.readouterr().out.splitlines() if l.startswith("aircraft "))
+    assert parse_profile_line(line).outcome == PROFILE_DEFAULT
+
+
+def test_profiles_exits_1_when_a_file_does_not_load(profile_folder, capsys):
+    config, folder = profile_folder
+    (folder / "broken.toml").write_text("[aircraft]\n", encoding="utf-8")
+    assert main(["-c", str(config), "profiles"]) == 1
+    out = capsys.readouterr().out
+    assert "not loaded:" in out and "broken.toml" in out
+    assert "phenom300" in out, "the good one is still listed"
+
+
+def test_profiles_live_asks_x_plane(profile_folder, capsys, offline_identity):
+    from glasslinkxp.profiles import AircraftIdentity
+
+    config, _folder = profile_folder
+    assert main(["-c", str(config), "profiles", "--live"]) == 1
+    assert "did not answer" in capsys.readouterr().out
+    offline_identity.identity = AircraftIdentity(icao="E55P", acf="Phenom300.acf")
+    assert main(["-c", str(config), "profiles", "--live"]) == 0
+    assert "aircraft E55P (Phenom300.acf): profile 'phenom300'" in capsys.readouterr().out
+    assert all(reader.closed for reader in offline_identity.instances)
 
 
 def test_dump_cells_writes_the_picture_the_daemon_actually_uses(tmp_path, monkeypatch):

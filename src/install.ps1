@@ -19,10 +19,11 @@
          X-Plane does not already have it, and then the dataref plugin.
 
     Re-run it to update. It asks before replacing the installed app, keeps
-    your config.toml and labels.txt, and reconciles both with the settings and
-    vocabulary this version ships. Nothing outside %APPDATA%\GlassLinkXP is
-    touched other than the desktop shortcut and the TESSDATA_PREFIX
-    environment variable.
+    your config.toml, labels.txt and profiles folder, and reconciles the first
+    two with the settings and vocabulary this version ships. Your aircraft
+    profiles are put back exactly as they were. Nothing outside
+    %APPDATA%\GlassLinkXP is touched other than the desktop shortcut and the
+    TESSDATA_PREFIX environment variable.
 
 .PARAMETER Force
     Replace an existing install without asking first.
@@ -72,10 +73,12 @@ Write-Ok "installing from: $SourceRoot"
 #: this app last shipped, which is how the next update can tell a label you
 #: added from one it has retired. gui.json is the window's own preferences,
 #: which land in this folder on Windows because %APPDATA%\glasslinkxp and
-#: %APPDATA%\GlassLinkXP are the same directory.
+#: %APPDATA%\GlassLinkXP are the same directory. profiles is a folder: one
+#: file per aircraft, written by you, so it is kept whole -- the shipped
+#: example.toml is copied in first and your copy of the folder over it.
 $Keep = 'config.toml', 'config.toml.bak',
         'labels.txt', 'labels.txt.bak', 'labels.shipped.txt',
-        'gui.json'
+        'gui.json', 'profiles'
 $kept = $null
 
 if (Test-Path $Target) {
@@ -95,7 +98,9 @@ if (Test-Path $Target) {
     New-Item -ItemType Directory -Force -Path $kept | Out-Null
     foreach ($name in $Keep) {
         $from = Join-Path $Target $name
-        if (Test-Path $from) { Copy-Item $from (Join-Path $kept $name); Write-Ok "kept $name" }
+        # -Recurse for the profiles folder: without it Copy-Item copies a
+        # folder as an empty folder.
+        if (Test-Path $from) { Copy-Item $from (Join-Path $kept $name) -Recurse; Write-Ok "kept $name" }
     }
 
     Write-Step 'Removing the installed app'
@@ -114,7 +119,7 @@ Write-Ok 'copied'
 
 if ($kept) {
     Write-Step 'Putting your configuration back'
-    Copy-Item (Join-Path $kept '*') $Target -Force
+    Copy-Item (Join-Path $kept '*') $Target -Recurse -Force
     Remove-Item -Recurse -Force $kept -ErrorAction SilentlyContinue
     Write-Ok 'restored'
 }

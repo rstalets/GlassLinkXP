@@ -35,6 +35,8 @@ NOT_IN_THE_FORM: dict[str, str] = {
     "DisplayConfig.key": "the display's name is the TOML table name, edited with the tab itself",
     "DisplayConfig.geometry": "a subsection, shown as its own group of fields",
     "AppConfig.displays": "the list of displays, shown as one tab per display",
+    "AppConfig.config_dir": "where the config file was read from -- not a setting, and not "
+                            "read from the file",
     "AppConfig.ocr": "a subsection",
     "AppConfig.color": "a subsection",
     "AppConfig.publish": "a subsection",
@@ -104,6 +106,16 @@ APP = Group(
         Setting("change_tolerance", "int", "Change tolerance",
                 "How much a pixel has to move (0-255) to count as changed. Too low and "
                 "anti-aliasing noise re-reads every frame; too high and a real change is missed."),
+        Setting("profiles_dir", "path", "Aircraft profiles folder",
+                "The folder of aircraft profiles: one TOML file per aircraft, holding the "
+                "softkey pages that are right for that aircraft and no other. While X-Plane "
+                "is running the loaded aircraft is read every few seconds, and the profile "
+                "naming it -- by ICAO code, or by part of its .acf file name -- replaces "
+                "the default pages from the Pages file. With no profile matching, the "
+                "default pages apply exactly as before. A relative path is relative to "
+                "config.toml. Edits take effect the next time an aircraft loads. "
+                "The profiles command (glasslinkxp profiles) lists them and says which one an "
+                "aircraft would get."),
     ),
 )
 

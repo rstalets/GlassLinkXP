@@ -27,7 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .. import monitor
+from .. import aircraft, monitor
 from ..color import BACKGROUND_NAMES, BLACK
 
 #: name -> int, the reverse of color.BACKGROUND_NAMES.
@@ -450,4 +450,84 @@ def parse_capture_state(line: str) -> CaptureState | None:
         match = pattern.search(text)
         if match:
             return CaptureState(state, match.groupdict().get("display"))
+    return None
+
+
+# -- which aircraft profile is in use ----------------------------------------
+#
+# `run` logs one line each time the loaded aircraft changes, saying which
+# profile's pages now apply (aircraft.py); `profiles --icao/--acf/--live`
+# prints the same line. Built from aircraft.py's own format constants, and
+# tests/test_gui_logparse.py feeds this the lines a real ProfileTracker logs.
+
+#: What a profile line says, as ``ProfileLine.outcome`` -- the same words as
+#: ``profiles.Selection.outcome``.
+PROFILE_SELECTED = "profile"
+PROFILE_DEFAULT = "default"
+PROFILE_AMBIGUOUS = "ambiguous"
+PROFILE_UNKNOWN = "unknown"
+
+
+def _profile_pattern(message: str, *groups: str) -> re.Pattern[str]:
+    """One of aircraft.py's formats as a regex over a whole message.
+
+    The ICAO code is read up to the first `` (``; the .acf name greedily up to
+    the last ``): ``, because a file name can hold spaces and parentheses of
+    its own ("Cessna 172 (G1000).acf") and an ICAO code does not. The profile
+    key is everything between the final pair of quotes, apostrophes included.
+    """
+    body = re.escape(message)
+    for group in groups:
+        pattern = {
+            "icao": r"(?P<icao>.*?)",
+            "acf": r"(?P<acf>.*)",
+            "profile": r"(?P<profile>.*)",
+            "tied": r"(?P<tied>.*)",
+        }[group]
+        body = body.replace(re.escape("%s"), pattern, 1)
+    return re.compile(rf"(?:^|:\s){body}$")
+
+
+_PROFILE_LINES = (
+    (_profile_pattern(aircraft.AIRCRAFT_PROFILE, "icao", "acf", "profile"), PROFILE_SELECTED),
+    (_profile_pattern(aircraft.AIRCRAFT_AMBIGUOUS, "icao", "acf", "tied"), PROFILE_AMBIGUOUS),
+    (_profile_pattern(aircraft.AIRCRAFT_DEFAULT, "icao", "acf"), PROFILE_DEFAULT),
+    (_profile_pattern(aircraft.AIRCRAFT_UNKNOWN), PROFILE_UNKNOWN),
+)
+
+
+@dataclass(frozen=True)
+class ProfileLine:
+    """Which pages apply now, and for which aircraft.
+
+    ``icao`` and ``acf`` are "" where the daemon could not read them;
+    ``profile`` is the selected profile's key, or None when the default pages
+    apply.
+    """
+
+    outcome: str
+    icao: str = ""
+    acf: str = ""
+    profile: str | None = None
+
+
+def parse_profile_line(line: str) -> ProfileLine | None:
+    """The profile change one log line reports, or None if it reports none."""
+    text = line.rstrip()
+    for pattern, outcome in _PROFILE_LINES:
+        match = pattern.search(text)
+        if not match:
+            continue
+        found = match.groupdict()
+
+        def field(name: str) -> str:
+            value = found.get(name) or ""
+            return "" if value == aircraft.UNREAD else value
+
+        return ProfileLine(
+            outcome=outcome,
+            icao=field("icao"),
+            acf=field("acf"),
+            profile=found.get("profile"),
+        )
     return None

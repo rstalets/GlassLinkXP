@@ -59,7 +59,8 @@ keeps the two files that are yours:
   it tells the difference — leave it alone).
 
 The previous version of each is kept as `.bak`, and the installer prints
-exactly what it changed.
+exactly what it changed. Your **`profiles`** folder (see below) is kept too,
+exactly as it was.
 
 One consequence worth knowing: because a value you already have is never
 overwritten, a *changed* default does not reach you on update. If a release
@@ -113,6 +114,10 @@ Use it to pick the button image or background. Check the classification
 against your own display with the Colours tab (or `glasslinkxp dump-colors`)
 before relying on it.
 
+The plugin also creates one read-only dataref, `glasslinkxp/aircraft/acf`
+(the loaded aircraft's `.acf` file name), which GlassLinkXP reads to pick an
+aircraft profile. No button needs it.
+
 Softkey N maps to `sim/GPS/g1000n1_softkeyN` (pilot PFD) and
 `sim/GPS/g1000n3_softkeyN` (MFD); `g1000n2` is the copilot PFD and is not
 supported.
@@ -126,6 +131,34 @@ commented starting point if you would rather edit `config.toml` by hand.
 `labels.txt` (Vocabulary tab) is the list of labels a reading is corrected
 to. It is aircraft and G1000 version dependent -- add anything your setup
 shows that is missing; your additions survive updates.
+
+### A profile for your aircraft
+
+GlassLinkXP fills in a softkey it could not read from the *page* the other
+keys identify -- but pages differ between aircraft. The SR22's MFD has ENGINE
+on softkey 1 where the Phenom 300's has SYSTEM, so a page written for one
+"corrects" the other. An aircraft **profile** holds the pages for one
+aircraft, and while X-Plane runs GlassLinkXP reads which aircraft is loaded
+and uses its profile; with no profile matching, the default pages apply as
+before.
+
+1. Load the aircraft in X-Plane and run `.\glasslinkxp.cmd profiles --live`.
+   It prints what X-Plane calls it, e.g.
+   `aircraft E55P (Phenom300.acf): no profile matches, using the default pages`.
+2. Copy `profiles\example.toml` in your install folder to, say,
+   `profiles\phenom300.toml`, and follow the comments in it: put the ICAO
+   code (`E55P`) and/or part of the `.acf` file name (`Phenom`) in
+   `[aircraft]`, delete `enabled = false`, and replace the example page with
+   your aircraft's (`glasslinkxp screen-template --display mfd` prints one
+   from the screen).
+3. Check it with `.\glasslinkxp.cmd profiles --icao E55P`, then reload the
+   aircraft (or restart GlassLinkXP) -- profiles are re-read whenever the
+   aircraft changes. The log says `aircraft E55P (Phenom300.acf): profile
+   'phenom300'`.
+
+Matching on the `.acf` name needs the X-Plane plugin from this version; with
+an older one, profiles match on the ICAO code only and the log says so --
+re-run `scripts\install-xplane-plugin.ps1` to update it.
 
 ## Troubleshooting
 
@@ -142,6 +175,8 @@ shows that is missing; your additions survive updates.
 | `N of 48 datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, or failed to load. Check `Log.txt` and `XPPython3.log` in the X-Plane folder, or re-run `scripts\install-xplane-plugin.ps1` from your install folder. |
 | Labels are garbage or empty | Almost always geometry. Open the Calibrate tab and check the boxes, or the Cells tab to see exactly what is being read. |
 | One cell is always wrong | A missing entry in `labels.txt`, or a label the sim draws on two lines (not supported -- see known limitations). |
+| A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. `profiles --live` says which profile, if any, is in use. |
+| `profiles ... match equally well, using the default pages` | Two profiles name the same aircraft at the same strength. Make one more specific (an `acf` match beats an `icao` one) or disable one. |
 | The window says "this Python has no Tk support" | Re-run the installer; the command line still works without it. |
 
 Run any command with `-v` for debug logging (per-cell raw OCR strings,

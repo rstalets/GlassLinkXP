@@ -97,6 +97,7 @@ def document_from_config(config: AppConfig) -> dict[str, Any]:
             "loop_hz": config.loop_hz,
             "change_gating": config.change_gating,
             "change_tolerance": config.change_tolerance,
+            "profiles_dir": config.profiles_dir,
         },
         "display": {},
     }

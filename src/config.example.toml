@@ -19,6 +19,16 @@ loop_hz = 28.0
 change_gating = true
 # Per-pixel intensity difference that counts as a change (0..255).
 change_tolerance = 6
+# The folder of aircraft profiles -- one TOML file per aircraft, each holding
+# the softkey pages that are right for that aircraft. Page lookup corrects a
+# shaky cell to what its page says, and a page is aircraft-specific: the SR22's
+# MFD has ENGINE on softkey 1 where the Phenom 300's has SYSTEM. While X-Plane
+# runs, the loaded aircraft is read every few seconds and the profile naming it
+# replaces the default pages (ocr.screens_file). No match, no profiles, or no
+# X-Plane: the default pages, exactly as before. Relative to this file.
+#     glasslinkxp profiles --icao E55P     # which profile would that select?
+# See profiles/example.toml for the format.
+profiles_dir = "profiles"
 
 # --- the pop-out windows ---------------------------------------------------
 # Whether the daemon opens, sizes and places the PFD and MFD pop-outs itself.

@@ -202,6 +202,22 @@ SCREEN_TEMPLATE = CommandSpec(
     ),
 )
 
+PROFILES = CommandSpec(
+    name="profiles",
+    title="Aircraft profiles",
+    summary="List the aircraft profiles, any that did not load, and which one an aircraft "
+            "would select -- the same words `run` logs when the aircraft changes.",
+    options=(
+        Option("icao", "--icao", label="ICAO code",
+               help="The aircraft's ICAO type code, as X-Plane reports it in "
+                    "sim/aircraft/view/acf_ICAO -- E55P for a Phenom 300, SR22 for a Cirrus."),
+        Option("acf", "--acf", label=".acf file name",
+               help="The aircraft's .acf file name, e.g. Phenom300.acf."),
+        Option("live", "--live", kind="flag", label="Ask X-Plane",
+               help="Read the loaded aircraft from the running X-Plane instead."),
+    ),
+)
+
 TUNE = CommandSpec(
     name="tune",
     title="Tune sharpening",
@@ -227,7 +243,7 @@ SYNTH = CommandSpec(
 
 COMMANDS: tuple[CommandSpec, ...] = (
     RUN, LIST_WINDOWS, MANAGE_WINDOWS, CALIBRATE, DUMP_CELLS, DUMP_COLORS,
-    BENCH, SCREEN_TEMPLATE, TUNE, SYNTH,
+    BENCH, SCREEN_TEMPLATE, PROFILES, TUNE, SYNTH,
 )
 
 BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in COMMANDS}

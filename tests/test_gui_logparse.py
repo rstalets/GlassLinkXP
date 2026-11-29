@@ -469,3 +469,119 @@ def test_the_line_wgc_logs_as_it_attaches_is_not_a_state_change():
 ])
 def test_lines_that_are_not_state_changes_are_ignored(line):
     assert logparse.parse_capture_state(line) is None
+
+
+# ---------------------------------------------------------------------------
+# which aircraft profile applies (aircraft.py)
+# ---------------------------------------------------------------------------
+
+
+def _profile_log_lines(tmp_path, identities, profile_keys=("phenom300",)):
+    """The lines a real ProfileTracker logs, laid out with main's real format.
+
+    Each identity in turn is what the reader returns; ``None`` stands for
+    X-Plane going away. Every profile in ``profile_keys`` matches E55P, so
+    two keys make an ambiguous pair.
+    """
+    import logging
+
+    from glasslinkxp.aircraft import ProfileTracker
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
+
+    folder = tmp_path / "profiles"
+    folder.mkdir(exist_ok=True)
+    for key in profile_keys:
+        (folder / f"{key}.toml").write_text(
+            '[aircraft]\nicao = ["E55P"]\nacf = ["Phenom"]\n', encoding="utf-8")
+
+    class Reader:
+        identity = None
+
+        def read(self):
+            return self.identity
+
+        def reset(self):
+            pass
+
+    class Pipeline:
+        def use_screens(self, library):
+            pass
+
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    reader = Reader()
+    now = [0.0]
+    tracker = ProfileTracker([Pipeline()], None, folder, reader=reader, clock=lambda: now[0])
+    handler = Keep(level=logging.INFO)
+    logger = logging.getLogger("glasslinkxp.aircraft")
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        for identity in identities:
+            now[0] += 1000.0
+            if identity is None:
+                tracker.forget()
+            else:
+                reader.identity = identity
+                tracker.poll()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    return [formatter.format(r) for r in records if r.name == "glasslinkxp.aircraft"]
+
+
+def test_every_profile_line_the_tracker_logs_is_read_back(tmp_path):
+    from glasslinkxp.profiles import AircraftIdentity as A
+
+    P = logparse.ProfileLine
+    lines = _profile_log_lines(tmp_path, [
+        A("E55P", "Phenom300.acf"),
+        A("SR22", "Cirrus SR22 (G1000).acf"),     # spaces and parentheses in the name
+        A("E55P", ""),                             # an old plugin: no file name
+        None,                                      # X-Plane quits
+        A("", ""),                                 # a sim that reports nothing yet
+    ])
+    assert [logparse.parse_profile_line(line) for line in lines] == [
+        P(logparse.PROFILE_SELECTED, "E55P", "Phenom300.acf", "phenom300"),
+        P(logparse.PROFILE_DEFAULT, "SR22", "Cirrus SR22 (G1000).acf"),
+        P(logparse.PROFILE_SELECTED, "E55P", "", "phenom300"),
+        P(logparse.PROFILE_UNKNOWN),
+    ]  # the last identity is no change from "unknown", so it logs nothing
+
+
+def test_a_profile_key_with_an_apostrophe_survives(tmp_path):
+    """Quoted by hand, not with repr, which would switch to double quotes."""
+    from glasslinkxp.profiles import AircraftIdentity as A
+
+    (line,) = _profile_log_lines(tmp_path, [A("E55P", "Phenom300.acf")],
+                                 profile_keys=("bob's phenom",))
+    assert logparse.parse_profile_line(line).profile == "bob's phenom"
+
+
+def test_an_ambiguous_pair_is_read_back_as_the_default_pages(tmp_path):
+    from glasslinkxp.profiles import AircraftIdentity as A
+
+    (line,) = _profile_log_lines(tmp_path, [A("E55P", "Phenom300.acf")],
+                                 profile_keys=("phenom-a", "phenom-b"))
+    assert "WARNING" in line
+    parsed = logparse.parse_profile_line(line)
+    assert parsed.outcome == logparse.PROFILE_AMBIGUOUS
+    assert parsed.profile is None and parsed.icao == "E55P"
+
+
+@pytest.mark.parametrize("line", [
+    PREFIX + "[pfd] 1:INSET     | 2:-",
+    PREFIX + "X-Plane found",
+    PREFIX + "3 aircraft profile(s) in C:/profiles",
+    PREFIX + "skipping a profile that does not load: aircraft.toml: bad",
+    "",
+])
+def test_lines_that_are_not_profile_changes_are_ignored(line):
+    assert logparse.parse_profile_line(line) is None

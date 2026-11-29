@@ -234,3 +234,9 @@ tessdata/
 # came out of a zip; a dev checkout that somehow acquires one must not commit
 # it.
 src/glasslinkxp/VERSION
+
+# Aircraft profiles made by running the app here are this machine's aircraft,
+# not the project's. Only the shipped example is tracked (and only it is
+# zipped -- see tools/make_zip.py).
+src/profiles/*
+!src/profiles/example.toml

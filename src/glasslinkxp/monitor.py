@@ -142,6 +142,17 @@ class CaptureMonitor:
     def capturing(self, key: str) -> bool:
         return key in self._sources
 
+    @property
+    def xplane_up(self) -> bool:
+        """Whether the last look found X-Plane on the desktop.
+
+        True from the start for a run handed its sources up front, and stays
+        True while every display is capturing (no look is made then -- a live
+        capture is evidence enough). What else runs against the sim, reading
+        the aircraft identity for one, asks this rather than looking itself.
+        """
+        return self._xplane is True
+
     # -- the step the run loop takes every cycle ----------------------------
 
     def poll(self) -> dict[str, FrameSource]:
