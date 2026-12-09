@@ -1,107 +1,121 @@
-"""The setup wizard's steps and its "does this look finished?" checks.
+"""The Setup page's checks: X-Plane, the pop-outs, the strip, the Stream Deck.
 
-No Tk here: the point of keeping the step list out of the widget is that all
-of this is decidable without a display. The bar that draws it is covered in
+No Tk here: the point of keeping the rules out of the widget is that all of
+this is decidable without a display. The page that draws them is covered in
 tests/test_gui_app.py.
 """
 
-from glasslinkxp.config import StripGeometry
-from glasslinkxp.gui import configio, wizard
+from glasslinkxp.gui import logparse, wizard
+
+TITLES = {"pfd": "pilot-1000", "mfd": "center-1000"}
+VOCABULARY = frozenset({"INSET", "PFD", "OBS", "CDI", "DME", "XPDR", "IDENT", "ENGINE",
+                        "MAP", "DCLTR-1"})
 
 
-def test_every_step_points_at_a_tab_that_exists():
-    """A step names its tab by class name, so a renamed tab fails here.
+def _states(facts):
+    return {check.key: check.state for check in wizard.checks(facts)}
 
-    The same check the old walkthrough had: it is the only thing standing
-    between reordering the tab strip and a wizard that sends people to the
-    wrong place.
-    """
+
+def _detail(facts, key):
+    return {check.key: check.detail for check in wizard.checks(facts)}[key]
+
+
+def _capturing(**extra):
+    return wizard.Facts(
+        running=True, xplane=logparse.XPLANE_FOUND, titles=TITLES,
+        windows={"pfd": logparse.CAPTURING, "mfd": logparse.CAPTURING}, **extra)
+
+
+def test_every_fix_points_at_a_tab_that_exists():
+    """A check names the page that fixes it by class name, so a renamed tab
+    fails here rather than sending somebody to the wrong page."""
     from glasslinkxp.gui import tabs
 
-    for step in wizard.STEPS:
-        assert 0 <= tabs.tab_index(step.tab) < len(tabs.TAB_CLASSES), step.key
+    for key, name in wizard.FIX_TAB.items():
+        assert 0 <= tabs.tab_index(name) < len(tabs.TAB_CLASSES), key
 
 
-def test_every_step_says_what_to_do():
-    for step in wizard.STEPS:
-        assert step.title and step.instruction, step.key
-    assert len({step.key for step in wizard.STEPS}) == len(wizard.STEPS)
+def test_the_checks_come_in_order_and_each_has_a_title():
+    keys = [check.key for check in wizard.checks(wizard.Facts())]
+    assert keys == [wizard.XPLANE, wizard.WINDOWS, wizard.STRIP, wizard.STREAM_DECK]
+    assert all(check.title for check in wizard.checks(wizard.Facts()))
 
 
-def test_a_stored_step_number_is_always_usable():
-    """It comes out of a preferences file a user can edit or corrupt."""
-    assert wizard.clamp(-5) == 0
-    assert wizard.clamp(0) == 0
-    assert wizard.clamp(99) == len(wizard.STEPS) - 1
-    assert wizard.step(99) is wizard.STEPS[-1]
-    assert wizard.is_last(99) is True
-    assert wizard.is_last(0) is False
+def test_nothing_is_judged_while_the_daemon_is_not_running():
+    assert set(_states(wizard.Facts()).values()) == {wizard.IDLE}
 
 
-def test_the_trail_marks_what_is_done_current_and_still_to_do():
-    assert wizard.trail(0)[0] == "current"
-    assert set(wizard.trail(0)[1:]) == {"todo"}
-    trail = wizard.trail(2)
-    assert trail[:2] == ("done", "done")
-    assert trail[2] == "current"
-    assert set(trail[3:]) == {"todo"}
+def test_waiting_for_x_plane_waits_and_does_not_blame_the_windows():
+    facts = wizard.Facts(running=True, xplane=logparse.XPLANE_WAITING, titles=TITLES)
+    states = _states(facts)
+    assert states[wizard.XPLANE] == wizard.WAITING
+    assert states[wizard.WINDOWS] == wizard.IDLE
+    assert "pilot-1000" in _detail(facts, wizard.WINDOWS)
 
 
-# -- the checks -------------------------------------------------------------
+def test_every_window_capturing_is_done_and_named_by_its_title():
+    facts = _capturing(aircraft="SR22")
+    assert _states(facts)[wizard.WINDOWS] == wizard.DONE
+    assert _detail(facts, wizard.WINDOWS) == "pilot-1000 · center-1000"
+    assert "SR22" in _detail(facts, wizard.XPLANE)
 
 
-def test_a_display_with_no_window_chosen_is_reported():
-    document = configio.default_document()
-    document["display"]["pfd"]["window_title"] = ""
-    reason = wizard.windows_chosen(document)
-    assert "pfd" in reason
-    assert "mfd" not in reason
+def test_a_window_that_is_not_there_is_a_problem_named_by_its_title():
+    facts = wizard.Facts(running=True, xplane=logparse.XPLANE_FOUND, titles=TITLES,
+                         windows={"pfd": logparse.CAPTURING,
+                                  "mfd": logparse.WINDOW_MISSING})
+    assert _states(facts)[wizard.WINDOWS] == wizard.PROBLEM
+    assert "center-1000" in _detail(facts, wizard.WINDOWS)
+    assert "pilot-1000" not in _detail(facts, wizard.WINDOWS)
 
 
-def test_a_disabled_display_is_not_asked_for_a_window():
-    document = configio.default_document()
-    document["display"]["mfd"]["window_title"] = ""
-    document["display"]["mfd"]["enabled"] = False
-    assert wizard.windows_chosen(document) == ""
+def test_a_window_not_reported_yet_is_still_opening():
+    facts = wizard.Facts(running=True, xplane=logparse.XPLANE_FOUND, titles=TITLES,
+                         windows={"pfd": logparse.CAPTURING})
+    assert _states(facts)[wizard.WINDOWS] == wizard.WAITING
 
 
-def test_untouched_geometry_reads_as_not_calibrated():
-    """The default is a guess at where the strip is, not a calibration."""
-    assert "pfd" in wizard.calibrated(configio.default_document())
+def test_known_labels_mean_the_strip_is_in_the_right_place():
+    facts = _capturing(rows={"pfd": ("INSET", "", "PFD", "OBS"), "mfd": ("ENGINE", "MAP")},
+                       vocabulary=VOCABULARY)
+    assert _states(facts)[wizard.STRIP] == wizard.DONE
+    assert _detail(facts, wizard.STRIP) == "5 labels read"
 
 
-def test_a_moved_strip_reads_as_calibrated():
-    document = configio.default_document()
-    for key in ("pfd", "mfd"):
-        document["display"][key]["geometry"] = dict(
-            StripGeometry(x=0.031, y=0.902, w=0.938, h=0.062).as_dict()
-        )
-    assert wizard.calibrated(document) == ""
+def test_a_strip_that_reads_nothing_is_a_problem():
+    """The bezel has no glyphs: a misplaced strip reads every cell blank."""
+    facts = _capturing(rows={"pfd": ("",) * 12, "mfd": ("",) * 12}, vocabulary=VOCABULARY)
+    assert _states(facts)[wizard.STRIP] == wizard.PROBLEM
+    assert "24 cells" in _detail(facts, wizard.STRIP)
 
 
-def test_only_the_displays_still_at_the_default_are_named():
-    document = configio.default_document()
-    document["display"]["pfd"]["geometry"]["y"] = 0.902
-    reason = wizard.calibrated(document)
-    assert "mfd" in reason
-    assert "pfd" not in reason
+def test_labels_the_vocabulary_does_not_know_are_a_problem_and_are_named():
+    facts = _capturing(rows={"pfd": ("INSET", "lN5ET", "0B5")}, vocabulary=VOCABULARY)
+    assert _states(facts)[wizard.STRIP] == wizard.PROBLEM
+    detail = _detail(facts, wizard.STRIP)
+    assert detail.startswith("2 of 3")
+    assert "lN5ET" in detail and "0B5" in detail
 
 
-def test_the_checks_survive_a_document_that_is_not_shaped_like_one():
-    """The raw-TOML editor can put anything in here, and a wizard that raised
-    would take the window down at the worst possible moment."""
-    for document in ({}, {"display": "nonsense"}, {"display": {"pfd": 3}}):
-        assert wizard.windows_chosen(document) == ""
-        assert wizard.calibrated(document) == ""
+def test_the_vocabulary_is_matched_without_regard_to_case():
+    assert wizard.reading({"pfd": ("dcltr-1",)}, VOCABULARY).unknown == ()
 
 
-def test_the_nav_com_step_is_optional_and_asks_nothing():
-    """Not drawing the boxes is a finished answer for anyone who does not want
-    the radio datarefs, so there is nothing for a check to ask about."""
-    keys = [step.key for step in wizard.STEPS]
-    radios = wizard.STEPS[keys.index("radios")]
-    assert radios.check is None
-    assert radios.tab == "RadiosTab"
-    assert "Optional" in radios.title
-    # After Cells, whose instruction sends people Back to the strip.
-    assert keys.index("cells") + 1 == keys.index("radios")
+def test_an_unreadable_vocabulary_does_not_turn_the_strip_red():
+    """labels.txt failing to load is reported where it is edited."""
+    facts = _capturing(rows={"pfd": ("ANYTHING",)}, vocabulary=frozenset())
+    assert _states(facts)[wizard.STRIP] == wizard.DONE
+
+
+def test_saved_frames_need_no_x_plane_and_no_windows():
+    facts = wizard.Facts(running=True, offline=True, titles=TITLES,
+                         rows={"pfd": ("INSET",)}, vocabulary=VOCABULARY)
+    states = _states(facts)
+    assert states[wizard.XPLANE] == wizard.DONE
+    assert states[wizard.WINDOWS] == wizard.DONE
+    assert states[wizard.STRIP] == wizard.DONE
+
+
+def test_the_stream_deck_is_ready_once_labels_are_being_read():
+    assert _states(_capturing())[wizard.STREAM_DECK] == wizard.IDLE
+    assert _states(_capturing(rows={"pfd": ("INSET",)}))[wizard.STREAM_DECK] == wizard.DONE

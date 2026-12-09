@@ -45,9 +45,9 @@ def nav_com(tmp_path, monkeypatch):
     except tk.TclError as exc:  # pragma: no cover - depends on the machine
         pytest.skip(f"no display available for Tk ({exc})")
     root.geometry("1100x800+0+0")
-    app = build(root, config)
-    tab = root.nametowidget(app.notebook.tabs()[tabs.tab_index("RadiosTab")])
-    app.notebook.select(tabs.tab_index("RadiosTab"))
+    app = build(root, config, monitor=False)
+    tab = tabs.tab_widget(app, "RadiosTab")
+    app.select_tab(tabs.tab_index("RadiosTab"))
     tab.display.set("pfd")
     tab.refresh()
     root.update()
@@ -215,7 +215,7 @@ def test_the_running_daemons_rows_are_shown_beside_the_verdict(nav_com):
     from glasslinkxp.gui.runner import Line
 
     app, tab, _frame = nav_com
-    run = app.root.nametowidget(app.notebook.tabs()[tabs.tab_index("RunTab")])
+    run = tabs.tab_widget(app, "RunTab")
     run._set_running(True)
     run.on_event(Line("12:00:01 INFO    glasslinkxp.radios: radio com: 2 (pfd)"))
     assert "COM 2 (pfd)" in tab.live.cget("text")

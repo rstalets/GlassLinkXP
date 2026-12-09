@@ -27,8 +27,9 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     main.py       CLI: run | gui [--tray] | list-windows | manage-windows | calibrate
                        | dump-cells | dump-colors | dump-radios | bench
                        | screen-template | profiles | tune | synth | migrate-config
-    gui/          the window: one tab per command, over the same CLI, plus the
-                  setup wizard bar (wizard.py), and the tray icon, start at
+    gui/          the window: tabs over the same CLI, in a menu of sections,
+                  dark-themed (theme.py), the Setup checks (wizard.py), and
+                  the tray icon, start at
                   login and one-window-per-session (tray.py, autostart.py,
                   instance.py), what the running daemon has said (status.py),
                   and aircraft profiles edited keeping their comments
@@ -668,6 +669,15 @@ says:
   the output of the command it reads, the settings form is checked against
   the config dataclasses field by field, and the calibration editor's boxes
   are compared with the rectangles `strip.py` crops.
+* **The dark window** (menu, pages, Setup checks, auto-start) was built and
+  screenshotted under Xvfb with the distro's Python 3.12 and Tk 8.6, running
+  a real daemon on the synthetic frames: the window opened on Setup on a first
+  run, wrote `config.toml`, started the daemon without a button, and Setup's
+  four checks went green from the daemon's own lines (*17 labels read*).
+  uv's own Python here ships a Tk 9 built without Xft, which under Xvfb sees
+  only the X core fonts and renders everything in a fixed face -- a property
+  of this container, not of the window, so screenshots were taken with the
+  distro's Tk. sv-ttk 2.6.1 loads under both.
 
 ## Verified on Windows against a live X-Plane
 
@@ -855,9 +865,14 @@ live X-Plane* above for the ones since run:
   against a stubbed `XPPython3` module; `registerDataAccessor` argument names
   and the `Type_Data` read/write callback contract have not been validated
   against a real XPPython3 runtime.
-* **Real G1000 geometry, fonts and colours.** All accuracy numbers above come
-  from synthetic frames rendered with Liberation Sans, not from X-Plane
-  screenshots.
+* **Real G1000 fonts and colours.** All accuracy numbers above come from
+  synthetic frames rendered with Liberation Sans, not from X-Plane
+  screenshots. The *geometry* is the exception: the built-in strip position
+  (x 0.1413053, y 0.8712807, w 0.7195503, h 0.0243881, pads 0.05/0.04), the
+  window titles `pilot-1000` / `center-1000` and the SR22 profile's NAV/COM
+  boxes were read off a live display at 1280x960 by the user and are what
+  ships; this container only checked that the synthetic frames, now drawn at
+  1280x960 with that geometry, still read.
 * **`install.ps1` / `install.cmd`, and `src/scripts/install-xplane-plugin.ps1`,
   on Windows.** Both scripts now parse clean and the plugin script has been
   *run*, but under PowerShell 7 on Linux (see *Verified offline*), which is
@@ -878,8 +893,12 @@ live X-Plane* above for the ones since run:
   are about PilotsDeck's own read path, which nothing here can run. What *is*
   checked offline is that 16 is wide enough: `tests/test_plugin.py` walks every
   label in `labels.txt` through `encode_field` at the plugin's `FIELD_WIDTH`.
-* **The GUI on Windows.** It is plain Tk and was exercised under Xvfb on
-  Linux, but nothing here has opened it on Windows. `pythonw.exe` launching
+* **The GUI on Windows.** It is Tk with the sv-ttk dark theme and was
+  exercised under Xvfb on Linux, but nothing here has opened it on Windows --
+  so neither the theme under the installer's Tk 9 on Windows, nor the font
+  choices (`theme.apply` prefers Segoe UI, Cascadia Mono or Consolas, and
+  Segoe UI Symbol for the menu's icons), nor how the menu's icon glyphs
+  render there, has been seen. `pythonw.exe` launching
   it without a console, and `os.startfile` behind the "Open folder" buttons,
   have never run. Neither has Stop there -- see the next item.
 * **Stop on Windows.** Stop closes the daemon's stdin pipe first and sends
@@ -904,7 +923,7 @@ live X-Plane* above for the ones since run:
     window and a right click shows the menu, that the menu rebuilt from the
     Tk thread (`Icon.menu = ...`, which creates an HMENU on that thread while
     pystray's thread shows it) behaves, that the tooltip and colour follow the
-    Run tab, and that the balloon notifications show. pystray's own source
+    Monitor tab, and that the balloon notifications show. pystray's own source
     says its icon is re-added when Explorer restarts (`WM_TASKBARCREATED`) and
     that `Shell_NotifyIcon` failures are silent -- read, not run. So is
     the reason `PystrayBackend` treats `Icon.run` returning without `stop()`

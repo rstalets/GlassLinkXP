@@ -1,201 +1,184 @@
-"""The setup wizard: what the steps are, and where the user is in them.
+"""The Setup page's checks: is each part of the chain working, right now?
 
-No Tk in here. The band that draws this is :class:`widgets.WizardBar`, and the
-one instance of it belongs to ``app.py`` -- so the step list, its order, and
-the "does this look finished?" checks are all testable without a display.
+No Tk in here. The page that draws this is ``tabs.SetupTab``; everything it
+decides -- which step is done, which is waiting, which needs the user -- is
+decided here, from facts the window already has, and tested without a display
+(``tests/test_gui_wizard.py``).
 
-The wizard is a *bar*, not a tab, and that is the whole design. A tab full of
-"go there" buttons sends somebody off to do a step and then has nothing more
-to say: they finish, and the way back is to remember which tab they came from
-and which of the steps they had done. The bar stays on screen while they work
-in whichever tab the step needs, so the answer to "where was I?" is always
-in front of them.
+Setup used to be a bar of seven steps the user walked through by pressing
+Next, with a check behind some of them asking "does this look finished?" of
+the *configuration*. Two things made that the wrong shape once the defaults
+were measured (the strip position, the pop-out titles) rather than guessed:
 
-One step is optional and says so in its title: the NAV/COM boxes. It has no
-check at all, because "not drawn" is a perfectly finished answer for somebody
-who does not want the radio datarefs -- a question there would only ever be a
-nag. It comes after the Cells step rather than straight after the strip,
-whose Back button the Cells step's instruction relies on.
+* Nothing needs doing for most people, so a walkthrough is all Next.
+* What matters is whether it *works*, and the window can see that: the daemon
+  runs whenever the window is open, and says in its log whether X-Plane is
+  there, which windows it is capturing and what it read off them.
 
-A check answers "does this look finished?" and never blocks: a "no" becomes a
-question. Two of the steps are the user looking at a picture and deciding
-it is right, which nothing here can see, and the two checks that do exist can
-be fooled by a config that was hand-edited or that happens to match a default.
-A check that cannot tell a finished step from an unusual one, but refuses
-anyway, only teaches people to click past it -- the same reason the
-calibration editor asks before saving a geometry that looks clipped.
+So each step here is a live reading of the running daemon, and the only step
+that asks anything of the user is the last one -- wiring the Stream Deck,
+which nothing here can see.
+
+Reading the strip is judged against the label vocabulary, and on purpose not
+against a threshold: a strip in the wrong place reads *nothing* (the bezel has
+no glyphs) or reads garbage, and both are visible without choosing a number.
+A blank cell is a correct reading of a blank softkey, so blanks are neither
+good nor bad -- but a frame where every cell of every display is blank is the
+signature of a misplaced strip, and that is what the problem state means.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Iterable, Mapping
 
-from ..config import StripGeometry
+from . import logparse
+
+#: Check states.
+DONE = "done"
+WAITING = "waiting"
+PROBLEM = "problem"
+#: The daemon is not running, so there is nothing to read.
+IDLE = "idle"
+
+#: The steps, in order. Keys are what tests and the page refer to them by.
+XPLANE = "xplane"
+WINDOWS = "windows"
+STRIP = "strip"
+STREAM_DECK = "streamdeck"
+
+TITLES = {
+    XPLANE: "X-Plane",
+    WINDOWS: "Pop-out windows",
+    STRIP: "Softkey strip",
+    STREAM_DECK: "Stream Deck buttons",
+}
+
+#: Which page fixes each step, by tab class name -- resolved through
+#: ``tabs.tab_index`` so a renamed tab fails a test, not a user.
+FIX_TAB = {
+    WINDOWS: "WindowsTab",
+    STRIP: "CalibrateTab",
+}
 
 
 @dataclass(frozen=True)
-class Step:
-    """One step of the walkthrough."""
-
+class Check:
     key: str
-    title: str
-    instruction: str
-    #: The tab this step is done in, by class name -- resolved through
-    #: ``tabs.tab_index`` for the same reason the rest of the GUI does, so
-    #: reordering the tab strip cannot leave a step pointing at the wrong one.
-    tab: str
-    #: Returns "" when the step looks finished, else why it does not. None for
-    #: a step whose completion is somebody looking at a picture and deciding
-    #: it is right, which is not visible from the configuration.
-    check: Callable[[Mapping[str, Any]], str] | None = None
+    state: str
+    detail: str
+
+    @property
+    def title(self) -> str:
+        return TITLES[self.key]
 
 
-# ---------------------------------------------------------------------------
-# checks
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Facts:
+    """What the window knows, gathered for :func:`checks`.
 
-
-def _displays(document: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
-    """The display tables, skipping anything that is not one.
-
-    Defensive because this reads a document the raw-TOML editor can put
-    anything into, and a wizard that raises on a malformed config would take
-    the window down at exactly the moment somebody is least equipped to
-    diagnose it.
+    Built from ``status.DaemonStatus`` by the page; a plain record here so the
+    rules are tested against the cases rather than against a fake daemon.
     """
-    displays = document.get("display")
-    if not isinstance(displays, Mapping):
-        return {}
-    return {
-        key: entry for key, entry in displays.items()
-        if isinstance(entry, Mapping) and entry.get("enabled", True)
-    }
+
+    running: bool = False
+    #: The daemon reads saved PNGs (``--image``), not live windows.
+    offline: bool = False
+    #: "" / logparse.XPLANE_WAITING / logparse.XPLANE_FOUND
+    xplane: str = ""
+    #: display key -> logparse capture state
+    windows: Mapping[str, str] = field(default_factory=dict)
+    #: display key -> the window title configured for it
+    titles: Mapping[str, str] = field(default_factory=dict)
+    #: display key -> the last row of labels read off it
+    rows: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    #: The known labels; empty when labels.txt could not be read.
+    vocabulary: frozenset[str] = frozenset()
+    aircraft: str = ""
 
 
-def windows_chosen(document: Mapping[str, Any]) -> str:
-    """Every enabled display names a window to capture."""
-    missing = sorted(
-        key for key, entry in _displays(document).items()
-        if not str(entry.get("window_title") or "").strip()
-    )
-    if missing:
-        return f"no window has been chosen for {', '.join(missing)}"
-    return ""
+@dataclass(frozen=True)
+class Reading:
+    """What the last rows say about the strip position."""
+
+    cells: int
+    labels: int
+    unknown: tuple[str, ...]
 
 
-def calibrated(document: Mapping[str, Any]) -> str:
-    """The strip position has been moved off the built-in default.
+def reading(rows: Mapping[str, Iterable[str]], vocabulary: frozenset[str]) -> Reading:
+    """Count the labels in ``rows`` and those not in ``vocabulary``.
 
-    A heuristic, and deliberately a weak one: the default is a starting guess
-    at where the strip sits, so a geometry still exactly equal to it means
-    nobody has drawn a box -- the odds of dragging one out to four identical
-    fractions are nil. It can still be wrong in the harmless direction, asking
-    an unnecessary question of somebody who calibrated in a previous session
-    and got the default back, which is why it asks rather than refuses.
+    With no vocabulary every label counts as known: an unreadable labels.txt
+    is reported where it is edited, and must not turn this step red.
     """
-    default = StripGeometry().as_dict()
-    untouched = sorted(
-        key for key, entry in _displays(document).items()
-        if {**default, **(entry.get("geometry") if isinstance(entry.get("geometry"), Mapping)
-                          else {})} == default
+    cells = labels = 0
+    unknown: list[str] = []
+    folded = {label.casefold() for label in vocabulary}
+    for row in rows.values():
+        for text in row:
+            cells += 1
+            text = text.strip()
+            if not text:
+                continue
+            labels += 1
+            if folded and text.casefold() not in folded:
+                unknown.append(text)
+    return Reading(cells, labels, tuple(unknown))
+
+
+def checks(facts: Facts) -> tuple[Check, ...]:
+    return (
+        _xplane(facts),
+        _windows(facts),
+        _strip(facts),
+        Check(STREAM_DECK, DONE if facts.rows else IDLE, "PilotsDeck addresses"),
     )
-    if untouched:
-        return (
-            f"the strip position for {', '.join(untouched)} is still the built-in "
-            "default, so it looks like nothing has been calibrated yet"
-        )
-    return ""
 
 
-# ---------------------------------------------------------------------------
-# the steps
-# ---------------------------------------------------------------------------
+def _xplane(facts: Facts) -> Check:
+    if not facts.running:
+        return Check(XPLANE, IDLE, "Not running")
+    if facts.offline:
+        return Check(XPLANE, DONE, "Reading saved frames")
+    if facts.xplane == logparse.XPLANE_WAITING:
+        return Check(XPLANE, WAITING, "Waiting for X-Plane")
+    if facts.xplane == logparse.XPLANE_FOUND or facts.windows:
+        return Check(XPLANE, DONE, " · ".join(p for p in ("Connected", facts.aircraft) if p))
+    return Check(XPLANE, WAITING, "Connecting")
 
 
-STEPS: tuple[Step, ...] = (
-    Step(
-        "preflight",
-        "Start X-Plane, with the aircraft on the ground",
-        "X-Plane has to be running, with your aircraft on the ground and the G1000 "
-        "switched on. Press Next when it is: that creates your configuration file "
-        "and moves on to finding the windows.",
-        "StartTab",
-    ),
-    Step(
-        "windows",
-        "Find the PFD and MFD windows",
-        "Press \"Set up pop-outs\" to open them, then pick each one in the list and "
-        "press Apply -- once as pfd, once as mfd.",
-        "WindowsTab",
-        windows_chosen,
-    ),
-    Step(
-        "calibrate",
-        "Draw a box around the softkey strip",
-        "Press \"Take a picture\", drag a box roughly around the strip, then work "
-        "through the three steps on the right and press Save. This is the step that "
-        "decides whether anything reads correctly.",
-        "CalibrateTab",
-        calibrated,
-    ),
-    Step(
-        "cells",
-        "Check what is actually being read",
-        "Press \"Read the cells\". Each one should be black text on a white "
-        "background. If a cell is clipped, press Back and fix the box; if it looks "
-        "right but reads wrong, type what it should say and run the tuner.",
-        "CellsTab",
-    ),
-    Step(
-        "radios",
-        "Optional: mark the NAV and COM boxes",
-        "Only if a Stream Deck button should show which NAV/COM row is selected. "
-        "Pick a display, drag a box over the standby frequencies of both rows, press "
-        "Check, then Save -- to the default, or to one aircraft's profile. Not using "
-        "it? Press Next.",
-        "RadiosTab",
-    ),
-    Step(
-        "watch",
-        "Watch the labels, without touching X-Plane",
-        "Set Publish to 'console' and press Start. The board fills in with what is "
-        "being read; press Stop once you have seen it. Nothing is sent to the sim "
-        "in this mode.",
-        "RunTab",
-    ),
-    Step(
-        "publish",
-        "Send the labels to X-Plane",
-        "Set Publish to 'websocket' and press Start. Your Stream Deck buttons can "
-        "now read glasslinkxp/softkey/pfd/1:s16. Press Finish when they do.",
-        "RunTab",
-    ),
-)
+def _windows(facts: Facts) -> Check:
+    if not facts.running:
+        return Check(WINDOWS, IDLE, "Not running")
+    names = " · ".join(facts.titles.get(key) or key for key in facts.titles)
+    if facts.offline:
+        return Check(WINDOWS, DONE, "Saved frames")
+    if facts.xplane == logparse.XPLANE_WAITING:
+        return Check(WINDOWS, IDLE, names)
+    missing = [key for key in facts.titles if facts.windows.get(key) != logparse.CAPTURING]
+    if not missing:
+        return Check(WINDOWS, DONE, names)
+    lost = [key for key in missing if facts.windows.get(key) in
+            (logparse.WINDOW_LOST, logparse.WINDOW_MISSING)]
+    if lost:
+        return Check(WINDOWS, PROBLEM,
+                     "Not found: " + ", ".join(facts.titles.get(k) or k for k in lost))
+    return Check(WINDOWS, WAITING, "Opening " + ", ".join(facts.titles.get(k) or k
+                                                         for k in missing))
 
 
-# ---------------------------------------------------------------------------
-# where in them
-# ---------------------------------------------------------------------------
-
-
-def clamp(index: int) -> int:
-    """A usable step number, whatever was stored in the preferences."""
-    return max(0, min(int(index), len(STEPS) - 1))
-
-
-def step(index: int) -> Step:
-    return STEPS[clamp(index)]
-
-
-def is_last(index: int) -> bool:
-    return clamp(index) == len(STEPS) - 1
-
-
-def trail(index: int) -> tuple[str, ...]:
-    """One of "done" / "current" / "todo" per step, for the progress strip."""
-    current = clamp(index)
-    return tuple(
-        "done" if i < current else "current" if i == current else "todo"
-        for i in range(len(STEPS))
-    )
+def _strip(facts: Facts) -> Check:
+    if not facts.running:
+        return Check(STRIP, IDLE, "Not running")
+    if not facts.rows:
+        return Check(STRIP, WAITING, "Waiting for a frame")
+    read = reading(facts.rows, facts.vocabulary)
+    if read.labels == 0:
+        return Check(STRIP, PROBLEM, f"No labels in {read.cells} cells")
+    if read.unknown:
+        shown = ", ".join(read.unknown[:3]) + ("…" if len(read.unknown) > 3 else "")
+        return Check(STRIP, PROBLEM, f"{len(read.unknown)} of {read.labels} not recognised: "
+                                     f"{shown}")
+    noun = "label" if read.labels == 1 else "labels"
+    return Check(STRIP, DONE, f"{read.labels} {noun} read")

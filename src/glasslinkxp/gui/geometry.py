@@ -256,9 +256,19 @@ def handle_at(
     rect: tuple[float, float, float, float],
     tolerance: float = 7.0,
 ) -> str | None:
-    """Which handle the pointer is on, if any. ``rect`` is (x0, y0, x1, y1)."""
+    """Which handle the pointer is on, if any. ``rect`` is (x0, y0, x1, y1).
+
+    Inside the box the reach shrinks to a third of its smaller side, so the
+    middle third is always "move". Without that, a thin box -- and the real
+    strip is one: 23 of 960 rows, about ten pixels on screen -- has a centre
+    within reach of both its top and bottom handles, and dragging it resized
+    it instead of sliding it. Outside the box the full reach stands, which is
+    how a thin box's edges are still grabbed.
+    """
     x0, y0, x1, y1 = rect
     points = handle_points(x0, y0, x1 - x0, y1 - y0)
+    if x0 < canvas_x < x1 and y0 < canvas_y < y1:
+        tolerance = min(tolerance, min(x1 - x0, y1 - y0) / 3.0)
     best, best_distance = None, tolerance
     for name, (px, py) in points.items():
         distance = max(abs(px - canvas_x), abs(py - canvas_y))

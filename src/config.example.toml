@@ -103,37 +103,43 @@ size = [1280, 960]
 # Run `python -m glasslinkxp.main list-windows` on the X-Plane machine to
 # see the real titles, then paste a distinctive part of them here.
 #
+# The titles below are the ones X-Plane 12.4 gives the G1000 pop-outs it
+# opens; window management (above) opens them for you.
+#
 # geometry is expressed as FRACTIONS of the window's client area so it
-# survives a resize. Get a starting point from:
+# survives a resize. The numbers below were measured on live 1280x960 pop-outs
+# (the window_management size), identical on the PFD and MFD: 181 px from the
+# left, 836 px down, 921 x 23 px. If your labels do not read, check them with
 #   python -m glasslinkxp.main -c config.toml calibrate
-# then check calibration/<key>_overlay.png and nudge the numbers.
+# and look at calibration/<key>_overlay.png -- or use the window's Strip
+# position page.
 
 [display.pfd]
-window_title = "G1000 PFD"
+window_title = "pilot-1000"
 enabled = true
 # dataref_prefix = "glasslinkxp/softkey/pfd"   # defaults to glasslinkxp/softkey/<key>
 
 [display.pfd.geometry]
-x = 0.050      # left edge of the softkey strip
-y = 0.915      # top edge
-w = 0.900      # width
-h = 0.055      # height
+x = 0.1413053  # left edge of the softkey strip
+y = 0.8712807  # top edge
+w = 0.7195503  # width
+h = 0.0243881  # height
 cells = 12
-cell_pad_x = 0.10   # fraction of a cell trimmed off each side
-cell_pad_y = 0.12   # fraction of the strip height trimmed top and bottom
+cell_pad_x = 0.05   # fraction of a cell trimmed off each side
+cell_pad_y = 0.04   # fraction of the strip height trimmed top and bottom
 
 [display.mfd]
-window_title = "G1000 MFD"
+window_title = "center-1000"
 enabled = true
 
 [display.mfd.geometry]
-x = 0.050
-y = 0.915
-w = 0.900
-h = 0.055
+x = 0.1413053
+y = 0.8712807
+w = 0.7195503
+h = 0.0243881
 cells = 12
-cell_pad_x = 0.10
-cell_pad_y = 0.12
+cell_pad_x = 0.05
+cell_pad_y = 0.04
 
 # --- NAV / COM tuning box ---------------------------------------------------
 # Which row of the NAV and COM frequency boxes the tuning box is on -- the row

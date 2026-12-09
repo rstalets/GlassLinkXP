@@ -25,7 +25,7 @@ def test_stopped_says_so():
 
 
 def test_running_with_nothing_more_to_say_reads_as_monitoring():
-    # The Run tab's own line is "Running"; "monitoring" is what the menu calls it.
+    # The Monitor tab's own line is "Running"; "monitoring" is what the menu calls it.
     state = tray.TrayState(running=True, detail="Running")
     assert tray.tooltip(state) == "GlassLinkXP: monitoring"
     assert state.level == "running"
@@ -159,45 +159,37 @@ def test_closing_hides_only_with_the_preference_and_a_working_icon(close_to_tray
 
 
 def test_a_background_launch_hides_and_monitors():
-    plan = tray.launch_plan(background=True, start_on_open=False, first_run=False,
-                            tray_available=True)
+    plan = tray.launch_plan(background=True, tray_available=True)
     assert plan == tray.LaunchPlan(show_window=False, start_monitoring=True, reason="")
 
 
 def test_a_background_launch_with_no_tray_shows_the_window_and_still_monitors():
-    plan = tray.launch_plan(background=True, start_on_open=False, first_run=False,
-                            tray_available=False)
+    plan = tray.launch_plan(background=True, tray_available=False)
     assert plan.show_window and plan.start_monitoring
     assert "not available" in plan.reason
 
 
-def test_nothing_set_up_means_the_window_and_no_daemon():
-    for background in (False, True):
-        plan = tray.launch_plan(background=background, start_on_open=True, first_run=True,
-                                tray_available=True)
-        assert plan.show_window and not plan.start_monitoring
-        assert plan.reason
+def test_an_ordinary_launch_shows_the_window_and_monitors():
+    """There is no Start button: the daemon runs whenever the window does."""
+    assert tray.launch_plan(background=False, tray_available=True) == \
+        tray.LaunchPlan(True, True, "")
+    assert tray.launch_plan(background=False, tray_available=False) == \
+        tray.LaunchPlan(True, True, "")
 
 
 def test_an_unreadable_config_means_the_window_and_no_daemon():
-    """The Run tab would validate the built-in defaults standing in for the
-    file and start a daemon that refuses the file itself."""
-    plan = tray.launch_plan(background=True, start_on_open=False, first_run=False,
-                            tray_available=True, config_problem="not UTF-8")
+    """The Monitor tab would validate the built-in defaults standing in for
+    the file and start a daemon that refuses the file itself."""
+    for background in (False, True):
+        plan = tray.launch_plan(background=background, tray_available=True,
+                                config_problem="not UTF-8")
+        assert plan.show_window and not plan.start_monitoring
+        assert "not UTF-8" in plan.reason
+
+
+def test_a_window_built_for_a_test_does_not_monitor():
+    plan = tray.launch_plan(background=False, tray_available=True, monitor=False)
     assert plan.show_window and not plan.start_monitoring
-    assert "not UTF-8" in plan.reason
-
-
-def test_an_ordinary_launch_starts_monitoring_only_if_asked():
-    common = dict(background=False, first_run=False, tray_available=True)
-    assert tray.launch_plan(start_on_open=False, **common) == tray.LaunchPlan(True, False, "")
-    assert tray.launch_plan(start_on_open=True, **common) == tray.LaunchPlan(True, True, "")
-
-
-def test_an_ordinary_launch_with_nothing_asked_has_nothing_to_say():
-    plan = tray.launch_plan(background=False, start_on_open=False, first_run=True,
-                            tray_available=False)
-    assert plan.reason == ""
 
 
 # -- loading the backend -------------------------------------------------------

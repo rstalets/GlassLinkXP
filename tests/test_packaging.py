@@ -185,17 +185,29 @@ def test_the_example_profile_loads_and_can_never_apply():
     assert select([enabled], AircraftIdentity(icao=example.icao[0])).profile is enabled
 
 
-def test_the_shipped_sr22_profile_loads_applies_and_draws_no_boxes():
+def test_the_shipped_sr22_profile_loads_applies_and_carries_its_measured_boxes():
     """A shipped aircraft profile is live in every install, so it must load,
-    select the aircraft it was recorded on, keep the transponder keypad the
-    default pages give every other aircraft, and carry no [radios]: a NAV/COM
-    rectangle is a guess about somebody else's pop-out."""
+    select the aircraft it was recorded on, and keep the transponder keypad the
+    default pages give every other aircraft.
+
+    Its [radios] are a measurement, not a guess: drawn on live captures of
+    1280x960 pop-outs, which is the size window management sets by default.
+    So they must be the SR22's layout (COM on the PFD, NAV on the MFD), and
+    the shipped window size must still be the size they were measured at --
+    change that default and these rectangles fall off the standby column."""
+    from glasslinkxp.config import DEFAULT_WINDOW_SIZE
     from glasslinkxp.profiles import AircraftIdentity, load_profile, select
     from glasslinkxp.screens import load_screens
 
     sr22 = load_profile(SHIPPED / "profiles" / "sr22.toml")
     assert sr22.enabled
-    assert sr22.radios is None, "a shipped profile must not draw NAV/COM boxes"
+    assert DEFAULT_WINDOW_SIZE == (1280, 960)
+    boxes = {(r.display, r.box): r for r in sr22.radios or ()}
+    assert set(boxes) == {("pfd", "com"), ("mfd", "nav")}
+    com, nav = boxes["pfd", "com"], boxes["mfd", "nav"]
+    # The pixel rectangles they were measured as, at 1280x960.
+    assert (round(com.x * 1280), round(com.y * 960)) == (998, 75)
+    assert (round(nav.x * 1280), round(nav.y * 960)) == (217, 83)
     names = {screen.name for screen in sr22.screens}
     for default in load_screens(SHIPPED / "glasslinkxp" / "screens.toml"):
         assert default.name in names, f"the SR22 profile drops default page {default.name!r}"

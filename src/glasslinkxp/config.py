@@ -40,16 +40,24 @@ class StripGeometry:
     """Softkey strip position as *fractions* of the captured client area.
 
     Fractions rather than pixels so the calibration survives a window resize.
+
+    The defaults are a calibration, not a placeholder: measured on live X-Plane
+    12.4 G1000 pop-outs at the 1280x960 ``[window_management]`` size, identical
+    on the PFD and the MFD (181 px from the left, 836 px down, 921 x 23 px).
+    The pop-out includes the bezel, which is why the strip starts 14% in. The
+    previous defaults (x 0.05, y 0.915, w 0.9, h 0.055) were never measured on
+    X-Plane and sat on the bezel's buttons below the strip, so every install
+    had to calibrate before it read anything.
     """
 
-    x: float = 0.050
-    y: float = 0.915
-    w: float = 0.900
-    h: float = 0.055
+    x: float = 0.1413053
+    y: float = 0.8712807
+    w: float = 0.7195503
+    h: float = 0.0243881
     cells: int = 12
     #: fraction of a single cell trimmed off each side before OCR
-    cell_pad_x: float = 0.10
-    cell_pad_y: float = 0.12
+    cell_pad_x: float = 0.05
+    cell_pad_y: float = 0.04
 
     def validate(self) -> None:
         for name in ("x", "y", "w", "h", "cell_pad_x", "cell_pad_y"):
@@ -614,8 +622,11 @@ def profiles_directory(config: AppConfig) -> Path:
 
 def default_displays() -> tuple[DisplayConfig, ...]:
     return (
-        DisplayConfig(key="pfd", window_title="G1000 PFD"),
-        DisplayConfig(key="mfd", window_title="G1000 MFD"),
+        # The titles X-Plane 12.4 gives the G1000 pop-outs it opens (seen on a
+        # live install; see capture.best_window). Window management opens them,
+        # so with these the first run needs nobody to find a window.
+        DisplayConfig(key="pfd", window_title="pilot-1000"),
+        DisplayConfig(key="mfd", window_title="center-1000"),
     )
 
 

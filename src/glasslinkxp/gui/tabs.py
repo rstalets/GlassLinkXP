@@ -1,10 +1,10 @@
 """The tabs.
 
 Each tab is a thin wrapper over one CLI subcommand: it collects the arguments,
-asks the app to run it, and makes something of the output. The order they
-appear in is the order somebody setting this up for the first time needs
-them -- find the windows, calibrate, check the cells, then run -- which is
-also the order of the calibration walkthrough in README.md.
+asks the app to run it, and makes something of the output. Tabs are grouped
+into the menu's sections (``SECTIONS``); each names its own, and
+``TAB_CLASSES`` is the order they are added in -- which is also how they are
+addressed, through :func:`tab_index`.
 """
 
 from __future__ import annotations
@@ -25,8 +25,11 @@ from dataclasses import replace
 from ..color import BACKGROUND_NAMES, BLACK
 from ..config import RadioRegion, StripGeometry, region_argument
 from ..profiles import ProfileError
-from . import autostart, checks, commands, configio, geometry, profileio, schema, status, wizard
+from .. import ocr
+from . import (autostart, checks, commands, configio, geometry, profileio, schema, status,
+               theme, wizard)
 from .logparse import (
+    CAPTURING,
     classify,
     parse_calibration,
     parse_colors,
@@ -50,6 +53,7 @@ from .widgets import (
     OutputPane,
     RegionCanvas,
     ScrollableFrame,
+    Section,
     help_label,
     section_heading,
 )
@@ -71,13 +75,27 @@ def open_folder(path: Path) -> str:
     return ""
 
 
+#: The menu, in order. Each tab names its section; a section with more than
+#: one tab shows a switcher under its title.
+SECTIONS = (
+    Section("monitor", "Monitor", "⌂"),
+    Section("aircraft", "Aircraft", "✈"),
+    Section("setup", "Setup", "✓"),
+    Section("strip", "Strip position", "▤"),
+    Section("diagnostics", "Diagnostics", "∿"),
+    Section("settings", "Settings", "⚙"),
+)
+
+
 class Tab(ttk.Frame):
-    """Base class: holds the app reference and a title for the tab strip."""
+    """Base class: holds the app reference, the menu section and a title."""
 
     tab_title = "?"
+    #: The key of the ``SECTIONS`` entry this tab sits under.
+    section = ""
 
     def __init__(self, app) -> None:
-        super().__init__(app.notebook, padding=PAD)
+        super().__init__(app.pages)
         self.app = app
 
     def refresh(self) -> None:
@@ -101,151 +119,164 @@ class Tab(ttk.Frame):
             self.app.set_status(error, "error")
 
 
+def card(parent: tk.Misc, **pack) -> ttk.Frame:
+    """A raised panel, packed. The pages are built out of these."""
+    frame = ttk.Frame(parent, style="Card.TFrame", padding=(16, 12))
+    frame.pack(**({"fill": "x", "pady": (0, 10)} | pack))
+    return frame
+
+
+#: The colour each check state is drawn in, and the mark beside it.
+CHECK_LOOK = {
+    wizard.DONE: (theme.OK, "✔"),
+    wizard.WAITING: (theme.ACCENT, "○"),
+    wizard.PROBLEM: (theme.WARN, "⚠"),
+    wizard.IDLE: (theme.MUTED, "–"),
+}
+
+#: The Stream Deck addresses, as (what it is, the address, what it holds).
+#: Softkeys are Data datarefs read as strings, hence ``:s16`` -- the field
+#: width, see ``publish.field_width``; the radios are Int datarefs, so no
+#: suffix.
+STREAM_DECK_ADDRESSES = (
+    ("PFD softkey 1–12", "glasslinkxp/softkey/pfd/1:s16", "label"),
+    ("MFD softkey 1–12", "glasslinkxp/softkey/mfd/1:s16", "label"),
+    ("Softkey colour", "glasslinkxp/softkey/pfd/1/bg", "0 black, 1 white, 2 yellow, 3 red"),
+    ("COM being tuned", "glasslinkxp/radio/com", "1, 2 or 0"),
+    ("NAV being tuned", "glasslinkxp/radio/nav", "1, 2 or 0"),
+)
+
+
 # ---------------------------------------------------------------------------
-# Start here
+# Setup
 # ---------------------------------------------------------------------------
 
 
-class StartTab(Tab):
-    """What this is, and the way in to setup.
+class SetupTab(Tab):
+    """Is each link in the chain working? Read live off the running daemon.
 
-    The walkthrough itself is not here: it is the bar across the top of the
-    window (``wizard.py`` and :class:`widgets.WizardBar`). A list of steps on
-    a tab can only send somebody away to do one, which leaves them to remember
-    where they were; the bar goes with them instead. This tab is what is left
-    -- what the thing is, a way to start or resume setup, and the escape
-    hatch for trying it with no X-Plane running.
+    The decisions are in ``wizard.py``; this only draws them. Two checks have
+    a page that fixes them (``wizard.FIX_TAB``) and get a button to it; the
+    Stream Deck one cannot be seen from here, so it lists the addresses to
+    paste instead.
     """
 
-    tab_title = "Start here"
+    tab_title = "Checks"
+    section = "setup"
 
     def __init__(self, app) -> None:
         super().__init__(app)
-        scroll = ScrollableFrame(self)
-        scroll.pack(fill="both", expand=True)
-        body = scroll.body
+        self._vocabulary: frozenset[str] = frozenset()
+        self._rows: dict[str, tuple[ttk.Label, ttk.Label, ttk.Label]] = {}
 
-        section_heading(body, "GlassLinkXP: live G1000 softkey labels on a Stream Deck").pack(
-            anchor="w", pady=(0, 4)
-        )
-        help_label(
-            body,
-            "GlassLinkXP reads the softkey labels off the G1000 screen and republishes them "
-            "so a Stream Deck can show them. It has to be shown where on the screen to look, "
-            "once -- which is what setup does.",
-            width=860,
-        ).pack(anchor="w", pady=(0, 8))
-        ttk.Label(
-            body,
-            text="Before you start: X-Plane must be running, with your aircraft on the "
-                 "ground and the G1000 visible.",
-            foreground=WARN_COLOR, wraplength=860, justify="left",
-        ).pack(anchor="w", pady=(0, 12))
+        checks_card = card(self)
+        for row, key in enumerate((wizard.XPLANE, wizard.WINDOWS, wizard.STRIP)):
+            mark = ttk.Label(checks_card, text="", width=2, font=theme.HEADING_FONT)
+            mark.grid(row=row, column=0, sticky="w", pady=6)
+            ttk.Label(checks_card, text=wizard.TITLES[key], width=18,
+                      style="Heading.TLabel").grid(row=row, column=1, sticky="w")
+            detail = ttk.Label(checks_card, text="", style="Muted.TLabel")
+            detail.grid(row=row, column=2, sticky="w", padx=(8, 0))
+            fix = wizard.FIX_TAB.get(key)
+            if fix:
+                ttk.Button(checks_card, text="Change" if key == wizard.WINDOWS else "Adjust",
+                           command=lambda name=fix: self.app.select_tab(tab_index(name)),
+                           ).grid(row=row, column=3, sticky="e", padx=(8, 0))
+            self._rows[key] = (mark, detail, detail)
+        checks_card.columnconfigure(2, weight=1)
 
-        self.setup_button = ttk.Button(body, text="Start setup", command=self._start_setup)
-        self.setup_button.pack(anchor="w")
-        self.setup_note = help_label(body, "", width=860)
-        self.setup_note.pack(anchor="w", pady=(6, 0))
+        deck = card(self)
+        heading = ttk.Frame(deck)
+        heading.pack(fill="x")
+        self.deck_mark = ttk.Label(heading, text="", width=2, font=theme.HEADING_FONT)
+        self.deck_mark.pack(side="left")
+        ttk.Label(heading, text=wizard.TITLES[wizard.STREAM_DECK],
+                  style="Heading.TLabel").pack(side="left")
+        ttk.Label(deck, text="PilotsDeck: Dataref (String / Integer) · one address per "
+                             "button, numbered 1–12 left to right",
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 8))
+        table = ttk.Frame(deck)
+        table.pack(fill="x")
+        for row, (what, address, holds) in enumerate(STREAM_DECK_ADDRESSES):
+            ttk.Label(table, text=what, width=18).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Label(table, text=address, font=theme.KEY_FONT).grid(
+                row=row, column=1, sticky="w", padx=(8, 0))
+            ttk.Label(table, text=holds, style="Muted.TLabel").grid(
+                row=row, column=2, sticky="w", padx=(16, 0))
+            ttk.Button(table, text="Copy", command=lambda a=address: self.copy(a)).grid(
+                row=row, column=3, sticky="e", padx=(8, 0))
+        table.columnconfigure(2, weight=1)
 
-        ttk.Separator(body).pack(fill="x", pady=10)
-        section_heading(body, "No X-Plane to hand?").pack(anchor="w")
-        help_label(
-            body,
-            "Every tab here works from saved pictures instead of a live window. Press the "
-            "button below to write a folder of synthetic softkey frames, and the frame "
-            "source at the top of the window will be pointed at them. Nothing else changes: "
-            "the same pipeline runs, so you can see what the whole thing does before "
-            "installing anything into the simulator.",
-            width=860,
-        ).pack(anchor="w", pady=(2, 6))
-        ttk.Button(body, text="Make test frames and use them",
-                   command=self._make_frames).pack(anchor="w")
-        self.output = OutputPane(body, height=6)
-        self.output.pack(fill="both", expand=True, pady=(10, 0))
+        app.on_daemon_status(self.show)
+        app.on_config_changed(self.refresh)
 
-        app.on_wizard_changed(self.refresh_setup_button)
-        self.refresh_setup_button()
+    def refresh(self) -> None:
+        path = config_path_setting(self.app, "labels_file")
+        try:
+            labels = ocr.parse_labels(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            labels = []
+        self._vocabulary = frozenset(labels)
+        self.show()
 
-    def refresh_setup_button(self) -> None:
-        """Start / Resume / already running, in one place.
-
-        Resume names the step it would go back to: "carry on" is only
-        reassuring if it says what it is carrying on with.
-        """
-        total = len(wizard.STEPS)
-        if self.app.wizard_active:
-            self.setup_button.configure(state="disabled", text="Setup is running")
-            self.setup_note.configure(
-                text="The setup bar is at the top of the window; it follows you from tab "
-                     "to tab."
-            )
-            return
-        self.setup_button.configure(state="normal")
-        step = wizard.clamp(self.app.wizard_step)
-        if step > 0:
-            self.setup_button.configure(text=f"Resume setup (step {step + 1} of {total})")
-            self.setup_note.configure(
-                text=f"Setup was closed at step {step + 1}: {wizard.step(step).title}."
-            )
-        else:
-            self.setup_button.configure(text="Start setup")
-            self.setup_note.configure(
-                text=f"{total} steps: find the windows, line up the softkey strip, check "
-                     "what is being read, optionally mark the NAV/COM boxes, then publish "
-                     "to X-Plane."
-            )
-
-    def _start_setup(self) -> None:
-        # Resume where it was left unless it was finished (step back at 0),
-        # which is what the button already says it will do.
-        self.app.start_wizard(restart=self.app.wizard_step <= 0)
-
-    def _make_frames(self) -> None:
-        out = self.app.project_root / "frames"
-        self.app.run_task(
-            commands.SYNTH, {"out": str(out)}, self.output,
-            on_finish=lambda code, _lines: self._frames_done(code, out),
+    def facts(self) -> wizard.Facts:
+        current = self.app.daemon_status
+        titles = {}
+        for key in self.app.display_keys():
+            title = configio.get_in(self.app.document, ("display", key, "window_title"), "")
+            titles[key] = str(title or key.upper())
+        return wizard.Facts(
+            running=current.running, offline=self.app.daemon_offline,
+            xplane=current.xplane, windows=dict(current.windows), titles=titles,
+            rows=dict(current.rows), vocabulary=self._vocabulary,
+            aircraft=current.aircraft_short(),
         )
 
-    def _frames_done(self, code: int, out: Path) -> None:
-        if code != 0:
-            return
-        self.app.image_source.set(str(out))
-        self.app.set_status(
-            f"Test frames written to {out}, and the frame source now points at them. "
-            "Try the Run tab."
-        )
+    def show(self) -> None:
+        for check in wizard.checks(self.facts()):
+            colour, symbol = CHECK_LOOK[check.state]
+            if check.key == wizard.STREAM_DECK:
+                self.deck_mark.configure(text=symbol, foreground=colour)
+                continue
+            mark, detail, _ = self._rows[check.key]
+            mark.configure(text=symbol, foreground=colour)
+            detail.configure(text=check.detail,
+                             foreground=theme.WARN if check.state == wizard.PROBLEM
+                             else theme.MUTED)
+
+    def copy(self, address: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(address)
+        self.app.set_status(f"Copied {address}")
 
 
 # ---------------------------------------------------------------------------
-# Run
+# Monitor
 # ---------------------------------------------------------------------------
 
 
 class RunTab(Tab):
-    """Start and stop the daemon, and watch what it is reading."""
+    """What the daemon is doing and what it is reading, live.
 
-    tab_title = "Run"
+    There is no Start or Stop: the window starts the daemon when it opens
+    and restarts it when the configuration changes (``app.py``). The one
+    button here appears only when it is not running -- after it failed, or
+    was stopped from the tray -- because that is the only time there is
+    anything to press.
+    """
+
+    tab_title = "Monitor"
+    section = "monitor"
 
     def __init__(self, app) -> None:
         super().__init__(app)
-        # The app's own variable, not a copy: it is what gets written back to
-        # the preferences when the window closes, and two variables that could
-        # disagree about one setting would be worse than none -- the same
-        # reasoning as the two debug-output checkboxes below.
-        self.publisher = app.publisher
-        # The rate and the timings switch are the app's too, for the same
-        # reason, and because a daemon started from the tray or at login goes
-        # through this tab's start() and must use what the tab shows.
-        self.hz = app.run_hz
-        self.once = tk.BooleanVar(value=False)
-        self.timing = app.run_timing
-        self.state_text = tk.StringVar(value="Stopped")
         self._boards: dict[str, LabelBoard] = {}
-        #: The app's, not this tab's: the Aircraft and NAV/COM tabs and the
-        #: tray describe the daemon from it too. This tab feeds it, because
-        #: this tab owns the daemon's output.
+        #: The app's, not this tab's: Setup, the Aircraft and NAV/COM pages,
+        #: the header and the tray describe the daemon from it too. This tab
+        #: feeds it, because this tab owns the daemon's output.
         self.status = app.daemon_status
+        self.state_text = tk.StringVar(value="Stopped")
+        self.detail_text = tk.StringVar(value="")
         self.aircraft_text = tk.StringVar(value="-")
         self.radio_text = tk.StringVar(value="-")
         #: What this tab believes the daemon is doing. Kept rather than asking
@@ -255,169 +286,32 @@ class RunTab(Tab):
         #: the tab is about to clear.
         self._running = False
 
-        controls = ttk.Frame(self)
-        controls.pack(fill="x")
-        self.start_button = ttk.Button(controls, text="Start", width=10, command=self.start)
-        self.start_button.pack(side="left")
-        self.stop_button = ttk.Button(controls, text="Stop", width=10,
-                                      command=self.app.stop_daemon, state="disabled")
-        self.stop_button.pack(side="left", padx=(6, 16))
+        state = card(self)
+        self.state_label = ttk.Label(state, textvariable=self.state_text, style="Big.TLabel")
+        self.state_label.grid(row=0, column=0, sticky="w")
+        ttk.Label(state, textvariable=self.detail_text, style="Muted.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(2, 0))
+        self.start_button = ttk.Button(state, text="Start", style="Accent.TButton",
+                                       command=self.start)
+        state.columnconfigure(0, weight=1)
 
-        self.state_label = ttk.Label(controls, textvariable=self.state_text, width=26)
-        self.state_label.pack(side="left")
-
-        ttk.Label(controls, text="Publish to").pack(side="left", padx=(16, 4))
-        options = ("", *commands.RUN.option("publisher").choices)
-        box = ttk.Combobox(controls, textvariable=self.publisher, values=options,
-                           state="readonly", width=11)
-        box.pack(side="left")
-        ttk.Label(controls, text="Rate (Hz)").pack(side="left", padx=(12, 4))
-        ttk.Entry(controls, textvariable=self.hz, width=6).pack(side="left")
-        ttk.Checkbutton(controls, text="Single pass", variable=self.once).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(controls, text="Stage timings", variable=self.timing).pack(side="left", padx=(8, 0))
-        # Bound to the app's own verbose flag rather than a second variable of
-        # this tab's: the same setting is offered in the header for every other
-        # tab's commands, and two checkboxes that could disagree about one flag
-        # would be worse than none. Sharing the Tk variable keeps them in step
-        # without either having to know about the other.
-        ttk.Checkbutton(controls, text="Debug output", variable=self.app.verbose,
-                        command=self._verbose_changed).pack(side="left", padx=(8, 0))
-
-        # One line, where it used to be two: the row below took the other,
-        # and every line packed above the log is a line the log loses at the
-        # window's minimum size (see _build_background).
-        help_label(
-            self,
-            "Publish to: empty uses the configuration's setting; 'console' only prints the "
-            "labels, without touching X-Plane -- the safe thing to watch first.",
-            width=900,
-        ).pack(anchor="w", pady=(6, 2))
-
-        # What the daemon has said about itself beyond the labels. X-Plane and
-        # the windows are the state line beside Start; this is the aircraft
-        # and the NAV/COM rows.
-        facts = ttk.Frame(self)
-        facts.pack(fill="x", pady=(0, 6))
+        facts = card(self)
         for column, (title, variable) in enumerate((
-                ("Aircraft", self.aircraft_text), ("NAV/COM", self.radio_text))):
-            ttk.Label(facts, text=title, foreground=HELP_COLOR).grid(
-                row=0, column=2 * column, sticky="w", padx=(0 if column == 0 else 14, 4))
-            ttk.Label(facts, textvariable=variable).grid(row=0, column=2 * column + 1,
-                                                         sticky="w")
+                ("Aircraft", self.aircraft_text), ("Radios being tuned", self.radio_text))):
+            ttk.Label(facts, text=title, style="Small.TLabel").grid(
+                row=0, column=column, sticky="w", padx=(0, 32))
+            ttk.Label(facts, textvariable=variable).grid(
+                row=1, column=column, sticky="w", padx=(0, 32), pady=(2, 0))
 
         self.boards = ttk.Frame(self)
         self.boards.pack(fill="x")
 
-        self._build_background()
-
-        # Asks for fewer lines than it used to (13): it expands into whatever
-        # the window has, and a smaller request is what lets the section
-        # above fit at the window's minimum size without squeezing it out.
+        ttk.Label(self, text="Activity", style="Small.TLabel").pack(anchor="w", pady=(6, 4))
         self.output = OutputPane(self, height=6)
-        self.output.pack(fill="both", expand=True, pady=(8, 0))
+        self.output.pack(fill="both", expand=True)
 
         app.on_config_changed(self.refresh)
-        app.on_config_changed(self.refresh_autostart)
-        self.refresh_autostart()
-
-    # -- running in the background -------------------------------------------
-
-    def _build_background(self) -> None:
-        """Closing to the tray, starting on open, and starting at login.
-
-        On this tab because all three are about when the daemon runs, which
-        is what this tab is for -- and Start, which every one of them ends up
-        pressing, is the button at the top of it.
-
-        One row, plus a line of notes only when there is something to say,
-        and kept that short on purpose: it is packed before the output pane,
-        and pack gives space in packing order, so every line here is a line
-        the log loses at the window's minimum size. A first version with a
-        row per checkbox and a permanent note left the log one line tall at
-        940x640 (seen under Xvfb).
-        """
-        frame = ttk.LabelFrame(self, text="In the background", padding=(8, 0, 8, 2))
-        frame.pack(fill="x", pady=(6, 0))
-        self.close_to_tray_box = ttk.Checkbutton(
-            frame, text="Close to the tray", variable=self.app.close_to_tray,
-            command=self._background_changed)
-        self.close_to_tray_box.grid(row=0, column=0, sticky="w")
-        self.start_on_open_box = ttk.Checkbutton(
-            frame, text="Start monitoring when opened", variable=self.app.start_on_open,
-            command=self._background_changed)
-        self.start_on_open_box.grid(row=0, column=1, sticky="w", padx=(16, 0))
-        #: Not a preference: whether this is ticked is read back from the
-        #: registry every time (see autostart.py), and this variable only
-        #: mirrors it.
-        self.autostart = tk.BooleanVar(value=False)
-        self.autostart_box = ttk.Checkbutton(
-            frame, text="Start with Windows, in the tray, monitoring", variable=self.autostart,
-            command=self._autostart_toggled)
-        self.autostart_box.grid(row=0, column=2, sticky="w", padx=(16, 0))
-        self.autostart_fix = ttk.Button(frame, text="Point it at this install",
-                                        command=self._autostart_fix)
-        self.autostart_note = ttk.Label(frame, text="", foreground=HELP_COLOR,
-                                        wraplength=880, justify="left")
-        if self.app.tray is None:
-            self.close_to_tray_box.configure(state="disabled")
-
-    def _background_changed(self) -> None:
-        # Saved at once rather than on close: a window that is closed to the
-        # tray and then ended by a Windows logoff never reaches on_close.
-        self.app.save_prefs()
-
-    def autostart_command(self) -> str:
-        """What we would register for this install and the open config file."""
-        return autostart.build_command(autostart.windowless_interpreter(),
-                                       self.app.config_argument())
-
-    def autostart_status(self) -> autostart.Status:
-        return autostart.status(self.app.registry, self.autostart_command())
-
-    def refresh_autostart(self) -> None:
-        current = self.autostart_status()
-        self.autostart.set(current.enabled)
-        self.autostart_box.configure(
-            state="disabled" if current.state == autostart.UNAVAILABLE else "normal")
-        notes = []
-        if current.state in (autostart.STALE, autostart.UNAVAILABLE):
-            # ON and OFF are what the tick says; only these need words.
-            notes.append(current.describe())
-        if self.app.tray is None:
-            notes.append("The tray icon is only used on Windows, so here closing the "
-                         "window always quits.")
-        self.autostart_note.configure(
-            text=" ".join(notes),
-            foreground=WARN_COLOR if current.state == autostart.STALE else HELP_COLOR)
-        if notes:
-            self.autostart_note.grid(row=1, column=0, columnspan=4, sticky="w")
-        else:
-            self.autostart_note.grid_remove()
-        if current.state == autostart.STALE:
-            self.autostart_fix.grid(row=0, column=3, sticky="w", padx=(12, 0))
-        else:
-            self.autostart_fix.grid_remove()
-
-    def _autostart_toggled(self) -> None:
-        registry = self.app.registry
-        if registry is None:
-            self.refresh_autostart()
-            return
-        try:
-            if self.autostart.get():
-                autostart.enable(registry, self.autostart_command())
-                self.app.set_status("GlassLinkXP will start in the notification area when you "
-                                    "log in.")
-            else:
-                autostart.disable(registry)
-                self.app.set_status("GlassLinkXP will no longer start when you log in.")
-        except OSError as exc:
-            self.app.set_status(f"Could not change the startup entry: {exc}", "error")
-        self.refresh_autostart()
-
-    def _autostart_fix(self) -> None:
-        self.autostart.set(True)
-        self._autostart_toggled()
+        self._show_status()
 
     # -- boards --------------------------------------------------------------
 
@@ -437,19 +331,13 @@ class RunTab(Tab):
         self._boards = {}
         for key, cells in wanted:
             board = LabelBoard(self.boards, key, cells)
-            board.pack(fill="x", pady=(0, 6))
+            board.pack(fill="x", pady=(0, 10))
             board.set_idle("--")
             self._boards[key] = board
 
     # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
-        values = {
-            "publisher": self.publisher.get(),
-            "hz": self.hz.get().strip(),
-            "once": self.once.get(),
-            "timing": self.timing.get(),
-        }
         problem = self.app.validate_document()
         if problem:
             # The daemon would refuse this config on startup anyway; saying so
@@ -460,43 +348,29 @@ class RunTab(Tab):
             self.app.show_window()
             messagebox.showerror(
                 "GlassLinkXP",
-                f"The configuration will not load:\n\n{problem}\n\nFix it on the Settings tab.",
+                f"The configuration will not load:\n\n{problem}\n\n"
+                "Fix it under Settings › All settings.",
                 parent=self.app.root,
             )
             return
         for board in self._boards.values():
             board.set_idle("...")
-        if self.app.start_daemon(values, self.on_event):
+        if self.app.start_daemon({}, self.on_event):
             self._set_running(True)
-
-    def _verbose_changed(self) -> None:
-        """The flag is fixed in the child's argv, so it cannot change mid-run.
-
-        Saying so is the whole point of this callback: silently doing nothing
-        would look exactly like a checkbox that does not work, which is how
-        this one was reported in the first place.
-        """
-        state = "on" if self.app.verbose.get() else "off"
-        if self._running:
-            self.app.set_status(
-                f"Debug output {state} -- press Stop and then Start for it to take effect; "
-                "it is set on the command line when the daemon starts.",
-                "warning",
-            )
-        else:
-            self.app.set_status(f"Debug output {state}.")
 
     def _set_running(self, running: bool) -> None:
         """The daemon started or stopped: everything it said is forgotten.
 
-        Only on a real change, because Start sets this and the Started event
-        that follows sets it again -- and forgetting on the second would
-        throw away whatever the daemon logged in between.
+        Only on a real change, because start() sets this and the Started
+        event that follows sets it again -- and forgetting on the second
+        would throw away whatever the daemon logged in between.
         """
         changed = running != self._running or running != self.status.running
         self._running = running
-        self.start_button.configure(state="disabled" if running else "normal")
-        self.stop_button.configure(state="normal" if running else "disabled")
+        if running:
+            self.start_button.grid_remove()
+        else:
+            self.start_button.grid(row=0, column=1, rowspan=2, sticky="e")
         if changed:
             if running:
                 self.status.start()
@@ -507,7 +381,6 @@ class RunTab(Tab):
     def on_event(self, event: Event) -> None:
         if isinstance(event, Started):
             self.output.append(commands.quote_command(event.command), "command")
-            self.app.set_status("Daemon started.")
             self._set_running(True)
             return
         if isinstance(event, Failed):
@@ -515,19 +388,21 @@ class RunTab(Tab):
             self.app.set_status(event.message, "error")
             self._set_running(False)
             self.app.monitoring_ended(None, event.message)
+            self.app.daemon_finished()
             return
         if isinstance(event, Finished):
-            self.output.append(f"-- daemon stopped, exit code {event.returncode} --",
-                               "plain" if event.returncode in (0, 130) else "error")
+            ok = event.returncode in (0, 130)
+            self.output.append(f"-- stopped, exit code {event.returncode} --",
+                               "plain" if ok else "error")
             self._set_running(False)
             for board in self._boards.values():
                 board.set_idle("--")
-            self.app.set_status(
-                "Daemon stopped." if event.returncode in (0, 130)
-                else f"The daemon exited with code {event.returncode}. The output says why.",
-                "info" if event.returncode in (0, 130) else "error",
-            )
+            if not ok:
+                self.app.set_status(
+                    f"Monitoring stopped with exit code {event.returncode}. "
+                    "The activity log says why.", "error")
             self.app.monitoring_ended(event.returncode)
+            self.app.daemon_finished()
             return
         if not isinstance(event, Line):
             return
@@ -538,7 +413,7 @@ class RunTab(Tab):
             board = self._boards.get(row.display)
             if board is not None:
                 board.update_cells(row.labels, row.backgrounds)
-            if self._running and self.status.saw_frames(row.display):
+            if self._running and self.status.saw_frames(row.display, tuple(row.labels)):
                 self._show_status()
             return
         # Not while stopped: output is drained a poll behind the process, and
@@ -547,25 +422,39 @@ class RunTab(Tab):
         if self._running and self.status.feed(event.text):
             self._show_status()
 
-    #: The state label's colour for each ``status`` level.
+    #: The state line's colour for each ``status`` level.
     LEVEL_COLORS = {
-        status.STOPPED: HELP_COLOR,
-        status.WAITING: "#2f6db3",
-        status.WARNING: "#8a5300",
-        status.RUNNING: "#14670f",
+        status.STOPPED: theme.MUTED,
+        status.WAITING: theme.ACCENT,
+        status.WARNING: theme.WARN,
+        status.RUNNING: theme.OK,
     }
+
+    def _detail(self) -> str:
+        current = self.status
+        if not current.running:
+            return "Not reading the displays"
+        if self.app.daemon_offline:
+            return f"Saved frames: {self.app.image_source.get().strip()}"
+        if current.waiting_for_xplane:
+            return "Starts reading as soon as X-Plane and its pop-outs are open"
+        windows = ", ".join(f"{key.upper()} {'✔' if state == CAPTURING else '…'}"
+                            for key, state in sorted(current.windows.items()))
+        where = "Publishing to X-Plane" if self.app.publish.get() else "Not publishing"
+        return " · ".join(p for p in (where, windows) if p)
 
     def _show_status(self) -> None:
         """Show what :attr:`status` says -- here, on the icon, and to every
-        tab listening -- from the one object, so none can disagree."""
+        page listening -- from the one object, so none can disagree."""
         current = self.status
         self.state_text.set(current.state_line())
-        self.state_label.configure(foreground=self.LEVEL_COLORS.get(current.level, HELP_COLOR))
+        self.detail_text.set(self._detail())
+        self.state_label.configure(foreground=self.LEVEL_COLORS.get(current.level, theme.MUTED))
         self.aircraft_text.set(current.aircraft_text())
         self.radio_text.set(current.radio_text())
         # Back to waiting for X-Plane: the boards held the last frame of a sim
         # that has gone, which read as labels still being live. Blanked once,
-        # on the change, as Start does; the next label row refills them.
+        # on the change; the next label row refills them.
         waiting = current.waiting_for_xplane
         if waiting and not getattr(self, "_boards_waiting", False):
             for board in self._boards.values():
@@ -588,7 +477,8 @@ class RunTab(Tab):
 class WindowsTab(Tab):
     """List the open windows and put one into the config as a display."""
 
-    tab_title = "Find windows"
+    tab_title = "Windows"
+    section = "setup"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -712,7 +602,7 @@ class WindowsTab(Tab):
     def _save(self) -> str:
         if self.app.config_path is None:
             return "There is no configuration file open yet, so this is only set for now -- "\
-                   "press New... at the top to make one."
+                   "make one under Settings › General."
         try:
             backup = configio.save(self.app.config_path, self.app.document)
         except configio.ConfigIoError as exc:
@@ -722,8 +612,19 @@ class WindowsTab(Tab):
 
 
 # ---------------------------------------------------------------------------
-# Calibrate
+# Strip position
 # ---------------------------------------------------------------------------
+
+
+def same_strip(one: StripGeometry, other: StripGeometry) -> bool:
+    """Whether two geometries put the strip in the same place.
+
+    Not ``==``: the editor's numbers go through ``geometry.clamp`` and the
+    entry boxes' rounding, so a position read back from the file can differ
+    from the one written in the last few decimal places.
+    """
+    return all(abs(float(getattr(one, key)) - float(getattr(other, key))) < 1e-4
+               for key in configio.GEOMETRY_FIELDS)
 
 
 GEOMETRY_KEYS = ("x", "y", "w", "h", "cell_pad_x", "cell_pad_y")
@@ -801,7 +702,8 @@ class CalibrateTab(Tab):
     part a person can do in two seconds and an edge detector cannot.
     """
 
-    tab_title = "Calibrate"
+    tab_title = "Strip position"
+    section = "strip"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -849,6 +751,16 @@ class CalibrateTab(Tab):
         self.auto_button.pack(side="left", padx=(6, 0))
         ttk.Button(controls, text="Open folder", width=12,
                    command=self._open_folder).pack(side="right")
+        saved = ttk.Frame(self)
+        saved.pack(fill="x", pady=(8, 0))
+        #: Whether what is on screen is saved, and whether it is the built-in
+        #: position or the user's own -- in words that stay true after the
+        #: first save, which is why it is worked out rather than written.
+        self.saved_label = ttk.Label(saved, text="", style="Muted.TLabel")
+        self.saved_label.pack(side="left")
+        self.reset_button = ttk.Button(saved, text="Reset to built-in",
+                                       command=self.reset_to_builtin)
+        self.reset_button.pack(side="left", padx=(12, 0))
         self.follow_box = ttk.Checkbutton(
             controls, variable=self.follow, command=self._follow_changed, text="",
         )
@@ -1147,6 +1059,30 @@ class CalibrateTab(Tab):
             self._syncing = False
         self._show_pixels()
         self._schedule_clip_check()
+        self._show_saved_state()
+
+    def saved_state(self) -> str:
+        """"Built-in", "Custom", or "Unsaved changes" for what is on screen."""
+        display = self.source_display() if self.is_following() else self.display.get()
+        saved = configio.geometry_of(self.app.document, display)
+        if not same_strip(self._geometry, saved):
+            return "Unsaved changes"
+        return "Built-in" if same_strip(saved, StripGeometry()) else "Custom"
+
+    def _show_saved_state(self) -> None:
+        if not hasattr(self, "saved_label"):
+            return
+        state = self.saved_state()
+        self.saved_label.configure(
+            text=state if state == "Unsaved changes" else f"Saved \u00b7 {state.lower()}",
+            foreground=theme.WARN if state == "Unsaved changes" else theme.MUTED)
+        self.reset_button.configure(
+            state="disabled" if same_strip(self._geometry, StripGeometry()) else "normal")
+
+    def reset_to_builtin(self) -> None:
+        """Put the built-in position back in the editor; Save writes it."""
+        self.set_geometry(StripGeometry())
+        self.app.set_status("The built-in position is in the editor. Save to use it.")
 
     def _schedule_clip_check(self) -> None:
         """Re-check for clipping once the geometry stops moving.
@@ -1216,7 +1152,7 @@ class CalibrateTab(Tab):
         nothing in particular; the guard is what stops them stealing the arrow
         keys from an entry box on another tab.
         """
-        if self.app.notebook.select() != str(self):
+        if self.app.pages.current() is not self:
             return
         if isinstance(event.widget, (ttk.Entry, tk.Entry)):
             return
@@ -1345,8 +1281,8 @@ class CalibrateTab(Tab):
         if self.app.config_path is None:
             messagebox.showinfo(
                 "GlassLinkXP",
-                "There is no configuration file open yet. Press New... at the top of the "
-                "window to make one, then save again.",
+                "There is no configuration file open yet. Make one under Settings › General, "
+                "then save again.",
                 parent=self.app.root,
             )
             return
@@ -1360,7 +1296,7 @@ class CalibrateTab(Tab):
         self.app.set_status(
             f"Saved the strip position for {' and '.join(t.upper() for t in targets)}"
             + (f" (previous version kept as {backup.name})" if backup else "")
-            + ". Check it on the Cells tab, then restart the daemon."
+            + ". Monitoring restarted with it."
         )
 
     def _confirm_clipping(self, key: str) -> bool:
@@ -1411,7 +1347,7 @@ RADIO_BOX_LABELS = {"com": "COM", "nav": "NAV"}
 class RadiosTab(Tab):
     """Draw where the NAV and COM frequency boxes are, and see what they read.
 
-    A sibling of the Calibrate tab rather than more of it. The strip editor is
+    A sibling of the Strip position tab rather than more of it. The strip editor is
     one rectangle per display with cells, a three-step walk and a "copy the
     PFD's" link; these are up to two plain rectangles per display, and they
     belong to an *aircraft* -- the SR22 has COM on the PFD and NAV on the MFD,
@@ -1420,7 +1356,7 @@ class RadiosTab(Tab):
     own) or one aircraft's profile. Folding that choice, and ``dump-radios``'s
     verdict, into the strip's step panel would make both harder to follow.
 
-    What it shares with the Calibrate tab is the part that must not differ:
+    What it shares with the Strip position tab is the part that must not differ:
     the picture (``calibrate``'s ``<display>_raw.png``, the same folder), and
     the drawing code (``widgets.RegionCanvas`` is a ``GeometryCanvas``).
 
@@ -1430,7 +1366,8 @@ class RadiosTab(Tab):
     what the daemon will actually select.
     """
 
-    tab_title = "NAV/COM"
+    tab_title = "NAV/COM boxes"
+    section = "aircraft"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -1781,8 +1718,8 @@ class RadiosTab(Tab):
         if self.app.config_path is None:
             messagebox.showinfo(
                 "GlassLinkXP",
-                "There is no configuration file open yet. Press New... at the top of the "
-                "window to make one, then save again.",
+                "There is no configuration file open yet. Make one under Settings › General, "
+                "then save again.",
                 parent=self.app.root,
             )
             return
@@ -1796,7 +1733,7 @@ class RadiosTab(Tab):
         self.app.set_status(
             f"Saved {len(regions)} NAV/COM box(es) to {self.app.config_path.name}"
             + (f" (previous version kept as {backup.name})" if backup else "")
-            + ". Stop and Start the daemon for it to use them."
+            + ". Monitoring restarted with them."
         )
         self.check()
 
@@ -1925,7 +1862,7 @@ class RadiosTab(Tab):
             text += " The box has changed since: press Check again."
         self.verdict.configure(text=text,
                                foreground=HELP_COLOR if not fresh else
-                               ("#14670f" if dump.verdict else WARN_COLOR))
+                               (theme.OK if dump.verdict else WARN_COLOR))
 
     def _show_live(self) -> None:
         current = self.app.daemon_status
@@ -1968,6 +1905,7 @@ class CellsTab(Tab):
     """
 
     tab_title = "Cells"
+    section = "diagnostics"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -2209,8 +2147,8 @@ class CellsTab(Tab):
         if self.app.config_path is None:
             messagebox.showinfo(
                 "GlassLinkXP",
-                "There is no configuration file open yet. Press New... at the top of the "
-                "window to make one, then run tuning again.",
+                "There is no configuration file open yet. Make one under Settings › General, "
+                "then run tuning again.",
                 parent=self.app.root,
             )
             return
@@ -2224,7 +2162,7 @@ class CellsTab(Tab):
         self.app.set_status(
             "Saved the suggested OCR settings"
             + (f" (previous version kept as {backup.name})" if backup else "")
-            + ". Restart the daemon to use them."
+            + ". Monitoring restarted with them."
         )
 
 
@@ -2237,6 +2175,7 @@ class ColorsTab(Tab):
     """Measure the softkey background colours and check the thresholds."""
 
     tab_title = "Colours"
+    section = "diagnostics"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -2333,6 +2272,7 @@ class PagesTab(Tab):
     """Teach the daemon which softkey pages exist."""
 
     tab_title = "Pages"
+    section = "diagnostics"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -2456,12 +2396,13 @@ class AircraftTab(Tab):
     ``profileio``, which keeps every comment.
 
     Which profile the *running* daemon picked comes from its own log line,
-    through the app's ``daemon_status`` -- the Run tab owns that output, as it
+    through the app's ``daemon_status`` -- the Monitor tab owns that output, as it
     owns the board rows. What X-Plane has loaded right now, when nothing is
     running, comes from ``profiles --live``, spawned.
     """
 
-    tab_title = "Aircraft"
+    tab_title = "Profiles"
+    section = "aircraft"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -2513,9 +2454,9 @@ class AircraftTab(Tab):
             self.tree.heading(column, text=title, anchor="w")
             self.tree.column(column, width=width, minwidth=30, stretch=column == "acf",
                              anchor="w")
-        self.tree.tag_configure("error", foreground="#b00020")
+        self.tree.tag_configure("error", foreground=theme.ERROR)
         self.tree.tag_configure("off", foreground=HELP_COLOR)
-        self.tree.tag_configure("active", foreground="#14670f")
+        self.tree.tag_configure("active", foreground=theme.OK)
         scroll = ttk.Scrollbar(holder, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -2773,7 +2714,7 @@ class AircraftTab(Tab):
 
     def _show_check(self, result: profileio.Check) -> None:
         if not result.ok:
-            text, colour = f"Will not load: {result.error}", "#b00020"
+            text, colour = f"Will not load: {result.error}", theme.ERROR
         else:
             profile = result.profile
             pages = f"{len(profile.screens)} page(s)" + (
@@ -2783,7 +2724,7 @@ class AircraftTab(Tab):
                       else "NAV/COM: " + ", ".join(f"{r.box} on {r.display}"
                                                    for r in profile.radios))
             state = "" if profile.enabled else " Switched off."
-            text, colour = f"Loads: {profile.name}, {pages}, {radios}.{state}", "#14670f"
+            text, colour = f"Loads: {profile.name}, {pages}, {radios}.{state}", theme.OK
         if result.warnings:
             text += " Ignored: " + "; ".join(result.warnings)
             colour = WARN_COLOR if result.ok else colour
@@ -3043,6 +2984,7 @@ class VocabularyTab(Tab):
     """Edit labels.txt -- the list of labels a reading is corrected to."""
 
     tab_title = "Vocabulary"
+    section = "settings"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -3063,7 +3005,7 @@ class VocabularyTab(Tab):
             "dependent, so add anything your G1000 shows that is missing -- a label that "
             "is not in here is passed through exactly as it was read rather than being "
             "forced onto the wrong entry. One label per line; lines starting with # are "
-            "comments. Save, then restart the daemon to pick it up.",
+            "comments. Saving restarts monitoring with it.",
             width=900,
         ).pack(anchor="w", pady=(6, 8))
 
@@ -3103,9 +3045,212 @@ class VocabularyTab(Tab):
         except OSError as exc:
             self.app.set_status(f"Could not write {path}: {exc}", "error")
             return
-        self.app.set_status(
-            f"Saved {path.name}. Restart the daemon for it to take effect."
-        )
+        # The vocabulary is read when the daemon starts, like the
+        # configuration, so a saved one means starting it again.
+        if self.app.daemon.is_running:
+            self.app.restart_daemon()
+        self.app.set_status(f"Saved {path.name}.")
+
+
+# ---------------------------------------------------------------------------
+# General settings
+# ---------------------------------------------------------------------------
+
+
+class GeneralTab(Tab):
+    """The settings somebody changes: publishing, the window, the file.
+
+    Everything else is under All settings. These are here because they
+    decide what the daemon does or when it runs, and each change that does
+    restarts it -- the flags are fixed on its command line when it starts.
+    """
+
+    tab_title = "General"
+    section = "settings"
+
+    def __init__(self, app) -> None:
+        super().__init__(app)
+        self.rate = tk.StringVar(value="")
+
+        running = card(self)
+        ttk.Label(running, text="Running", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        self.publish_box = ttk.Checkbutton(
+            running, text="Publish labels to X-Plane", style="Switch.TCheckbutton",
+            variable=app.publish, command=self._restart_for_flag)
+        self.publish_box.grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Label(running, text="Off: read and show the labels, send nothing",
+                  style="Muted.TLabel").grid(row=1, column=1, sticky="w", padx=(16, 0))
+        ttk.Label(running, text="Update rate (Hz)").grid(row=2, column=0, sticky="w", pady=3)
+        rate = ttk.Frame(running)
+        rate.grid(row=2, column=1, sticky="w", padx=(16, 0))
+        ttk.Entry(rate, textvariable=self.rate, width=7).pack(side="left")
+        ttk.Button(rate, text="Save", command=self.save_rate).pack(side="left", padx=(6, 0))
+
+        background = card(self)
+        ttk.Label(background, text="In the background", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        #: Not a preference: whether this is on is read back from the
+        #: registry every time (see autostart.py), and this variable only
+        #: mirrors it.
+        self.autostart = tk.BooleanVar(value=False)
+        self.autostart_box = ttk.Checkbutton(
+            background, text="Start with Windows, in the tray", style="Switch.TCheckbutton",
+            variable=self.autostart, command=self._autostart_toggled)
+        self.autostart_box.grid(row=1, column=0, sticky="w", pady=3)
+        self.autostart_fix = ttk.Button(background, text="Point it at this install",
+                                        command=self._autostart_fix)
+        self.close_to_tray_box = ttk.Checkbutton(
+            background, text="Close to the tray", style="Switch.TCheckbutton",
+            variable=app.close_to_tray, command=self.app.save_prefs)
+        self.close_to_tray_box.grid(row=2, column=0, sticky="w", pady=3)
+        self.autostart_note = ttk.Label(background, text="", style="Muted.TLabel",
+                                        wraplength=760, justify="left")
+        if app.tray is None:
+            self.close_to_tray_box.configure(state="disabled")
+
+        files = card(self)
+        ttk.Label(files, text="Files", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        ttk.Label(files, text="Configuration").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Label(files, textvariable=app.config_display, style="Muted.TLabel").grid(
+            row=1, column=1, sticky="w", padx=(16, 0))
+        ttk.Button(files, text="Open…", command=app.choose_config).grid(
+            row=1, column=2, sticky="e", padx=(8, 0))
+        ttk.Button(files, text="New…", command=app.new_config).grid(
+            row=1, column=3, sticky="e", padx=(6, 0))
+        files.columnconfigure(1, weight=1)
+
+        developer = card(self)
+        ttk.Label(developer, text="Developer", style="Heading.TLabel").grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        ttk.Label(developer, text="Read saved frames").grid(row=1, column=0, sticky="w", pady=3)
+        self.image_entry = HintEntry(developer, hint="live capture",
+                                     textvariable=app.image_source, width=44)
+        self.image_entry.grid(row=1, column=1, sticky="we", padx=(16, 0))
+        self.image_entry.bind("<FocusOut>", lambda _e: self._image_changed(), add="+")
+        self.image_entry.bind("<Return>", lambda _e: self._image_changed(), add="+")
+        ttk.Button(developer, text="File…", command=self._choose_image_file).grid(
+            row=1, column=2, sticky="e", padx=(8, 0))
+        ttk.Button(developer, text="Folder…", command=self._choose_image_dir).grid(
+            row=1, column=3, sticky="e", padx=(6, 0))
+        ttk.Checkbutton(developer, text="Debug output", style="Switch.TCheckbutton",
+                        variable=app.verbose, command=self._restart_for_flag).grid(
+            row=2, column=0, sticky="w", pady=3)
+        developer.columnconfigure(1, weight=1)
+        self._image_running = app.image_source.get().strip()
+
+        app.on_config_changed(self.refresh)
+        app.on_config_changed(self.refresh_autostart)
+
+    def refresh(self) -> None:
+        rate = configio.get_in(self.app.document, ("app", "loop_hz"), None)
+        if rate is None:
+            from ..config import AppConfig  # noqa: PLC0415 - only needed for the default
+
+            rate = AppConfig().loop_hz
+        self.rate.set(f"{float(rate):g}")
+
+    # -- what the daemon is started with --------------------------------------
+
+    def _restart_for_flag(self) -> None:
+        """A flag on the daemon's command line changed: start it again."""
+        self.app.save_prefs()
+        if self.app.daemon.is_running:
+            self.app.restart_daemon()
+
+    def _image_changed(self) -> None:
+        current = self.app.image_source.get().strip()
+        if current == self._image_running:
+            return
+        self._image_running = current
+        self._restart_for_flag()
+
+    def _choose_image_file(self) -> None:
+        self.app.choose_image_file()
+        self._image_changed()
+
+    def _choose_image_dir(self) -> None:
+        self.app.choose_image_dir()
+        self._image_changed()
+
+    def save_rate(self) -> None:
+        try:
+            value = float(self.rate.get().strip())
+        except ValueError:
+            self.app.set_status("The update rate is a number of times a second.", "error")
+            return
+        if self.app.config_path is None:
+            self.app.set_status("There is no configuration file open to save it in.",
+                                "warning")
+            return
+        document = copy.deepcopy(self.app.document)
+        document.setdefault("app", {})["loop_hz"] = value
+        base = self.app.config_path.parent
+        try:
+            configio.validate(document, base_dir=base)
+            configio.save(self.app.config_path, document)
+        except Exception as exc:  # noqa: BLE001 - every failure is a message to show
+            self.app.set_status(f"Not saved: {exc}", "error")
+            return
+        self.app.document = document
+        self.app.notify_config_changed()
+        self.app.set_status(f"Update rate saved: {value:g} Hz.")
+
+    # -- start with Windows --------------------------------------------------
+
+    def autostart_command(self) -> str:
+        """What we would register for this install and the open config file."""
+        return autostart.build_command(autostart.windowless_interpreter(),
+                                       self.app.config_argument())
+
+    def autostart_status(self) -> autostart.Status:
+        return autostart.status(self.app.registry, self.autostart_command())
+
+    def refresh_autostart(self) -> None:
+        current = self.autostart_status()
+        self.autostart.set(current.enabled)
+        self.autostart_box.configure(
+            state="disabled" if current.state == autostart.UNAVAILABLE else "normal")
+        notes = []
+        if current.state in (autostart.STALE, autostart.UNAVAILABLE):
+            # ON and OFF are what the switch says; only these need words.
+            notes.append(current.describe())
+        if self.app.tray is None:
+            notes.append("The tray icon is only used on Windows, so here closing the "
+                         "window always quits.")
+        self.autostart_note.configure(
+            text=" ".join(notes),
+            foreground=theme.WARN if current.state == autostart.STALE else theme.MUTED)
+        if notes:
+            self.autostart_note.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        else:
+            self.autostart_note.grid_remove()
+        if current.state == autostart.STALE:
+            self.autostart_fix.grid(row=1, column=1, sticky="w", padx=(12, 0))
+        else:
+            self.autostart_fix.grid_remove()
+
+    def _autostart_toggled(self) -> None:
+        registry = self.app.registry
+        if registry is None:
+            self.refresh_autostart()
+            return
+        try:
+            if self.autostart.get():
+                autostart.enable(registry, self.autostart_command())
+                self.app.set_status("GlassLinkXP will start in the notification area when you "
+                                    "log in.")
+            else:
+                autostart.disable(registry)
+                self.app.set_status("GlassLinkXP will no longer start when you log in.")
+        except OSError as exc:
+            self.app.set_status(f"Could not change the startup entry: {exc}", "error")
+        self.refresh_autostart()
+
+    def _autostart_fix(self) -> None:
+        self.autostart.set(True)
+        self._autostart_toggled()
 
 
 # ---------------------------------------------------------------------------
@@ -3147,7 +3292,8 @@ class SettingsTab(Tab):
     appear here -- see the coverage tests in ``tests/test_gui_schema.py``.
     """
 
-    tab_title = "Settings"
+    tab_title = "All settings"
+    section = "settings"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -3348,8 +3494,8 @@ class SettingsTab(Tab):
         if self.app.config_path is None:
             messagebox.showinfo(
                 "GlassLinkXP",
-                "There is no configuration file open yet. Press New... at the top of the "
-                "window to make one, then save again.",
+                "There is no configuration file open yet. Make one under Settings › General, "
+                "then save again.",
                 parent=self.app.root,
             )
             return
@@ -3363,7 +3509,7 @@ class SettingsTab(Tab):
         self.app.set_status(
             f"Saved {self.app.config_path.name}"
             + (f" (previous version kept as {backup.name})" if backup else "")
-            + ". Restart the daemon for it to take effect."
+            + ". Monitoring restarted with it."
         )
 
     def revert(self) -> None:
@@ -3376,8 +3522,8 @@ class SettingsTab(Tab):
         if self.app.config_path is None:
             self._raw_loaded = ""
             self.raw.insert("1.0",
-                            "# No configuration file open. Press New... at the top of the "
-                            "window to make one.\n")
+                            "# No configuration file open. Make one under "
+                            "Settings › General.\n")
             return
         try:
             self._raw_loaded = self.app.config_path.read_text(encoding="utf-8-sig")
@@ -3391,8 +3537,8 @@ class SettingsTab(Tab):
     def save_raw(self) -> None:
         if self.app.config_path is None:
             messagebox.showinfo("GlassLinkXP",
-                                "Press New... at the top of the window to make a "
-                                "configuration file first.",
+                                "Make a configuration file under Settings › General "
+                                "first.",
                                 parent=self.app.root)
             return
         text = self.raw.get("1.0", "end-1c")
@@ -3405,7 +3551,7 @@ class SettingsTab(Tab):
         self.app.set_status(
             f"Saved {self.app.config_path.name}"
             + (f" (previous version kept as {backup.name})" if backup else "")
-            + ". Restart the daemon for it to take effect."
+            + ". Monitoring restarted with it."
         )
 
 
@@ -3418,6 +3564,7 @@ class ToolsTab(Tab):
     """The commands that are neither setup nor running: timing and test data."""
 
     tab_title = "Tools"
+    section = "diagnostics"
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -3478,15 +3625,15 @@ class ToolsTab(Tab):
 #: deliberately not shown here -- it stays defined and tested, just not
 #: exposed to users yet.
 TAB_CLASSES = (
-    StartTab, RunTab, WindowsTab, CalibrateTab, RadiosTab, CellsTab,
-    ColorsTab, AircraftTab, VocabularyTab, SettingsTab, ToolsTab,
+    RunTab, AircraftTab, RadiosTab, SetupTab, WindowsTab, CalibrateTab,
+    CellsTab, ColorsTab, ToolsTab, GeneralTab, SettingsTab, VocabularyTab,
 )
 
 
 def tab_index(class_name: str) -> int:
     """Where a tab sits in the strip, looked up by class name.
 
-    The cross-references between tabs -- the walkthrough's "Go there" buttons,
+    The cross-references between tabs -- the Setup page's Change and Adjust buttons,
     the Colours tab pointing at the colour settings -- go through this rather
     than through a literal, so reordering TAB_CLASSES moves them with it
     instead of quietly sending the user somewhere else.
@@ -3499,7 +3646,7 @@ def tab_index(class_name: str) -> int:
 
 def tab_widget(app, class_name: str) -> Tab:
     """The live tab of that class, for the few places one tab asks another."""
-    return app.root.nametowidget(app.notebook.tabs()[tab_index(class_name)])
+    return app.pages.tabs()[tab_index(class_name)]
 
 
 def build_tabs(app) -> list[Tab]:

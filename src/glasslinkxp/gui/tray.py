@@ -3,7 +3,7 @@ thread boundary it sits behind.
 
 No Tk in here, and no pystray at import time. The icon is a *view* of two
 things the window already knows -- whether the daemon is running, and what
-the Run tab last made of its output -- and a *remote control* for three
+the Monitor tab last made of its output -- and a *remote control* for three
 things the window already does: show itself, Start/Stop, and quit. So the
 decisions (which menu, which tooltip, which colour, whether closing hides or
 quits, what a background launch does first) are plain functions here and are
@@ -20,10 +20,10 @@ that queue on the Tk thread, exactly as it drains the children's output. The
 same queue carries the single-instance guard's "show yourself" from a second
 launch, which arrives on yet another thread.
 
-**Start and Stop are the Run tab's own.** The tray does not build an argv; it
-asks the app to press the Run tab's Start, which is the same method the
-button calls, so the tray cannot drift into starting the daemon differently
-from the button the documentation describes.
+**Start is the Monitor tab's own.** The tray does not build an argv; it asks
+the app to start through the Monitor tab's ``start()``, which is the same
+method opening the window and a restart call, so the tray cannot drift into
+starting the daemon differently from the window.
 """
 
 from __future__ import annotations
@@ -75,11 +75,11 @@ TOOLTIP_MAX = 127
 class TrayState:
     """Everything the icon shows, as one immutable snapshot."""
 
-    #: The daemon is running (as the Run tab believes it: see RunTab._running).
+    #: The daemon is running (as the Monitor tab believes it: see RunTab._running).
     running: bool = False
-    #: False when the Run tab has reported a display starved of frames.
+    #: False when the Monitor tab has reported a display starved of frames.
     healthy: bool = True
-    #: The Run tab's own state line, e.g. "No frames from mfd". Optional: an
+    #: The Monitor tab's own state line, e.g. "No frames from mfd". Optional: an
     #: empty string just means "nothing more to say than running/stopped".
     detail: str = ""
     #: The frame source is a PNG or a folder, not the live pop-outs. Worth
@@ -207,33 +207,28 @@ class LaunchPlan:
 def launch_plan(
     *,
     background: bool,
-    start_on_open: bool,
-    first_run: bool,
     tray_available: bool,
+    monitor: bool = True,
     config_problem: str = "",
 ) -> LaunchPlan:
     """Decide whether to show the window and whether to start the daemon.
 
-    ``background`` is ``gui --tray``: hidden, and monitoring. Every reason not
-    to do that ends in the window being shown, because each one is something
-    the user has to see to fix -- and a background launch that silently did
-    nothing would look, from the outside, exactly like one that worked.
+    The daemon runs whenever the window does: it waits for X-Plane on its
+    own, so there is nothing to gain from waiting for somebody to press a
+    button. ``background`` is ``gui --tray``: hidden, as well. Every reason
+    not to do that ends in the window being shown, because each one is
+    something the user has to see to fix -- and a background launch that
+    silently did nothing would look, from the outside, exactly like one that
+    worked. ``monitor`` False is for tests, which build a window and must not
+    start a real daemon from it.
     """
-    if first_run:
-        # Nothing set up yet: there is nothing to monitor *with*, and the
-        # wizard is what the window has to say.
-        return LaunchPlan(True, False, "Nothing is set up yet, so monitoring was not started."
-                          if (background or start_on_open) else "")
     if config_problem:
         return LaunchPlan(True, False, "Monitoring was not started: the configuration could "
-                          f"not be read. {config_problem}"
-                          if (background or start_on_open) else "")
+                          f"not be read. {config_problem}")
     if background and not tray_available:
-        return LaunchPlan(True, True, "The notification-area icon is not available here, so "
-                          "the window stays open while monitoring.")
-    if background:
-        return LaunchPlan(False, True, "")
-    return LaunchPlan(True, start_on_open, "")
+        return LaunchPlan(True, monitor, "The notification-area icon is not available here, "
+                          "so the window stays open while monitoring.")
+    return LaunchPlan(not background, monitor, "")
 
 
 # -- the icon picture --------------------------------------------------------

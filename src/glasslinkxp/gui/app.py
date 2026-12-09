@@ -1,14 +1,19 @@
-"""The window: shared state, the child processes, and the tab strip.
+"""The window: shared state, the child processes, and the frame around the tabs.
 
 Everything that more than one tab needs lives here -- which config file is
 open, whether we are reading a live window or a folder of PNGs, and the two
-child processes. The tabs themselves are in ``tabs.py``.
+child processes. The tabs themselves are in ``tabs.py``; the menu and the
+page they sit in are ``widgets.NavMenu`` and ``widgets.PageBook``.
 
-Two children, never one: the daemon (``run``) is long lived and the user
-starts and stops it deliberately, while every other command is a one-shot that
+Two children, never one: the daemon (``run``) is long lived and runs for as
+long as the window is open, while every other command is a one-shot that
 finishes on its own. Sharing a single slot between them would mean pressing
-"Calibrate" silently killed the running daemon, which is exactly the kind of
-surprise a GUI is supposed to remove.
+"Take a picture" silently killed the running daemon.
+
+The daemon is started when the window opens and runs until it quits: there
+is no Start button. It waits for X-Plane on its own, attaches as the pop-outs
+appear, and publishes whenever it is reading. A change to the configuration
+file restarts it, because the daemon reads the file once, when it starts.
 """
 
 from __future__ import annotations
@@ -22,10 +27,10 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from ..config import ConfigError
-from . import autostart, commands, configio, prefs, status, tray, wizard
+from . import autostart, commands, configio, prefs, status, theme, tray
 from .logparse import classify
 from .runner import CommandRunner, Event, Failed, Finished, Line, Started
-from .widgets import OutputPane, StatusBar, WizardBar, help_label
+from .widgets import NavMenu, OutputPane, PageBook, Pill, Section, StatusBar
 
 #: How often the UI drains the child processes' output. 20 Hz: fast enough
 #: that the log reads as live next to a 28 Hz daemon, slow enough that the
@@ -44,7 +49,8 @@ class GuiApp:
     def __init__(self, root: tk.Tk, config_path: str | Path | None = None, *,
                  tray_backend: tray.BackendFactory | None = None,
                  background: bool = False,
-                 registry: autostart.Registry | None = _DEFAULT) -> None:
+                 registry: autostart.Registry | None = _DEFAULT,
+                 sections: tuple[Section, ...] = ()) -> None:
         self.root = root
         self.prefs = prefs.load()
         self.project_root = prefs.project_root()
@@ -52,19 +58,12 @@ class GuiApp:
         self.config_path: Path | None = prefs.resolve_config_path(
             config_path, self.prefs.get("config_path"), self.project_root
         )
-        #: No config file found on launch -- nothing has been calibrated yet.
-        #: Read once at startup rather than kept in sync with config_path: it
-        #: describes how this session started, not whether a file happens to
-        #: be open right now, so the wizard creating one does not turn it off.
+        #: No config file found on launch: this is a first run, and the window
+        #: opens on Setup. Read once at startup -- it describes how this
+        #: session started, and the file made for it below does not undo that.
         self.first_run = self.config_path is None
-        #: Which setup step is showing, and whether the bar is up at all.
-        #: Remembered between sessions so closing the window half way through
-        #: setup is not the same as starting again.
-        self.wizard_step = wizard.clamp(self.prefs.get("wizard_step") or 0)
-        self.wizard_active = False
         self.document: dict[str, Any] = {}
         self._config_listeners: list[Callable[[], None]] = []
-        self._wizard_listeners: list[Callable[[], None]] = []
 
         # The daemon is started with `run --stop-on-eof` (commands.RUN), so its
         # stdin is a pipe this process holds: closing it is Stop, and if this
@@ -76,7 +75,7 @@ class GuiApp:
         self._task_done: Callable[[int, list[str]], None] | None = None
         self._daemon_sink: Callable[[Event], None] | None = None
         #: What the running daemon has said about itself -- X-Plane and the
-        #: windows, the aircraft profile, the NAV/COM rows. Fed by the Run tab,
+        #: windows, the aircraft profile, the NAV/COM rows. Fed by the Monitor tab,
         #: which owns the daemon's output; read by every tab that shows any of
         #: it and by the tray, so none of them parses the log a second time.
         self.daemon_status = status.DaemonStatus()
@@ -97,10 +96,12 @@ class GuiApp:
         #: reschedule -- would be a Tk call on a window that no longer exists.
         self.quitting = False
         #: Whether the running daemon was started on saved frames (``--image``)
-        #: rather than live capture, recorded when it starts. The header field
+        #: rather than live capture, recorded when it starts. The frame source
         #: can be edited while it runs, and the icon must describe the daemon
-        #: that is running, not the one the next Start would make.
+        #: that is running, not the one the next start would make.
         self.daemon_offline = False
+        #: Set by :meth:`restart_daemon`: start again once the stop finishes.
+        self._restart_pending = False
 
         #: Requests from other threads -- the tray icon's menu, and a second
         #: launch asking this window to come forward -- as action names.
@@ -115,7 +116,7 @@ class GuiApp:
         self.window_hidden = False
         #: Why the config file could not be read on the last load, or "".
         #: A background launch will not start the daemon over one, because the
-        #: Run tab would validate the built-in defaults standing in for it.
+        #: Monitor tab would validate the built-in defaults standing in for it.
         self.config_error = ""
         self.tray: tray.TrayController | None = (
             tray.TrayController(tray_backend, self.post_action) if tray_backend else None
@@ -128,36 +129,30 @@ class GuiApp:
 
         self.image_source = tk.StringVar(value=str(self.prefs.get("image_source") or ""))
         self.verbose = tk.BooleanVar(value=bool(self.prefs.get("verbose")))
-        #: Which publisher the Run tab starts the daemon with. Held here, like
-        #: the frame source and the debug flag, because it is remembered
-        #: between sessions and on_close is what writes the preferences: it was
-        #: read at startup and never written back, so the choice was forgotten
-        #: every time -- and "console" is a deliberate choice somebody makes
-        #: while they are still checking the readings.
-        self.publisher = tk.StringVar(value=str(self.prefs.get("publisher") or ""))
-        #: The Run tab's other remembered settings, here for the same reason:
-        #: a daemon started from the tray or at login is started by the Run
-        #: tab's own Start, and must see what that tab shows.
-        self.run_hz = tk.StringVar(value=str(self.prefs.get("hz") or ""))
-        self.run_timing = tk.BooleanVar(value=bool(self.prefs.get("timing")))
-        #: Background-running choices. On the app, not the Run tab that shows
-        #: them, because they are written to the preferences from more places
-        #: than on_close: the moment they change, and on hiding to the tray --
-        #: Windows ends a hidden process at logoff without asking it first.
+        #: Off: the daemon only logs what it reads (``--publisher console``)
+        #: and X-Plane is left alone. On, which is the normal case, it
+        #: publishes with whatever the configuration says.
+        self.publish = tk.BooleanVar(value=bool(self.prefs.get("publish", True)))
+        #: Written to the preferences the moment it changes, and on hiding to
+        #: the tray -- Windows ends a hidden process at logoff without asking
+        #: it first, so on_close is not a place to rely on.
         self.close_to_tray = tk.BooleanVar(value=bool(self.prefs.get("close_to_tray")))
-        self.start_on_open = tk.BooleanVar(
-            value=bool(self.prefs.get("start_monitoring_on_open")))
         self.config_display = tk.StringVar(value="")
 
-        self._build()
+        self._build(sections)
+        if self.first_run:
+            # The built-in defaults are a working calibration for the default
+            # pop-out size, so a first run needs a file to save into, not a
+            # walkthrough to make one: write it quietly, from the example.
+            self.create_config(self.project_root / "config.toml")
         self.load_config(quiet=True)
         self.root.after(POLL_MS, self._poll)
 
     # -- layout --------------------------------------------------------------
 
-    def _build(self) -> None:
+    def _build(self, sections: tuple[Section, ...]) -> None:
         self.root.title(TITLE)
-        self.root.minsize(940, 640)
+        self.root.minsize(980, 660)
         geometry = str(self.prefs.get("window") or "")
         if geometry:
             try:
@@ -166,153 +161,66 @@ class GuiApp:
                 pass
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        header = ttk.Frame(self.root, padding=(10, 8, 10, 4))
-        header.pack(fill="x")
-        header.columnconfigure(1, weight=1)
+        header = tk.Frame(self.root, background=theme.CHROME, height=48)
+        header.pack(fill="x", side="top")
+        self.menu_button = tk.Label(header, text="\u2630", font=theme.ICON_FONT,
+                                    background=theme.CHROME, foreground=theme.TEXT,
+                                    padx=14, pady=8, cursor="hand2")
+        self.menu_button.pack(side="left")
+        self.menu_button.bind("<Button-1>", lambda _e: self.toggle_menu())
+        tk.Label(header, text=TITLE, font=theme.HEADING_FONT, background=theme.CHROME,
+                 foreground=theme.TEXT).pack(side="left", padx=(2, 0))
+        self.state_pill = Pill(header)
+        self.state_pill.pack(side="right", padx=(6, 14), pady=8)
+        self.aircraft_pill = Pill(header)
+        self.aircraft_pill.pack(side="right", pady=8)
 
-        ttk.Label(header, text="Configuration").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        entry = ttk.Entry(header, textvariable=self.config_display, state="readonly")
-        entry.grid(row=0, column=1, sticky="ew")
-        buttons = ttk.Frame(header)
-        buttons.grid(row=0, column=2, sticky="e", padx=(8, 0))
-        ttk.Button(buttons, text="Open...", width=9, command=self.choose_config).pack(side="left")
-        ttk.Button(buttons, text="New...", width=9, command=self.new_config).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Reload", width=9, command=self.load_config).pack(side="left")
-
-        ttk.Label(header, text="Frame source").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        source = ttk.Frame(header)
-        source.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(8, 0))
-        source.columnconfigure(0, weight=1)
-        ttk.Entry(source, textvariable=self.image_source).grid(row=0, column=0, sticky="ew")
-        ttk.Button(source, text="PNG...", width=8,
-                   command=self.choose_image_file).grid(row=0, column=1, padx=4)
-        ttk.Button(source, text="Folder...", width=9,
-                   command=self.choose_image_dir).grid(row=0, column=2)
-        ttk.Button(source, text="Live capture", width=12,
-                   command=lambda: self.image_source.set("")).grid(row=0, column=3, padx=(4, 0))
-        help_label(
-            header,
-            "Leave the frame source empty to capture the real pop-out windows. Point it at a "
-            "PNG or a folder of PNGs to run everything from saved pictures instead -- which "
-            "is how you can try the whole thing out with no X-Plane running. The Test frames "
-            "button on the Tools tab writes a folder to use here.",
-            width=900,
-        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
-
-        ttk.Checkbutton(
-            header,
-            text="Debug output for every command (per cell: what was read, what it snapped "
-                 "to, confidence). The Run tab has its own copy of this switch.",
-            variable=self.verbose,
-        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
-
-        # Packed before the notebook, and that order is load-bearing: pack
-        # gives space to slaves in the order they were packed, so a widget
-        # packed after one with expand=True gets whatever that one left --
-        # which, for a tab that wants more height than the window has, is
-        # nothing. Claiming the status bar's strip along the bottom first
-        # guarantees it one no matter how much the notebook overflows by.
+        # Packed before the body, and that order is load-bearing: pack gives
+        # space in packing order, so the status bar must claim its strip along
+        # the bottom before a page that wants more height than the window has.
         self.status = StatusBar(self.root)
         self.status.pack(fill="x", side="bottom")
 
-        # Built here but not packed: show_wizard_step() puts it in above the
-        # notebook, which has to exist first for `before=` to name it.
-        self.wizard_bar = WizardBar(
-            self.root,
-            on_back=self.wizard_back,
-            on_next=self.wizard_next,
-            on_exit=self.close_wizard,
-        )
+        body = ttk.Frame(self.root)
+        body.pack(fill="both", expand=True)
+        self.menu = NavMenu(body, sections, on_select=self.show_section)
+        self.menu.pack(side="left", fill="y")
+        self.pages = PageBook(body, sections, on_change=self._page_changed)
+        self.pages.pack(side="left", fill="both", expand=True)
+        self.menu.set_collapsed(bool(self.prefs.get("menu_collapsed")))
+        self._show_header()
 
-        self.notebook = ttk.Notebook(self.root, padding=(8, 6))
-        self.notebook.pack(fill="both", expand=True)
+    def toggle_menu(self) -> None:
+        """The hamburger: fold the menu to its icons, or open it out again."""
+        self.menu.set_collapsed(not self.menu.collapsed)
+        self.prefs["menu_collapsed"] = self.menu.collapsed
 
-    def add_tab(self, widget: tk.Widget, title: str) -> None:
-        self.notebook.add(widget, text=f" {title} ")
+    def show_section(self, key: str) -> None:
+        self.pages.select(self.pages.first_of(key))
 
     def select_tab(self, index: int) -> None:
-        try:
-            self.notebook.select(index)
-        except tk.TclError:
-            pass
+        self.pages.select(index)
 
-    # -- the setup wizard ----------------------------------------------------
+    def _page_changed(self) -> None:
+        self.menu.set_active(self.pages.section_of(self.pages.current_index()))
 
-    def on_wizard_changed(self, callback: Callable[[], None]) -> None:
-        self._wizard_listeners.append(callback)
+    def _show_header(self) -> None:
+        """The pills: which aircraft, and whether the labels are going out."""
+        current = self.daemon_status
+        self.state_pill.show(*self._state_words(current))
+        aircraft = current.aircraft_short()
+        self.aircraft_pill.show(f"\u2708  {aircraft}" if aircraft else "No aircraft")
 
-    def notify_wizard_changed(self) -> None:
-        for callback in list(self._wizard_listeners):
-            callback()
-
-    def start_wizard(self, restart: bool = True) -> None:
-        """Put the setup bar up, at the first step or where it was left."""
-        if restart:
-            self.wizard_step = 0
-        self.wizard_active = True
-        self.wizard_bar.pack(fill="x", padx=10, pady=(2, 0), before=self.notebook)
-        self.show_wizard_step()
-
-    def show_wizard_step(self) -> None:
-        """Draw the current step, and open the tab it is done in."""
-        from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs imports this module
-
-        step = wizard.step(self.wizard_step)
-        self.wizard_bar.show(
-            index=wizard.clamp(self.wizard_step),
-            total=len(wizard.STEPS),
-            title=step.title,
-            instruction=step.instruction,
-            trail=wizard.trail(self.wizard_step),
-            last=wizard.is_last(self.wizard_step),
-        )
-        if step.tab:
-            self.select_tab(tabs.tab_index(step.tab))
-        self.notify_wizard_changed()
-
-    def wizard_next(self) -> None:
-        """Finish this step and move on, asking first if it looks unfinished."""
-        step = wizard.step(self.wizard_step)
-        if step.key == "preflight" and self.config_path is None:
-            if not self.create_config(self.project_root / "config.toml"):
-                return
-            self.set_status(f"Created {self.config_path}.")
-        reason = step.check(self.document) if step.check is not None else ""
-        if reason and not messagebox.askokcancel(
-            TITLE,
-            f"This step does not look finished:\n\n{reason}\n\nMove on to the next "
-            "step anyway?",
-            parent=self.root, icon="warning", default="cancel",
-        ):
-            return
-        if wizard.is_last(self.wizard_step):
-            self.finish_wizard()
-            return
-        self.wizard_step += 1
-        self.show_wizard_step()
-
-    def wizard_back(self) -> None:
-        self.wizard_step = wizard.clamp(self.wizard_step - 1)
-        self.show_wizard_step()
-
-    def finish_wizard(self) -> None:
-        """Setup is done: put the bar away and forget where we were."""
-        self.wizard_step = 0
-        self._hide_wizard()
-        self.set_status("Setup finished. Start it again any time from the Start here tab.")
-
-    def close_wizard(self) -> None:
-        """Put the bar away, keeping the step so it can be picked back up."""
-        self._hide_wizard()
-        self.set_status(
-            f"Setup closed at step {wizard.clamp(self.wizard_step) + 1} of "
-            f"{len(wizard.STEPS)}. Resume it from the Start here tab."
-        )
-
-    def _hide_wizard(self) -> None:
-        self.wizard_active = False
-        self.wizard_bar.pack_forget()
-        self.notify_wizard_changed()
+    def _state_words(self, current: status.DaemonStatus) -> tuple[str, str]:
+        if not current.running:
+            return "Stopped", theme.MUTED
+        if current.level == status.WAITING:
+            return "Waiting for X-Plane", theme.ACCENT
+        if current.level == status.WARNING:
+            return current.state_line(), theme.WARN
+        if self.daemon_offline:
+            return "Reading saved frames", theme.ACCENT
+        return ("Publishing" if self.publish.get() else "Watching"), theme.OK
 
     # -- configuration -------------------------------------------------------
 
@@ -322,13 +230,17 @@ class GuiApp:
     def notify_config_changed(self) -> None:
         for callback in list(self._config_listeners):
             callback()
+        # The daemon reads the file once, when it starts; a running one would
+        # otherwise carry on with what the file said before.
+        if self.daemon.is_running:
+            self.restart_daemon()
 
     def load_config(self, quiet: bool = False) -> None:
         """Re-read the config file into the editable document."""
         if self.config_path is None:
             self.document = configio.default_document()
             self.config_error = ""
-            self.config_display.set("(no file -- built-in defaults; press New... to make one)")
+            self.config_display.set("(no file -- built-in defaults)")
             if not quiet:
                 self.set_status("No configuration file open. Using the built-in defaults.",
                                 "warning")
@@ -371,15 +283,14 @@ class GuiApp:
         if not path:
             return
         if self.create_config(Path(path)):
-            self.set_status(f"Created {self.config_path}. Set the window titles next.")
+            self.set_status(f"Created {self.config_path}.")
 
     def create_config(self, target: Path) -> bool:
         """Write a new config file at ``target`` and open it. False on failure.
 
-        Shared with the wizard, which creates one without asking where: every
-        tab that writes a setting degrades to "this is only set for now" with
-        no file open, so a walkthrough that did not make one would spend five
-        steps quietly discarding the user's work.
+        A first run makes one without asking where: every tab that writes a
+        setting degrades to "this is only set for now" with no file open, so
+        a window that did not make one would quietly discard the user's work.
         """
         example = prefs.example_config()
         try:
@@ -488,11 +399,13 @@ class GuiApp:
         return True
 
     def start_daemon(self, values: dict[str, Any], sink: Callable[[Event], None]) -> bool:
+        """Start ``run`` with ``values``, its output going to ``sink``."""
         if self.daemon.is_running:
             self.set_status("The daemon is already running.", "warning")
             return False
         values = dict(values)
         values.setdefault("image", self.image_source.get().strip())
+        values.setdefault("publisher", "" if self.publish.get() else "console")
         try:
             argv = commands.build_argv(
                 commands.RUN, values, config=self.config_argument(), verbose=self.verbose.get()
@@ -511,6 +424,25 @@ class GuiApp:
         self.set_status("Stopping...")
         self.root.update_idletasks()
         self.daemon.stop()
+
+    def restart_daemon(self) -> None:
+        """Stop the daemon and start it again once it has gone.
+
+        Again, not at once: the old one holds the pop-outs' capture sessions
+        and the X-Plane connection until its ``finally`` has run, and the new
+        one would race it for both. :meth:`daemon_finished` does the start.
+        """
+        if not self.daemon.is_running:
+            self.request_start()
+            return
+        self._restart_pending = True
+        self.stop_daemon()
+
+    def daemon_finished(self) -> None:
+        """The daemon's Finished or Failed event has been handled."""
+        if self._restart_pending and not self.quitting:
+            self._restart_pending = False
+            self.root.after_idle(self.request_start)
 
     def _poll(self) -> None:
         """Drain both children, then ask to be called again -- whatever happened.
@@ -687,13 +619,12 @@ class GuiApp:
             self.quit_app(confirm=False)
 
     def request_start(self) -> None:
-        """Press the Run tab's Start -- the button's own method, not a copy of
-        it, so the tray, the login entry and the button cannot start the
-        daemon three different ways."""
+        """Start monitoring through the Monitor tab's own start(), so opening
+        the window, the tray and a restart cannot start the daemon three
+        different ways."""
         from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs imports this module
 
-        widget = self.notebook.tabs()[tabs.tab_index("RunTab")]
-        self.root.nametowidget(widget).start()
+        tabs.tab_widget(self, "RunTab").start()
 
     def on_profiles_changed(self, callback: Callable[[], None]) -> None:
         self._profile_listeners.append(callback)
@@ -707,13 +638,14 @@ class GuiApp:
         self._status_listeners.append(callback)
 
     def notify_daemon_status(self) -> None:
+        self._show_header()
         for callback in list(self._status_listeners):
             callback()
 
     def monitoring_changed(self, running: bool, healthy: bool = True, detail: str = "",
                            *, waiting: bool = False, aircraft: str = "",
                            radios: str = "") -> None:
-        """The Run tab's view of the daemon changed; show it on the icon."""
+        """The Monitor tab's view of the daemon changed; show it on the icon."""
         if self.tray is None:
             return
         self.tray.update(tray.TrayState(
@@ -774,7 +706,8 @@ class GuiApp:
         """
         if self.daemon.is_running:
             if confirm and not messagebox.askokcancel(
-                TITLE, "The daemon is still running. Stop it and close?", parent=self.root
+                TITLE, "Closing stops sending labels to X-Plane. Close anyway?",
+                parent=self.root
             ):
                 return
             self.daemon.stop()
@@ -796,14 +729,10 @@ class GuiApp:
             "config_path": str(self.config_path) if self.config_path else "",
             "image_source": self.image_source.get(),
             "verbose": bool(self.verbose.get()),
-            "publisher": self.publisher.get(),
-            "hz": self.run_hz.get().strip(),
-            "timing": bool(self.run_timing.get()),
+            "publish": bool(self.publish.get()),
             "close_to_tray": bool(self.close_to_tray.get()),
-            "start_monitoring_on_open": bool(self.start_on_open.get()),
-            "tab": self.notebook.index("current") if self.notebook.tabs() else 0,
-            "wizard_active": bool(self.wizard_active),
-            "wizard_step": wizard.clamp(self.wizard_step),
+            "tab": max(0, self.pages.current_index()),
+            "menu_collapsed": bool(self.menu.collapsed),
         })
         prefs.save(self.prefs)
 
@@ -811,7 +740,8 @@ class GuiApp:
 def build(root: tk.Tk, config_path: str | Path | None = None, *,
           tray_backend: tray.BackendFactory | None = None,
           background: bool = False,
-          registry: autostart.Registry | None = _DEFAULT) -> GuiApp:
+          registry: autostart.Registry | None = _DEFAULT,
+          monitor: bool = True) -> GuiApp:
     """Create the application and every tab. Kept apart from ``launch`` so a
     test can build the whole window without entering the event loop.
 
@@ -819,30 +749,28 @@ def build(root: tk.Tk, config_path: str | Path | None = None, *,
     icon -- which is what every test gets unless it passes a fake, and what
     any platform but Windows gets from ``launch``. ``background`` is
     ``gui --tray``. ``registry`` replaces the Windows Run key, for tests.
+    ``monitor`` False opens the window without starting the daemon: tests
+    pass it, because a window that has been built and is then pumped with
+    ``update()`` would otherwise start a real one.
     """
     from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs import this module's types
 
+    theme.apply(root)
     app = GuiApp(root, config_path, tray_backend=tray_backend, background=background,
-                 registry=registry)
+                 registry=registry, sections=tabs.SECTIONS)
     for tab in tabs.build_tabs(app):
-        app.add_tab(tab, tab.tab_title)
+        app.pages.add(tab, tab.section, tab.tab_title)
     if app.first_run:
-        # Nothing configured, so there is nothing this window can usefully do
-        # until setup has been through: put the wizard up at step one.
-        app.start_wizard()
-        app.set_status("Setup: follow the steps in the bar at the top of the window.")
-    elif app.prefs.get("wizard_active"):
-        # Closed part way through last time. Pick it back up where it was,
-        # rather than on whichever tab happened to be open.
-        app.start_wizard(restart=False)
+        app.select_tab(tabs.tab_index("SetupTab"))
     else:
-        app.select_tab(int(app.prefs.get("tab") or 0))
+        stored = app.prefs.get("tab")
+        app.select_tab(stored if isinstance(stored, int) and
+                       0 <= stored < len(tabs.TAB_CLASSES) else 0)
     app.notify_config_changed()
 
     plan = tray.launch_plan(
         background=background,
-        start_on_open=bool(app.start_on_open.get()),
-        first_run=app.first_run,
+        monitor=monitor,
         tray_available=app.tray is not None,
         config_problem=app.config_error,
     )
@@ -855,13 +783,8 @@ def build(root: tk.Tk, config_path: str | Path | None = None, *,
             app.show_window()
         else:
             app.hide_window()
-    if plan.start_monitoring and background and not app.wizard_active:
-        # Whenever this window is next seen -- from the icon, or straight
-        # away if there is no icon -- what it is doing is monitoring, so
-        # that is the tab to be looking at.
-        app.select_tab(tabs.tab_index("RunTab"))
     if plan.start_monitoring:
-        # After idle rather than now: Start wants the window fully built
+        # After idle rather than now: starting wants the window fully built
         # behind it, in case it has to show a dialog saying why it cannot.
         app.root.after_idle(app.request_start)
     if plan.reason:

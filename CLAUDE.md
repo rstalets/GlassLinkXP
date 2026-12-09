@@ -96,9 +96,12 @@ src/glasslinkxp/
                 first line of every command
   configmigrate.py  reconciles a kept config.toml with the settings this
                 version has, on update (see migrate-config)
-  gui/          the window (see docs/GUI.md), including the calibration editor
-                where the strip is drawn on the frame with the mouse, and the
-                setup wizard (wizard.py: the steps, no Tk in it), and running
+  gui/          the window (see docs/GUI.md): a dark theme (theme.py, sv-ttk),
+                a menu of sections down the left over the tabs (widgets.py's
+                NavMenu and PageBook), the daemon started on opening and
+                restarted on every saved change (app.py), the calibration
+                editor where the strip is drawn on the frame with the mouse,
+                the Setup page's live checks (wizard.py: no Tk in it), and running
                 in the background: the tray icon (tray.py), start at Windows
                 login (autostart.py), one window per session
                 (instance.py) and the process's Windows identity, which names
@@ -107,8 +110,9 @@ src/glasslinkxp/
                 profiles listed and checked with the daemon's own parser,
                 edited with tomlkit so their comments survive), and
                 status.py, the one place the daemon's state lines are kept
-                for the Run tab, those two tabs and the tray. Only app.py,
-                tabs.py and widgets.py import Tk; the rest, geometry.py,
+                for the Monitor tab, Setup, those two tabs, the header and the
+                tray. Only app.py, tabs.py, widgets.py and theme.py import Tk;
+                the rest, geometry.py,
                 wizard.py, status.py, profileio.py and the four above
                 included, is tested without a display
 ```
@@ -286,16 +290,27 @@ pipeline uses must go through `DisplayPipeline.use_screens`, which drops the
 change-gating cache: the cache holds post-lookup results, so the old
 aircraft's corrections would otherwise survive until a softkey was pressed.
 
-**The radio boxes answer 0 rather than guess, and ship no rectangles.**
+**The radio boxes answer 0 rather than guess, and ship only measured rectangles.**
 `radios.decide` lets a row win only by beating a floor *and* the other row
 by a ratio, so anything that makes both rows cyan or neither -- dimming, a
 stray rectangle, an aircraft that draws the box differently -- publishes 0,
 never the wrong row. Do not "fix" a report of 0 by lowering
 `radio_min_fraction` or `radio_ratio` toward 1: ask for `dump-radios` output
 first, which prints both halves' fractions and the median hue of the text.
-The thresholds came from one JPEG, and no `[radios]` rectangle ships because
-any would be a guess about somebody else's pop-out. Like colour, the boxes
-are measured outside the change gate.
+The thresholds came from one JPEG (one live SR22 reading has since landed
+well inside them), and config.toml ships no `[radios]` rectangle because any
+would be a guess about every aircraft's pop-out. The SR22 profile carries
+boxes because they were drawn on a live capture at the default 1280x960 size
+window management sets; a profile for another aircraft gets boxes on the same
+terms or none. Like colour, the boxes are measured outside the change gate.
+
+**The built-in strip position and window titles are measurements, at one
+size.** `StripGeometry`'s defaults and `default_displays()`' titles
+(`pilot-1000`, `center-1000`) were read off a live X-Plane 12 at 1280x960,
+which is why a fresh install reads without calibrating. The previous defaults
+had never been measured and sat on the bezel. The synthetic frames are drawn
+at `DEFAULT_WINDOW_SIZE` with this geometry so the test suite exercises the
+numbers that ship. Do not change them from a screenshot.
 
 **A label missing from `labels.txt` costs more than a wrong reading.** It is
 reported raw, which is usually right, so it looks harmless -- but it can never
@@ -393,7 +408,7 @@ None of these couplings is visible to the type checker:
 | a field on any config dataclass | `test_gui_schema.py` -- a field must be in `gui/schema.py` or in `NOT_IN_THE_FORM` with a reason |
 | `strip_rect` or `cell_rects` | `test_gui_geometry.py` and `test_gui_canvas.py` -- the calibration editor draws what `cell_rects` returns, and both check it against the real thing |
 | `clipped_edges` or `CLIP_MARGIN` | `test_gui_checks.py` -- the margin is 0 because the ink extents were measured across the corpus, and a test keeps that measurement true; the calibration editor and `run -v` share the function |
-| a tab class name, or the setup steps | `test_gui_wizard.py` -- every step in `gui/wizard.py` names its tab by class name, and the test resolves each through `tabs.tab_index` |
+| a tab class name, or which page fixes a Setup check | `test_gui_wizard.py` -- every page in `wizard.FIX_TAB` is named by class name, and the test resolves each through `tabs.tab_index`; `test_gui_app.py` checks every tab names a section of the menu |
 | a flag `tools/make_zip.py` takes, or how the version is stamped | `test_release.py` -- the workflow's own `python tools/make_zip.py ...` line is parsed by `build_parser()`, and the manifest and the lock are checked to agree about the version |
 | the state lines in `monitor.py` (`WAITING_FOR_XPLANE`, `CAPTURING`, ...) | `test_gui_logparse.py` -- `parse_capture_state` is fed the records a real `CaptureMonitor` logs, laid out with `main.LOG_FORMAT` |
 | the profile lines in `aircraft.py` (`AIRCRAFT_PROFILE`, `AIRCRAFT_DEFAULT`, ...) | `test_gui_logparse.py` -- `parse_profile_line` is fed the records a real `ProfileTracker` logs, over `.acf` names with spaces and parentheses and a profile name with an apostrophe |
@@ -401,11 +416,11 @@ None of these couplings is visible to the type checker:
 | what `dump-radios` prints (`radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`) | `test_gui_logparse.py` -- `parse_radio_dump` is fed the real command's output over a synthetic frame with boxes on two displays; `test_gui_nav_com.py` hands the NAV/COM tab the real command's output for the argv the tab built |
 | `dump-radios --region` (`config.region_argument` / `parse_region_arguments`) | `test_main.py` -- the GUI's argv, built from `region_argument`s, is run through the real command; `test_gui_nav_com.py` reads the tab's own `--region` values back through the parser |
 | `radios.region_rect` or `half_rects` | `test_gui_geometry.py` -- `geometry.region_geometry` / `half_pixels` (what the NAV/COM editor draws) are compared with them over several frame sizes; `test_gui_nav_com.py` reads the box and its midline back off the canvas |
-| any state, profile or radio line the Run tab shows | `test_gui_status.py` -- `DaemonStatus` is fed the real producers' lines; `test_gui_background.py` takes them through the Run tab to the tray tooltip |
+| any state, profile or radio line the Monitor tab shows | `test_gui_status.py` -- `DaemonStatus` is fed the real producers' lines; `test_gui_background.py` takes them through the Monitor tab to the tray tooltip; `test_gui_app.py` takes label rows through it to Setup's strip check |
 | `profiles.parse_profile` / `load_profiles`, or the profile format | `test_gui_profileio.py` -- every file the window writes (new, switched on, `[radios]` added or removed) is read back with `profiles.load_profile`, and the shipped commented example must survive an edit byte for byte outside the part changed |
 | the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
 | the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a save from the Settings form, and `document_from_config` writes one back through `radios_document`; `test_config_migrate.py` -- an update keeps it as written |
-| which files in `src/profiles/` ship | `test_release.py` -- only `SHIPPED_PROFILES` in `tools/make_zip.py` (`example.toml`, and `sr22.toml`, recorded on a live display); a developer's own aircraft profiles must not reach the zip, and `.gitignore` must un-ignore each shipped one. `test_packaging.py` checks a shipped aircraft profile loads, selects its aircraft, keeps the default pages and carries no `[radios]` |
+| which files in `src/profiles/` ship | `test_release.py` -- only `SHIPPED_PROFILES` in `tools/make_zip.py` (`example.toml`, and `sr22.toml`, recorded on a live display); a developer's own aircraft profiles must not reach the zip, and `.gitignore` must un-ignore each shipped one. `test_packaging.py` checks a shipped aircraft profile loads, selects its aircraft, keeps the default pages, and that `sr22.toml`'s `[radios]` are the boxes measured live at the default window size |
 | the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
 | `--stop-on-eof`, or which runner holds its child's stdin | `test_gui_app.py` -- the argv `start_daemon` builds carries the flag *and* the daemon's runner holds a pipe; `test_gui_runner.py` stops a real `run --stop-on-eof` that way, and kills its parent to show it is not orphaned |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
@@ -461,7 +476,7 @@ commit, not afterwards.
 | a config setting, or its default | `gui/schema.py` (the help text is the documentation), then regenerate `docs/CONFIGURATION.md` -- a test fails until you do -- and `src/config.example.toml` |
 | a CLI subcommand or flag | the command list in `CLAUDE.md` and the relevant `README.md` section, and `gui/commands.py` -- `test_gui_commands.py` fails until the GUI covers it |
 | a tab, or how the GUI runs a command | `docs/GUI.md`, including its flowchart and the tab table |
-| the setup steps, or what a step checks | the *setup wizard is a bar* section and its flowchart in `docs/GUI.md`, and the first-run list in `README.md` |
+| the Setup checks, or when the daemon starts or restarts | the *Setup is a set of live checks* and *The daemon runs whenever the window does* sections of `docs/GUI.md`, and the first-run list in `README.md` |
 | anything a CLI subcommand prints that the GUI reads | `gui/logparse.py` -- and its format-then-parse test; see *Things that will catch you out* |
 | a config dataclass field | `gui/schema.py` -- see *Things that will catch you out* |
 | dataref names, types or field width | `README.md` PilotsDeck wiring, the plugin docstring, `src/config.example.toml` |
