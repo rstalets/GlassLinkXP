@@ -563,6 +563,14 @@ class RunTab(Tab):
         self.state_label.configure(foreground=self.LEVEL_COLORS.get(current.level, HELP_COLOR))
         self.aircraft_text.set(current.aircraft_text())
         self.radio_text.set(current.radio_text())
+        # Back to waiting for X-Plane: the boards held the last frame of a sim
+        # that has gone, which read as labels still being live. Blanked once,
+        # on the change, as Start does; the next label row refills them.
+        waiting = current.waiting_for_xplane
+        if waiting and not getattr(self, "_boards_waiting", False):
+            for board in self._boards.values():
+                board.set_idle("...")
+        self._boards_waiting = waiting
         self.app.monitoring_changed(
             current.running, healthy=current.level != status.WARNING,
             detail=current.state_line() if current.running else "",

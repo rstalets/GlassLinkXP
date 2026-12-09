@@ -145,8 +145,12 @@ def test_waiting_for_x_plane_keeps_old_news_out_of_the_short_forms(tmp_path):
     current.feed(profile)
     current.feed(radio)
     assert current.aircraft_short() and current.radio_short()
-    current.feed(_monitor_log_lines()[0])          # waiting for X-Plane
+    assert current.feed(_monitor_log_lines()[0]) is True   # waiting for X-Plane
     assert current.aircraft_short() == "" and current.radio_short() == ""
+    # And the long form too: the radio rows were read off windows that went
+    # with the sim, so they are forgotten, not merely hidden.
+    assert current.radio_text() == "-"
+    assert current.radios == {}
 
 
 def test_nothing_outlives_the_run_that_said_it(tmp_path):

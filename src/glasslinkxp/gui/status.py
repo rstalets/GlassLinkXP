@@ -19,7 +19,9 @@ Two rules worth knowing:
   process that no longer exists.
 * **Waiting for X-Plane hides the rest.** While the sim is not there the last
   aircraft and radio rows are history, not state, so the short summaries the
-  tray uses leave them out rather than show them as if current.
+  tray uses leave them out rather than show them as if current, the radio
+  rows are forgotten, and the Run tab's NAV/COM text and label board go
+  blank (:attr:`DaemonStatus.waiting_for_xplane`).
 """
 
 from __future__ import annotations
@@ -113,18 +115,27 @@ class DaemonStatus:
 
     def _capture(self, state: CaptureState) -> bool:
         before = (self.xplane, dict(self.windows), set(self.starved))
+        radios_before = (
+            dict(self.radios)
+            if state.display is None and state.state == logparse.XPLANE_WAITING
+            else {}
+        )
         if state.display is None:
             self.xplane = state.state
             if state.state == logparse.XPLANE_WAITING:
                 # Every window went with the sim; what the displays were doing
-                # before is not what they are doing now.
+                # before is not what they are doing now -- nor which row the
+                # radios were on, which was read off those windows. Seen live:
+                # the Run tab still said "COM 1 (pfd), NAV 1 (mfd)" with
+                # X-Plane quit. The daemon logs each box afresh on re-attach.
                 self.windows = {}
                 self.starved = set()
+                self.radios = {}
         else:
             self.windows[state.display] = state.state
             if state.state == logparse.CAPTURING:
                 self.starved.discard(state.display)
-        return (self.xplane, self.windows, self.starved) != before
+        return (self.xplane, self.windows, self.starved) != before or bool(radios_before)
 
     # -- what to show ------------------------------------------------------------
 
@@ -208,7 +219,7 @@ class DaemonStatus:
 
     def radio_text(self) -> str:
         """Each box's row and the display it was read from, for the Run tab."""
-        if not self.running:
+        if not self.running or self.waiting_for_xplane:
             return "-"
         parts = []
         for box in RADIO_BOXES:

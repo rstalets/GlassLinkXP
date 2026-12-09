@@ -160,10 +160,20 @@ def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window
     assert run.aircraft_text.get() == "E55P (Phenom.acf): profile 'phenom300'"
     assert run.radio_text.get() == "COM 1 (pfd), NAV 2 (mfd)"
 
+    run.on_event(Line("12:00:02 INFO    glasslinkxp: [pfd] 1:INSET | 2:PFD"))
+    assert run._boards["pfd"]._boxes[0].cget("text") == "INSET"
+
     run.on_event(Line(_monitor_log_lines()[0]))         # X-Plane goes away
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: Waiting for X-Plane"
     assert app.tray.state.level == "waiting"
     assert run.state_text.get() == "Waiting for X-Plane"
+    # Seen live: with X-Plane quit the Run tab still said "COM 1 (pfd), NAV 1
+    # (mfd)" over the last frame's labels, as if both were current.
+    assert run.radio_text.get() == "-"
+    assert all(box.cget("text") == "..." for box in run._boards["pfd"]._boxes)
+
+    run.on_event(Line("12:00:09 INFO    glasslinkxp: [pfd] 1:XPDR"))  # and back
+    assert run._boards["pfd"]._boxes[0].cget("text") == "XPDR"
 
 
 def test_a_daemon_that_dies_while_the_window_is_hidden_is_said_on_the_icon(window):
