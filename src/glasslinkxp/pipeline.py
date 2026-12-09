@@ -1,16 +1,19 @@
-"""Glue: frame -> strip -> cells -> (gated) OCR -> 12 labels."""
+"""Glue: frame -> strip -> cells -> (gated) OCR -> 12 labels, plus the radio boxes."""
 
 from __future__ import annotations
 
 import logging
 import time
 from dataclasses import dataclass, field, replace
+from typing import Iterable
 
 import numpy as np
 
 from .color import BLACK, background_name, classify_cell
-from .config import AppConfig, DisplayConfig
+from .config import AppConfig, DisplayConfig, RadioRegion
 from .ocr import CellResult, SoftkeyReader
+from .radios import RadioReading, detail_message
+from .radios import measure as measure_radio
 from .screens import ScreenLibrary
 from .strip import (
     changed_cells,
@@ -123,6 +126,9 @@ class DisplayResult:
     cells: list[CellResult]
     timings: dict[str, float] = field(default_factory=dict)
     ocr_calls: int = 0
+    #: One reading per radio box configured on this display (radios.py), in
+    #: the order the regions were given. Empty when none is.
+    radios: tuple[RadioReading, ...] = ()
 
     @property
     def labels(self) -> list[str]:
@@ -156,6 +162,13 @@ class DisplayPipeline:
         )
         self._previous_cells: list[np.ndarray] | None = None
         self._previous_results: list[CellResult] | None = None
+        #: The radio boxes on this display. Starts as config.toml's
+        #: ``[radios]``; ``aircraft.ProfileTracker`` swaps in a profile's.
+        self.radio_regions: tuple[RadioRegion, ...] = ()
+        #: Each box's verdict on the previous frame, so ``-v`` says when one
+        #: changes rather than once per frame at the loop rate.
+        self._previous_radios: dict[str, int] = {}
+        self.use_radios(app.radios)
 
     def _apply_screen(self, results: list[CellResult]) -> str:
         """Fill low-confidence cells from a page the confident ones identify.
@@ -166,7 +179,8 @@ class DisplayPipeline:
         if self.reader.config.screen_confidence <= 0:
             return "disabled (ocr.screen_confidence = 0)"
         if not len(self.screens):
-            return f"no page definitions loaded from {self.reader.config.screens_file}"
+            source = self.screens.source or self.reader.config.screens_file
+            return f"no page definitions loaded from {source}"
 
         # Nothing to help, so do not go looking for a page. Identification only
         # ever serves cells that read below the threshold; when every cell is
@@ -231,6 +245,44 @@ class DisplayPipeline:
         self._previous_cells = None
         self._previous_results = None
 
+    def use_screens(self, screens: ScreenLibrary) -> None:
+        """Look pages up in ``screens`` from the next frame on.
+
+        Resets the change gate as well, and that is not optional. The gate
+        serves an unchanged cell from cache, and the cache holds results from
+        *after* page lookup -- so a cell the old pages corrected (an SR22's
+        ENGINE written over a Phenom's SYSTEM) would be served, corrected, for
+        as long as its pixels did not move, and page lookup is skipped
+        entirely on a frame where nothing changed. Swapping the pages without
+        dropping the cache would change nothing anybody could see until the
+        pilot pressed a softkey. ``aircraft.ProfileTracker`` is the caller.
+        """
+        self.screens = screens
+        self.reset()
+
+    def use_radios(self, regions: Iterable[RadioRegion]) -> None:
+        """Watch ``regions`` -- the ones for this display -- from the next frame on.
+
+        Takes every display's regions and keeps its own, so the caller does
+        not have to sort them. Unlike :meth:`use_screens` this leaves the
+        change gate alone: the radio boxes are measured on every frame outside
+        it, so there is no cached answer for a new set of rectangles to be
+        stale against.
+        """
+        self.radio_regions = tuple(r for r in regions if r.display == self.display.key)
+        self._previous_radios = {}
+
+    def _read_radios(self, frame: np.ndarray) -> tuple[RadioReading, ...]:
+        """Every radio box on this frame, logging a verdict that changed at DEBUG."""
+        readings = tuple(
+            measure_radio(frame, region, self.app.color) for region in self.radio_regions
+        )
+        for reading in readings:
+            if self._previous_radios.get(reading.box) != reading.row:
+                self._previous_radios[reading.box] = reading.row
+                LOG.debug("%s", detail_message(reading))
+        return readings
+
     def process(self, frame: np.ndarray) -> DisplayResult:
         timings: dict[str, float] = {}
         geom = self.display.geometry
@@ -261,6 +313,15 @@ class DisplayPipeline:
         else:
             backgrounds = [BLACK] * len(cells)
         timings["color_ms"] = (time.perf_counter() - t0) * 1000.0
+
+        # The NAV/COM tuning box, beside the colour stage and outside the gate
+        # for the same reason: it is cheap -- one small crop and an inRange
+        # per configured box -- and it has nothing to do with the softkey
+        # cells the gate watches, so a gate that saw no cell move must not be
+        # able to hide the tuning box moving.
+        t0 = time.perf_counter()
+        radios = self._read_radios(frame)
+        timings["radio_ms"] = (time.perf_counter() - t0) * 1000.0
 
         results: list[CellResult] = []
         diagnostics: dict[int, str] = {}
@@ -404,5 +465,6 @@ class DisplayPipeline:
         self._previous_cells = gray_cells
         self._previous_results = results
         return DisplayResult(
-            display=self.display.key, cells=results, timings=timings, ocr_calls=ocr_calls
+            display=self.display.key, cells=results, timings=timings, ocr_calls=ocr_calls,
+            radios=radios,
         )

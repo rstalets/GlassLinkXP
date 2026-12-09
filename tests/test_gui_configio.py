@@ -8,6 +8,7 @@ given, so that is what most of this checks -- through the daemon's own
 import pytest
 
 from glasslinkxp.config import (
+    RadioRegion,
     AppConfig,
     ColorConfig,
     ConfigError,
@@ -34,6 +35,7 @@ def test_a_thoroughly_non_default_config_round_trips(tmp_path):
         loop_hz=7.5,
         change_gating=False,
         change_tolerance=11,
+        profiles_dir="my profiles",
         displays=(
             DisplayConfig(
                 key="pfd", window_title='the "left" one', enabled=False,
@@ -53,7 +55,13 @@ def test_a_thoroughly_non_default_config_round_trips(tmp_path):
         ),
         color=ColorConfig(enabled=False, ring_fraction=0.22, value_max=70,
                           saturation_max=80, red_hue_max=9, red_hue_wrap_min=170,
-                          yellow_hue_min=20, yellow_hue_max=38),
+                          yellow_hue_min=20, yellow_hue_max=38,
+                          radio_hue_min=82, radio_hue_max=97, radio_saturation_min=120,
+                          radio_value_min=90, radio_min_fraction=0.03, radio_ratio=4.5),
+        radios=(
+            RadioRegion("pfd", "com", 0.75, 0.01, 0.125, 0.0875),
+            RadioRegion("pfd", "nav", 0.05, 0.01, 0.125, 0.0875),
+        ),
         publish=PublishConfig(target="webapi", base_url="http://example:1/",
                               api_version="v2", field_width=32, timeout=2.5,
                               retry_interval=9.0),
@@ -486,3 +494,67 @@ def test_window_management_round_trips_off_its_defaults(tmp_path):
     loaded = load_config(path).window_management
     assert loaded.enabled is False
     assert loaded.size == (1600, 1200)
+
+
+# ---------------------------------------------------------------------------
+# [radios]: not in the form, and never lost by it
+# ---------------------------------------------------------------------------
+
+RADIOS_TEXT = """\
+[app]
+loop_hz = 20.0
+
+[radios.pfd]
+com = { x = 0.77, y = 0.012, w = 0.11, h = 0.088 }
+nav = { x = 0.06, y = 0.012, w = 0.11, h = 0.088 }
+
+[radios.mfd]
+nav = { x = 0.06, y = 0.012, w = 0.11, h = 0.088 }
+"""
+
+
+def test_a_radios_table_the_user_wrote_survives_a_save_from_the_form(tmp_path):
+    """The Settings form does not show [radios] -- schema.NOT_IN_THE_FORM says
+    why -- so what it must do is carry it through untouched when the user
+    saves some other setting. Done the way the form does it: read the file,
+    change a field with set_in, validate, save, and load the result with the
+    daemon's own loader."""
+    from glasslinkxp.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(RADIOS_TEXT, encoding="utf-8")
+    before = load_config(path).radios
+    assert len(before) == 3
+
+    document = configio.read_document(path)
+    configio.set_in(document, ("app", "loop_hz"), 25.0)
+    configio.validate(document, base_dir=tmp_path)
+    configio.save(path, document)
+
+    after = load_config(path)
+    assert after.loop_hz == 25.0
+    assert after.radios == before
+
+
+def test_a_document_made_from_a_config_carries_its_radios(tmp_path):
+    from glasslinkxp.config import from_mapping, load_config
+
+    config = from_mapping(configio.loads(RADIOS_TEXT))
+    document = configio.document_from_config(config)
+    assert document["radios"]["pfd"]["com"] == {"x": 0.77, "y": 0.012, "w": 0.11, "h": 0.088}
+    path = tmp_path / "config.toml"
+    configio.save(path, document, backup=False)
+    assert load_config(path).radios == config.radios
+
+
+def test_the_defaults_write_no_radios_table():
+    assert "radios" not in configio.default_document()
+
+
+def test_validation_rejects_a_radio_box_the_daemon_would_reject():
+    from glasslinkxp.config import ConfigError
+
+    document = configio.loads(RADIOS_TEXT.replace("x = 0.77", "x = 0.95"))
+    with pytest.raises(ConfigError):
+        configio.validate(document)
+

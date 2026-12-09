@@ -280,3 +280,22 @@ def test_migrating_twice_does_not_churn_the_vocabulary_setting(tmp_path, capsys)
     out = capsys.readouterr().out
     assert "ocr.labels_file" not in out, "it was written last time, not dropped this time"
     assert tomllib.loads(path.read_text(encoding="utf-8"))["ocr"]["labels_file"] == "labels.txt"
+
+
+def test_radio_boxes_are_carried_across_exactly_and_not_reported():
+    """[radios] is the user's measurement of their own windows. The example
+    ships none, so a key diff would call every box "removed"; it must be kept
+    as written, and is not "a setting this version does not read" either."""
+    boxes = {"pfd": {"com": {"x": 0.77, "y": 0.012, "w": 0.11, "h": 0.088}},
+             "mfd": {"nav": {"x": 0.06, "y": 0.012, "w": 0.11, "h": 0.088}}}
+    user = {"app": {"loop_hz": 28.0}, "radios": boxes}
+    merged, changes = configmigrate.reconcile(user, _example())
+    assert merged["radios"] == boxes
+    assert not any("radios" in path for path in changes.removed + changes.added)
+    assert "radios" not in changes.kept_untouched
+
+
+def test_the_example_ships_no_radio_boxes():
+    """A shipped rectangle would be a guess about somebody else's window."""
+    assert "radios" not in _example()
+

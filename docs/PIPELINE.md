@@ -11,40 +11,45 @@ reads what the daemon printed -- see [GUI.md](GUI.md).
 ```mermaid
 flowchart TD
     START([glasslinkxp run]) --> CFG[Load config.toml]
-    CFG --> WM{"window_management<br/>enabled?"}
-    WM -->|"no, or --image"| SRC
-    WM -->|yes| MANAGE["Open, size and place the pop-outs<br/>see below"]
-    MANAGE --> SRC
-    SRC["Open a capture source per display<br/>Windows Graphics Capture, or a PNG"]
+    CFG --> MODE{"--image or --once?"}
+    MODE -->|"yes: everything now"| EAGER["Manage the windows once, unless --image,<br/>then open a source per display<br/>a missing window ends the run"]
+    MODE -->|"no: a long-running daemon"| CANCAP{"Can this machine capture at all?<br/>Windows, windows-capture installed"}
+    CANCAP -->|no| FAIL([Exit 2, saying why])
+    CANCAP -->|yes| NOSRC["Every display starts out waiting<br/>nothing needs to be open yet"]
     CFG --> RDR["Build the OCR reader<br/>persistent Tesseract API, labels.txt, screens.toml"]
+    CFG --> PROF["List the aircraft profiles<br/>pipelines start on the default pages"]
     CFG --> PUB[Build the publisher]
 
     PUB --> RESOLVE{"Resolve dataref names to ids<br/>GET /api/v1/datarefs"}
-    RESOLVE -->|48 of 48| READY[Ready]
-    RESOLVE -->|some missing| WARN["Warn: is PI_GlassLinkXP.py<br/>installed in PythonPlugins?"]
+    RESOLVE -->|50 of 50| READY[Ready]
+    RESOLVE -->|some missing| WARN["Warn: is PI_GlassLinkXP.py<br/>installed in PythonPlugins, and up to date?"]
     WARN --> READY
     RESOLVE -->|X-Plane not reachable| RETRY["Retry every retry_interval"]
     RETRY --> RESOLVE
 
-    SRC --> READY
+    EAGER --> READY
+    NOSRC --> READY
     RDR --> READY
+    PROF --> READY
 
     READY --> LOOP{{"Every 1 / loop_hz seconds"}}
-    LOOP --> LOST{"Has the capture said its<br/>window closed?"}
-    LOST -->|"yes, and management is on"| REOPEN["Reopen the pop-out and build<br/>a new capture on it"]
-    LOST -->|no| GRAB
-    REOPEN --> GRAB[Grab a frame per display]
+    LOOP --> POLL["Bring each display's state up to date:<br/>drop a capture whose window closed,<br/>look for X-Plane and waiting windows when due<br/>see Waiting for X-Plane below"]
+    POLL --> ACFT["Read the aircraft when due: every 5 s while X-Plane is up,<br/>and at once when X-Plane appears or a pop-out is captured;<br/>a different aircraft, or a saved profile, swaps every display's pages<br/>see Per-aircraft profiles below"]
+    ACFT --> GRAB[Grab a frame per capturing display]
     GRAB --> GOT{"Did a frame arrive?"}
     GOT -->|yes| PROC["Process the frame<br/>see below"]
     GOT -->|"no, for over 3 s"| STARVED["Warn once: the window has to<br/>exist and be rendering"]
     STARVED --> SLEEP
-    PROC --> DIFF{"Any label or background<br/>changed since last publish?"}
+    PROC --> RADIO["Each radio box's row, first answer<br/>in display order; 0 when none<br/>see NAV/COM tuning box below"]
+    RADIO --> DIFF{"Any label, background or radio row<br/>changed since last publish?"}
     DIFF -->|no| SLEEP
-    DIFF -->|yes| SEND["Publish the changed cells"]
+    DIFF -->|yes| SEND["Publish what changed"]
     SEND --> SLEEP[Sleep the rest of the cycle]
     SLEEP --> LOOP
+    LOOP -.->|"anything in a cycle raises"| GUARD["Skip the cycle and carry on: the first failure<br/>logged in full, then a count at most every 5 min<br/>--once: the run fails instead"]
+    GUARD --> SLEEP
 
-    LOOP -->|SIGINT| STOP([Close socket, Tesseract, capture])
+    LOOP -->|"stdin closed (--stop-on-eof),<br/>SIGINT, SIGTERM, SIGBREAK"| STOP([Close socket, Tesseract, captures])
 ```
 
 Publishing prefers one WebSocket message for the whole strip and falls back to
@@ -52,19 +57,266 @@ one REST write per changed cell:
 
 ```mermaid
 flowchart LR
-    CHANGED["Datarefs whose value changed<br/>labels as base64, /bg as a number"] --> WS{"WebSocket up?"}
-    WS -->|yes| BATCH["One dataref_set_values message<br/>fire and forget"]
+    CHANGED["Datarefs whose value changed<br/>labels as base64, /bg and radio rows as numbers"] --> WS{"WebSocket up?"}
+    WS -->|yes| DRAIN["Read the replies already waiting, without blocking;<br/>a refused write is logged at DEBUG"]
+    DRAIN --> BATCH["One dataref_set_values message<br/>not waiting for its reply"]
     WS -->|"no, backing off"| REST["One PATCH per cell<br/>slower, but the labels still land"]
     BATCH -->|send fails| DROP["Drop the socket,<br/>reconnect next cycle"]
+    DRAIN -->|connection gone| DROP
     DROP --> REST
 ```
 
+## Waiting for X-Plane, and for its windows
+
+A daemon started once and left running -- at login, say -- sees X-Plane start
+and quit around it, aircraft change, and pop-outs close. None of that is a
+reason to exit, so each display is either **waiting** (no capture) or
+**capturing**, and `monitor.CaptureMonitor` moves it between the two at the
+top of every cycle:
+
+```mermaid
+flowchart TD
+    POLL([Top of every cycle]) --> LOSTQ{"Has a capturing display's<br/>window closed?"}
+    LOSTQ -->|yes| DROP["Release its capture: it is waiting again<br/>pfd window lost, waiting<br/>and look now, not at the next probe"]
+    LOSTQ -->|no| DUE
+    DROP --> DUE{"Any display waiting,<br/>and a look due?<br/>every 2 s"}
+    DUE -->|no| OUT([Carry on with the displays that have a capture])
+    DUE -->|yes| XP{"X-Plane on the desktop?<br/>an X-System window, or a pop-out title"}
+    XP -->|no| NOXP["waiting for X-Plane, once<br/>and if a sim was there, the publisher<br/>forgets that session's dataref ids,<br/>and the pages go back to the default"]
+    NOXP --> OUT
+    XP -->|yes| FOUND["X-Plane found, once per session<br/>the aircraft is read now"]
+    FOUND --> MDUE{"window_management on,<br/>and a pass due?"}
+    MDUE -->|yes| LIVE{"Is any display<br/>capturing already?"}
+    LIVE -->|no| MANAGE["One management pass,<br/>waiting up to 5 s for each window it opens<br/>see below"]
+    LIVE -->|yes| NOWAIT["One management pass that fires the<br/>pop-out commands and does not wait,<br/>so the live display keeps updating;<br/>look every 0.25 s for the next 5 s"]
+    MDUE -->|no| EACH
+    MANAGE --> EACH
+    NOWAIT --> EACH
+    EACH{{"For each waiting display"}} --> TRY{"Can a capture be built<br/>on its window?"}
+    TRY -->|yes| CAP["pfd capturing<br/>the aircraft is read now"]
+    TRY -->|"no window matches"| MISS["mfd window not found, waiting<br/>INFO, once per wait"]
+    TRY -->|"it failed some other way"| UNCAP["mfd window cannot be captured,<br/>waiting: the reason<br/>WARNING, once per wait"]
+    CAP --> BACK{"Did a pass run in this look?"}
+    MISS --> BACK
+    UNCAP --> BACK
+    BACK -->|"yes, and a display<br/>is still waiting"| LATER["Next pass in 5 s, then 10, 20,<br/>then every 30 s"]
+    BACK -->|"yes, and all captured"| OUT
+    BACK -->|"no, but a display<br/>was just captured"| SIZE["One routine pass, to size and place<br/>a window that appeared between passes"]
+    BACK -->|"no, nothing new"| OUT
+    SIZE --> OUT
+    LATER --> OUT
+```
+
+### Why it is shaped like this
+
+**One state for "not open yet" and "closed".** There used to be two
+mechanisms: the capture constructor, which had to find its window at startup or
+end the run, and a reopen path for a window that closed later. The first could
+not wait at all. Now a display that has never had a window and one whose
+window has just closed are the same thing, with the same way back.
+
+**Displays are independent.** The PFD is captured and published while the MFD
+is still missing; nothing waits for the slowest window.
+
+**Looking is cheap and paced.** A look is one window enumeration, made every
+two seconds and only while some display is waiting. Between looks a cycle costs
+a few comparisons, and it still sleeps only the loop period, so a stop request
+(a signal, or stdin closing under `--stop-on-eof`) is acted on within one
+cycle even when nothing is being captured.
+
+**No sim, no commands.** Window management runs only once the desktop shows
+X-Plane, and is asked the same question first anyway -- it fires nothing when
+no X-System window is open. "Is X-Plane there" has one answer,
+`windowmgr.xplane_running`, used by both.
+
+**Management backs off; looking does not.** X-Plane up with no pop-out is
+normal: the main menu, a loading screen, an aircraft with no G1000. So passes
+that leave a display waiting come further apart, up to every 30 s, and a
+failure repeated word for word is logged at DEBUG rather than as a warning
+each time. A new reason to look -- X-Plane appearing, a window closing --
+starts again from five seconds. These numbers are judgement, not measurement:
+nothing here has watched what a pop-out command does to a sim sitting in its
+menu.
+
+**A pass never freezes a live display.** A pass that opens a window waits up
+to five seconds for it, and that wait runs on the capture loop. With nothing
+captured that costs nothing -- there are no labels to hold up -- and the pass
+made as X-Plane appears still waits, so it can size what it opened. But once
+one display is captured, a retry for the other used to hold the live one's
+labels and radio rows for the whole wait, every retry, for the session: an
+MFD whose `window_title` never matches stalled the PFD five seconds in every
+thirty. So while anything is captured a pass fires its commands and moves on
+(`windowmgr.manage_windows(wait_for_open=False)`, reported as `requested`),
+and the monitor looks every 0.25 s for the next five seconds instead -- the
+wait's own poll and bound, without the blocking.
+
+**A window that turns up between passes is still sized.** Passes run on
+their own schedule, and once every display is captured nothing runs one. So a
+pop-out that appeared by itself -- popped out by hand, or requested by a pass
+that did not wait for it -- used to be captured as it lay and never sized or
+placed. Now a display that is captured in a look that made no pass gets one
+routine pass of its own; a pass is idempotent and its "already" lines go to
+DEBUG, so over windows that are right it costs one enumeration.
+
+**Capturing tells the aircraft reader to look.** The identity read backs off
+while X-Plane is not answering, and X-Plane's window is on the desktop well
+before its web server answers -- measured by the reviewer at 40 s on one
+start, with the profile then applied at 75 s. So X-Plane appearing and a
+display being captured each drop that backoff (`ProfileTracker.wake`), and
+the pages are chosen before the first frame is read.
+
+**A new X-Plane session is a new set of datarefs.** Dataref ids are scoped to
+a session, and the plugin's datarefs start empty in each. The daemon stops
+publishing when the sim goes -- no windows, no frames -- so no write fails and
+nothing notices: a restarted sim showing the same labels as when it quit
+compared equal to what had been sent, and was sent nothing until a softkey
+changed. When a look finds X-Plane gone, the publisher is told to forget the
+session (ids, what it last wrote, the API version, the websocket), and the
+next publish resolves afresh.
+
+**What waiting cannot fix still fails.** A machine that will never capture
+-- not Windows, or no `windows-capture` package -- is checked once, before the
+loop, and ends the run with its own message. While waiting, only a window
+that is not there (`capture.WindowNotFound`) reads as "not found"; any other
+failure to build a capture keeps the display waiting but is a warning with
+its reason, once per wait, so a window the capture library refuses does not
+pass for one that was never popped out.
+
+**`--image` and `--once` do not wait.** A PNG has no window to wait for, and a
+single pass that waited would not be a single pass; both open everything up
+front and fail as they always have if something is missing.
+
+## Per-aircraft profiles
+
+Page lookup (the end of *One frame*, below) corrects a cell OCR was unsure
+about to what its page says belongs there. That is only right for the aircraft
+the page was written in. The SR22's MFD has ENGINE on softkey 1; the
+Phenom 300's has SYSTEM there, on a page whose other keys read the same -- so
+a page written for the SR22 identifies the Phenom's page confidently and
+"corrects" SYSTEM to ENGINE. A page is a fact about one aircraft, not about
+the G1000.
+
+So pages can live in an aircraft **profile**: one TOML file per aircraft in
+`app.profiles_dir` (`profiles/` beside config.toml), holding an `[aircraft]`
+table saying which aircraft it is for and `[[screen]]` blocks in exactly the
+`screens.toml` format -- the same parser reads both. `src/profiles/example.toml`
+is the commented reference; `profiles.py` has the rules, each with a test.
+
+```mermaid
+flowchart TD
+    DUE([Every cycle, after the capture states]) --> UP{"X-Plane up, per the monitor,<br/>and a read due?"}
+    UP -->|no| SKIP([Carry on, pages unchanged])
+    UP -->|yes| READ["GET acf_ICAO and glasslinkxp/aircraft/acf<br/>REST, 0.5 s timeout"]
+    READ -->|"no answer, or no acf_ICAO:<br/>main menu / loading"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60;<br/>at once when X-Plane appears or a pop-out is captured"]
+    BACK --> SKIP
+    READ -->|answered| SAME{"The same aircraft<br/>as last time?"}
+    SAME -->|yes| FILES{"Profile files and the default pages<br/>unchanged on disk?<br/>names, sizes and times only"}
+    FILES -->|yes| SKIP
+    FILES -->|"no: a profile was saved"| LOAD
+    SAME -->|no| LOAD["Re-read the profiles folder<br/>and the default pages"]
+    LOAD --> RANK{"Which enabled profiles match?<br/>acf substring outranks icao exact"}
+    RANK -->|"one, at the best rank"| PAGES["Its pages, replacing the default,<br/>or added to it with include_default_screens"]
+    RANK -->|"none, or no identity"| DEF["The default pages<br/>ocr.screens_file"]
+    RANK -->|"two at the best rank"| TIE["The default pages,<br/>and a warning naming both"]
+    PAGES --> SWAP["Every pipeline takes the new pages<br/>and drops its change-gating cache,<br/>and takes the profile's radio boxes,<br/>or the default ones if it has none"]
+    DEF --> SWAP
+    TIE --> SWAP
+    SWAP --> LINE(["One line: aircraft E55P (Phenom300.acf): profile 'phenom300'"])
+    LOST([X-Plane gone]) --> FORGET["The reader forgets that session's ids;<br/>back to the default pages"]
+```
+
+### Why it is shaped like this
+
+**The default is what there was.** `ocr.screens_file` is the default profile,
+and every way of not having a profile -- no folder, an aircraft nobody wrote
+one for, X-Plane not running, an identity that cannot be read -- ends there.
+An install with no profiles behaves exactly as one from before they existed.
+
+**A profile's pages replace the default, not join it.** The request was for
+the default to apply when no profile is found, and the failure being fixed is
+the default's pages applying where they are wrong: kept alongside, the SR22's
+`mfd-main` would still be there to tie with -- or, worse, to win against --
+the Phenom's. `include_default_screens = true` opts back in for a profile that
+only adds a page or two, and then the profile's page wins a name clash.
+
+**The .acf file name outranks the ICAO code.** `acf_ICAO` is set by the
+aircraft's author and is shared by every variant of a type -- every SR22 says
+SR22 -- while the file name is what tells a G1000 variant from a steam-gauge
+one. So a profile matching by file name beats one matching by ICAO code, and a
+generic per-type profile can sit beside a specific one. No standard dataref
+carries the file name, so the plugin publishes it (`glasslinkxp/aircraft/acf`,
+read lazily from `xp.getNthAircraftModel(0)`); with an older plugin it is not
+there and matching is by ICAO code alone, said once as a warning.
+
+**Two matches at one rank match nothing.** The same rule as
+`ScreenLibrary.identify`, for the same reason: guessing between two aircraft's
+pages is how one aircraft's pages get applied to another, which is the bug
+this exists to fix. The warning names both files.
+
+**The gate's cache goes with the old pages.** The change gate serves an
+unchanged cell from cache, and that cache holds the result from *after* page
+lookup -- so a strip read under the SR22's pages would go on publishing the
+SR22's correction for as long as its pixels did not move, and a frame where
+nothing moved skips page lookup altogether. `DisplayPipeline.use_screens`
+therefore resets the gate as it takes the pages, and `tests/test_aircraft.py`
+shows both halves on a synthetic frame: SYSTEM with the reset, ENGINE without
+it. It costs one full read of each strip per aircraft change.
+
+**Re-read on a change, checked on every read.** The folder and the default
+pages are read again whenever the aircraft changes, and also whenever they
+have changed on disk: each identity read also lists the folder and compares
+the names, sizes and modification times of its `*.toml` files and of the
+default pages file with what was last read -- a listing and a few `stat`
+calls, nothing parsed. So a profile saved, created, renamed or deleted takes
+effect within one identity read (about five seconds) for the aircraft already
+loaded. It used to wait for the next aircraft change, which made "save it"
+do nothing at all for the aircraft being flown. There is no file watcher: the
+read that was happening anyway is the trigger, so nothing new runs and
+nothing happens while X-Plane is not up. A file that does not load is
+reported, once, and skipped; the other profiles still load. Re-applying the
+same aircraft's pages resets the change gate like any switch, which costs one
+full read of each strip.
+
+**Cheap, and never in the way.** Two small GETs every five seconds while the
+sim is up, each allowed half a second at most whatever `publish.timeout`
+says, and nothing at all while the monitor says X-Plane is not there -- a
+daemon started before the sim does not knock on a port nobody is listening
+on. A read that fails keeps the pages already in use (flipping to the default
+and back would cost two cache resets and say nothing about the aircraft) and
+backs off to once a minute -- until the monitor reports X-Plane appearing or a
+pop-out being captured, which makes the next read immediate (see *Capturing
+tells the aircraft reader to look*). Both intervals are judgement, not
+measurement. An
+`--image` run has no aircraft and keeps the default pages throughout.
+
+**Radio boxes go with the pages.** A profile's `[radios]` -- where the
+aircraft draws its NAV and COM frequency boxes -- is swapped in by the same
+call that swaps the pages, under the same rule: a matching profile with a
+`[radios]` replaces config.toml's whole (an empty one means "no boxes in this
+aircraft"); a matching profile without one, no match, or a tie, keeps
+config.toml's. Unlike the pages, swapping them drops no cache: the boxes are
+read on every frame outside the gate, so there is nothing stale to drop. A
+line says which boxes are watched whenever that changes, e.g.
+`radio boxes from profile 'sr22': com on pfd, nav on mfd`.
+
+**A container, not a page list.** A profile is where anything
+aircraft-specific goes; pages are only the first thing in it. Top-level
+sections this version does not read are warned about by name rather than
+dropped silently, so a section written for a newer version -- or misspelt --
+says so. Adding one is a name in `profiles.SECTIONS` and a field on
+`profiles.Profile`.
+
 ## Managing the pop-out windows
 
-On unless you turn it off. One pass runs before the capture sources are opened,
-and another whenever a capture reports that its window has closed. It is
-idempotent: over a pair of windows that are already right it enumerates the
-desktop once and touches nothing.
+On unless you turn it off. A pass runs when X-Plane appears on the desktop
+(for `--once`, before the sources are opened), another whenever a capture
+reports that its window has closed, another when a display is captured in a
+look that made no pass (a window that appeared on its own, so it gets sized
+too), and -- while X-Plane is up with a pop-out still missing -- again on the
+backing-off schedule above. It is idempotent: over a pair of windows that are
+already right it enumerates the desktop once and touches nothing. While some
+display is already being captured, a pass does not wait for the windows it
+opens (see *A pass never freezes a live display*).
 
 ```mermaid
 flowchart TD
@@ -77,7 +329,9 @@ flowchart TD
     EACH --> FOUND{"A window whose title<br/>contains window_title?"}
     FOUND -->|yes| SIZE
     FOUND -->|no| FIRE["POST the pop-out command<br/>sim/GPS/g1000n1_popout, g1000n3_popout"]
-    FIRE --> POLL{"Did the window appear<br/>within 5 s?"}
+    FIRE --> WAITQ{"wait_for_open?<br/>false while another display<br/>is being captured"}
+    WAITQ -->|no| REQ(["requested: fired, not waited for;<br/>the monitor attaches it and<br/>a later pass sizes it"])
+    WAITQ -->|yes| POLL{"Did the window appear<br/>within 5 s?"}
     POLL -->|no| MISSING(["missing: the command was taken<br/>but the title does not match"])
     POLL -->|yes| RELIST["Re-read the window list, so the<br/>next display sees what just opened"]
     RELIST --> SIZE
@@ -132,11 +386,14 @@ quietly ignored rather than one that does what it says.
 
 **A closed window is a signal, not something to poll for.** Windows Graphics
 Capture calls `on_closed` when the window it was capturing goes away, so the
-daemon reopens the pop-out on the next cycle -- within about 36 ms at 28 Hz --
-rather than on a timer. Nothing reconnects: a WGC session does not outlive its
-window, so the source is replaced rather than repaired. The only interval
-involved paces a reopen that *failed*, so that a sim which has shut down does
-not have pop-out commands fired at it twelve times a second.
+daemon notices on the next cycle -- within about 36 ms at 28 Hz -- and fires
+the pop-out command then, rather than on a timer. With the other display
+still captured it does not wait for the window, so the new one is attached at
+the next quick look, a quarter of a second later, and sized by its own pass. Nothing reconnects: a WGC session does not outlive its
+window, so the source is replaced rather than repaired. The intervals involved
+only pace what happens when the window does *not* come back -- the two-second
+look, and the backing-off management pass -- so that a sim which has shut down
+does not have pop-out commands fired at it twelve times a second.
 
 That signal is also why the frame slot has to go empty when the window closes.
 It did not, and the bug it hid is the one this recovery exists for: the slot
@@ -159,6 +416,7 @@ flowchart TD
     FRAME([Captured frame]) --> CROP["Crop the softkey strip<br/>fractional geometry from config"]
     CROP --> SPLIT["Split into 12 cells<br/>minus cell padding"]
     SPLIT --> RING["Border-ring median BGR per cell<br/>-> HSV -> black / white / yellow / red<br/>every cell, every frame"]
+    FRAME --> RADIOS["Each configured radio box: crop its standby column,<br/>count cyan in the top and bottom halves<br/>row N only if >= radio_min_fraction<br/>and >= radio_ratio x the other, else 0<br/>every frame, outside the gate"]
     SPLIT --> GATE{"Cell pixels changed<br/>since last frame?"}
 
     GATE -->|"no (the common case)"| CACHE["Reuse the previous result<br/>no OCR at all"]
@@ -195,9 +453,10 @@ flowchart TD
     AGREE -->|yes| CONF["Mark confirmed<br/>value unchanged"]
     AGREE -->|no| REPL["Replace with the page's value"]
 
-    CONF --> OUT([12 labels + 12 backgrounds])
+    CONF --> OUT([12 labels + 12 backgrounds + a row per radio box])
     REPL --> OUT
     RING --> OUT
+    RADIOS --> OUT
 ```
 
 ### Why it is shaped like this
@@ -267,6 +526,96 @@ exactly the ones a page can answer without recognising anything. The page is
 identified once per strip, from cells read at a *higher* bar than the one it
 fills, so an identification is never built on a guess.
 
+## NAV/COM tuning box
+
+The G1000's NAV and COM boxes each have two rows -- NAV1 and NAV2, COM1 and
+COM2 -- with an active and a standby frequency in each. Pressing the NAV or
+COM knob moves the tuning box between the rows, and the row it is on is the
+one the knobs tune. X-Plane publishes the frequencies but not which row is
+selected, so it is read off the screen, like the labels, and published as
+`glasslinkxp/radio/com` and `glasslinkxp/radio/nav`: `1` row 1, `2` row 2,
+`0` unknown. `radios.py` has the rules.
+
+### What is measured
+
+The selected row's **standby** frequency is drawn in cyan, the other row's in
+white. Active frequencies are green or white, whichever row is selected. So
+each box gets one rectangle, under `[radios.<display>]`, over its standby
+column and covering both rows; its top half is row 1, its bottom half row 2.
+In each half the pixels inside the cyan window (`color.radio_hue_min..max`,
+`radio_saturation_min`, `radio_value_min`) are counted, as a fraction of the
+half. One crop, one `cvtColor`, one `inRange` per configured box per frame --
+measured in the One frame flowchart beside the colour stage, outside the gate,
+and for the same reason: it is cheap, and a gate that saw no softkey cell move
+must not be able to hide the tuning box moving.
+
+### Why it is shaped like this
+
+**A relative answer, not a threshold on one half.** Row N wins only if its
+cyan fraction is at least `radio_min_fraction` of its half *and* at least
+`radio_ratio` times the other half's; anything else is `0`. A selected row has
+a whole frequency in cyan and the other row has none, so the comparison has an
+enormous margin wherever the absolute numbers land: a dimmer display, a
+smaller pop-out or a looser rectangle move both halves together. What can
+break it is something that makes both rows cyan or neither -- and then the
+answer is `0`, never the wrong row. A display dimmed until the digits fall
+under `radio_value_min` reads as unknown, not as row 2. With `radio_ratio`
+above 1, which the config insists on, at most one row can win.
+
+**Standby only.** It is the only part of a row whose colour says which row is
+selected. A rectangle that strays over the active column, the COM1/NAV1
+label or the transfer arrow still works -- green sits at hue ~60 against
+cyan's ~90, white has no saturation, and the arrow is cyan only on the
+selected row anyway -- but each of those dilutes the fraction, which is why
+`radio_min_fraction` is small. The test suite reads a rectangle three times
+too wide and reaching into the sky below the box correctly.
+
+**Two aircraft-independent datarefs.** The boxes are in different places in
+different aircraft -- X-Plane's SR22 has COM top right of the PFD and NAV top
+left of the MFD; a C172 has both on the PFD (and the MFD) -- so the rectangles
+live in config.toml as a default and in an aircraft profile as an override.
+The *answer* does not depend on the aircraft, so the datarefs do not carry its
+name or the display's: a Stream Deck button wired to `glasslinkxp/radio/com`
+works in every aircraft without being re-edited. Where a box is on two
+displays, the first display in configured order with an answer gives it
+(pfd before mfd), so a box covered on one display is read from the other; two
+that disagree are logged at DEBUG, because on one G1000 that means one
+rectangle is on the wrong pixels.
+
+**Always published, every cycle that reads a frame.** Both datarefs are
+handed to the publisher on every cycle that has a frame -- `0` for a box
+nobody configured -- and the publisher's own rule (skip a value equal to the
+one last written; forget everything on re-resolving ids or on `reset()`) is
+what makes them reach a restarted X-Plane, the same way the labels do. No
+"send once" path of its own to get wrong.
+
+**No shipped rectangles.** A default rectangle would be a guess about
+somebody else's pop-out from a photo, and a wrong rectangle publishes a
+confident answer about the wrong pixels. `[radios]` is empty unless the user
+fills it; `config.example.toml` and `profiles/example.toml` show the shape,
+commented out.
+
+### What is not verified
+
+The colour window and both thresholds come from **one JPEG screenshot**
+(`docs/images/pfd-mfd.jpg`), not from a capture: the selected standby digits
+measure H 89-91, S 179+, V 114+ there; the box background V ~32; the green
+active frequency H ~60; the PFD's sky H ~115; the MFD's map H ~68; a tight
+rectangle's selected half 0.19-0.23 cyan, a sloppy one's 0.05-0.07, the
+unselected half 0.000 (0.004 where a sloppy rectangle caught a cyan course
+line on the map). JPEG smears colour and a capture does not. Nothing here has
+run against a live frame, and the synthetic frames the tests use draw the
+boxes in plausible colours, not X-Plane's. `dump-radios` prints, for each
+configured box, each row's cyan fraction and the median HSV of its coloured
+pixels of any hue -- the measurement to check the defaults against -- and
+writes the crop, its mask and an overlay of every rectangle on the frame.
+`--profile <name>` measures the boxes that profile selects; `--region
+DISPLAY:BOX:X,Y,W,H` (repeatable) measures exactly the rectangles given,
+saved nowhere -- which is how the GUI's NAV/COM tab checks a box before it is
+saved, and how the rectangles can be tried from a prompt without editing a
+file. The rectangles are drawn there on a captured frame (see
+[GUI.md](GUI.md), *The NAV/COM editor*).
+
 ## Reading the debug output
 
 Every command, verbose or not, opens with which build it is and what it was
@@ -283,7 +632,122 @@ a number, so a dev build cannot be mistaken in a report for a released one. It i
 that a log pasted into an issue answers "which version?" without anyone having
 to ask.
 
-`run -v` then prints one line per cell, after page lookup, so the line always
+### What `run` says while it waits
+
+A live `run` (not `--image`, not `--once`) reports each display's state as it
+changes -- once per change, never once per look -- at INFO, so they show
+without `-v`:
+
+```
+20:26:11 INFO    glasslinkxp.monitor: waiting for X-Plane
+20:27:40 INFO    glasslinkxp.monitor: X-Plane found
+20:27:45 INFO    glasslinkxp.monitor: pfd capturing
+20:27:45 INFO    glasslinkxp.monitor: mfd window not found, waiting
+20:28:02 INFO    glasslinkxp.monitor: mfd capturing
+20:41:17 INFO    glasslinkxp.monitor: pfd window lost, waiting
+```
+
+| line | what it means |
+| --- | --- |
+| `waiting for X-Plane` | no X-Plane window on the desktop. Normal for a daemon started first; it looks again every 2 s. Logged again each time the sim goes away. |
+| `X-Plane found` | X-Plane has appeared. Window management, if on, runs now. |
+| `<display> capturing` | a capture is attached to that display's window; labels follow. |
+| `<display> window not found, waiting` | X-Plane is up but no window title matches that display's -- not popped out yet, or `window_title` does not match it. |
+| `<display> window cannot be captured, waiting: <reason>` | a WARNING: a window may well be there, but building a capture on it failed for the reason given. It keeps trying, and says this once per wait. |
+| `<display> window lost, waiting` | the window closed under its capture. With window management on it is reopened straight away. |
+
+The wording is a contract: the format strings are constants in `monitor.py`,
+and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
+
+### How `run` ends
+
+```
+21:45:02 INFO    glasslinkxp: stdin closed, shutting down
+21:45:02 INFO    glasslinkxp: stopped: publisher, OCR and capture closed
+```
+
+| line | what it means |
+| --- | --- |
+| `stdin closed, shutting down` | `run --stop-on-eof` read end of file on stdin: the GUI pressed Stop, or the GUI itself went away. See *Stopping the daemon* in [GUI.md](GUI.md). |
+| `caught signal N, shutting down` | Ctrl-C, SIGTERM, or the GUI's fallback CTRL_BREAK_EVENT (SIGBREAK). |
+| `stopped: publisher, OCR and capture closed` | the run's `finally` finished -- after a stop, after `--once`, or after an error. A log that ends without it was cut off: killed, not stopped. |
+
+A cycle that raises does not end a long-running `run`:
+
+| line | what it means |
+| --- | --- |
+| `a cycle failed and was skipped; carrying on with the next one ...` | a WARNING with the traceback: something no stage anticipated went wrong in one cycle. The next cycle runs as normal. |
+| `N cycle(s) failed and were skipped since the last report; the latest` | the same failure kept happening: at most one of these every 5 minutes, with the latest traceback, and once more when the run ends if any are uncounted. |
+
+Under `--once` there is no next cycle, so the failure ends the run with a
+non-zero exit code instead.
+
+### Which aircraft, and which pages
+
+Also at INFO, once at startup and then once per aircraft change, or when a
+saved profile changes which pages apply:
+
+```
+20:26:11 INFO    glasslinkxp.aircraft: 1 aircraft profile(s) in C:\Users\me\AppData\Roaming\GlassLinkXP\profiles
+20:27:46 INFO    glasslinkxp.aircraft: aircraft SR22 (Cirrus SR22.acf): no profile matches, using the default pages
+20:52:03 INFO    glasslinkxp.aircraft: aircraft E55P (Phenom300.acf): profile 'phenom300'
+21:30:40 INFO    glasslinkxp.aircraft: aircraft unknown, using the default pages
+```
+
+| line | what it means |
+| --- | --- |
+| `N aircraft profile(s) in <folder>` | what was found at startup; disabled ones are counted separately. |
+| `aircraft <icao> (<acf>): profile '<name>'` | that profile's pages apply now. `<name>` is the file name without `.toml`. |
+| `aircraft <icao> (<acf>): no profile matches, using the default pages` | no enabled profile names this aircraft. |
+| `aircraft <icao> (<acf>): profiles '<a>', '<b>' match equally well, ...` | a WARNING: two profiles match at the same rank, so neither is used. Make one more specific. |
+| `aircraft unknown, using the default pages` | X-Plane has gone, or reported no aircraft yet. |
+| `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once -- only once X-Plane's own `acf_ICAO` is there, since at the main menu and while a flight loads the sim serves no datarefs at all and nothing is concluded. |
+| `skipping a profile that does not load: ...` | a WARNING naming the file and the problem; the other profiles still load. |
+| `aircraft profiles changed on disk; selecting again` | a profile, or the default pages file, was saved, created or deleted; the profile line that follows says what applies now. |
+
+`glasslinkxp profiles --icao <code> --acf <name>` prints the same line for an
+aircraft of your choosing, and `--live` for the one X-Plane has loaded. The
+format strings are constants in `aircraft.py`, and
+`gui/logparse.parse_profile_line` reads them back.
+
+### Which radio row is selected
+
+At INFO, once each time a box's published answer changes:
+
+```
+20:27:47 INFO    glasslinkxp.radios: radio com: 1 (pfd)
+20:27:47 INFO    glasslinkxp.radios: radio nav: 2 (mfd)
+20:31:02 INFO    glasslinkxp.radios: radio com: unknown
+```
+
+and with `-v`, once each time one display's verdict for one box changes,
+with both halves' cyan fractions and the reason:
+
+```
+20:27:47 DEBUG   glasslinkxp.pipeline: pfd radio com: 1  cyan 0.1121 / 0.0000  row 1 is cyan and row 2 is not
+20:31:02 DEBUG   glasslinkxp.pipeline: pfd radio com: 0  cyan 0.0000 / 0.0000  neither row reaches 0.020 cyan
+```
+
+| line | what it means |
+| --- | --- |
+| `radio <box>: <row> (<display>)` | `glasslinkxp/radio/<box>` is now `<row>`, read from `<display>` |
+| `radio <box>: unknown` | it is now `0`: no display showing the box gave an answer |
+| `<display> radio <box>: <row>  cyan <a> / <b>  <reason>` | `-v`: that display's verdict, row 1's and row 2's cyan fractions |
+| `... neither row reaches <n> cyan` | no cyan, or too little: the rectangle is off the box, the box is not drawn, or the display is dimmed below `radio_value_min` |
+| `... both rows have cyan, neither by <n>x` | the rectangle catches cyan in both halves -- usually something cyan near the box, or a rectangle so tall each half takes in part of both rows |
+| `radio <box>: <a> says 1, <b> says 2 -- using <a>` | DEBUG: two displays disagree; one rectangle is wrong |
+| `radio boxes from <source>: com on pfd, ...` | which boxes are watched: at startup, and when an aircraft change swaps them |
+
+The format strings are constants in `radios.py`, and
+`gui/logparse.parse_radio_line` / `parse_radio_detail` read them back;
+`parse_radio_dump` reads what `dump-radios` prints. The `radio <box>` lines
+are what the Run tab's *NAV/COM* row and the tray tooltip show
+(`gui/status.py`); `dump-radios`' blocks are what the NAV/COM tab's verdict
+is.
+
+### One line per cell
+
+`run -v` prints one line per cell, after page lookup, so the line always
 matches the value that gets published:
 
 ```

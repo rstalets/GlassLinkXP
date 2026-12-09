@@ -80,7 +80,7 @@ def load_truth(path: str | Path) -> list[TuningCase]:
 
     p = Path(path)
     try:
-        text = p.read_text(encoding="utf-8")
+        text = p.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise TuningError(f"could not read {p}: {exc}") from exc
     try:

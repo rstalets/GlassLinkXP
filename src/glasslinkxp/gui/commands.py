@@ -6,10 +6,11 @@ reasons:
 
 * ``cmd_run`` installs SIGINT/SIGTERM handlers, and ``signal.signal`` only
   works on the main thread -- which Tk owns.
-* Stopping is then a signal rather than a flag the run loop has to poll, so
-  the daemon shuts down through the same path Ctrl-C uses and the ``finally``
+* Stopping is then something the operating system delivers -- the daemon's
+  stdin closing (``run --stop-on-eof``), with a signal as the fallback -- so
+  the daemon shuts down through the same path Ctrl-C uses, the ``finally``
   block that closes the publisher, the Tesseract API and the capture sources
-  still runs.
+  still runs, and a GUI that dies takes its daemon with it.
 * An OCR or capture crash takes the child down, not the window the user is
   looking at.
 
@@ -39,6 +40,7 @@ class Option:
     flag: str
     #: flag   -- passed on its own when true
     #: value  -- passed as "--flag value"
+    #: multi  -- a list, passed as "--flag a --flag b" (argparse's append)
     kind: str = "value"
     label: str = ""
     help: str = ""
@@ -48,8 +50,9 @@ class Option:
     required: bool = False
 
     def __post_init__(self) -> None:
-        if self.kind not in ("flag", "value"):
-            raise ValueError(f"{self.key}: kind must be 'flag' or 'value', got {self.kind!r}")
+        if self.kind not in ("flag", "value", "multi"):
+            raise ValueError(
+                f"{self.key}: kind must be 'flag', 'value' or 'multi', got {self.kind!r}")
         if not self.label:
             object.__setattr__(self, "label", self.key.replace("_", " "))
 
@@ -72,6 +75,9 @@ class CommandSpec:
     #: each tab knowing which of its own fields that is. Read by
     #: :func:`output_folder`.
     output_option: str = ""
+    #: Arguments the GUI always passes, straight after the subcommand's name,
+    #: whatever the form says. Not options: there is nothing to choose.
+    fixed_args: tuple[str, ...] = ()
 
     def option(self, key: str) -> Option:
         for option in self.options:
@@ -94,12 +100,20 @@ IMAGE = Option(
 )
 
 
+#: How the GUI stops the daemon: it holds the child's stdin open and closes it
+#: (``CommandRunner(stop_by_closing_stdin=True)``). The two halves are pinned
+#: together by ``tests/test_gui_app.py``: a daemon started with this flag and
+#: stdin at DEVNULL would stop the moment it started.
+STOP_ON_EOF = "--stop-on-eof"
+
+
 RUN = CommandSpec(
     name="run",
     title="Run",
     summary="Capture, read the softkey strip and publish the labels, continuously.",
     long_running=True,
     needs_windows=True,
+    fixed_args=(STOP_ON_EOF,),
     options=(
         IMAGE,
         Option("publisher", "--publisher", label="Publish to",
@@ -176,6 +190,27 @@ DUMP_COLORS = CommandSpec(
     ),
 )
 
+DUMP_RADIOS = CommandSpec(
+    name="dump-radios",
+    title="Radio boxes",
+    summary="Measure each configured NAV/COM frequency box: how much of each row is cyan, "
+            "the median colour of its coloured text, and which row reads as selected.",
+    needs_windows=True,
+    output_option="out",
+    options=(
+        IMAGE,
+        Option("out", "--out", label="Output folder", default="radios",
+               help="Where the crop, mask and overlay PNGs are written."),
+        Option("profile", "--profile", label="Aircraft profile",
+               help="Measure the boxes this profile selects (its file name without .toml) "
+                    "instead of the ones in config.toml."),
+        Option("region", "--region", kind="multi", label="Rectangles as drawn",
+               help="Measure these rectangles (DISPLAY:BOX:X,Y,W,H, written by "
+                    "config.region_argument) instead of any saved ones -- how the NAV/COM "
+                    "tab checks a box before it is saved."),
+    ),
+)
+
 BENCH = CommandSpec(
     name="bench",
     title="Benchmark",
@@ -191,7 +226,9 @@ BENCH = CommandSpec(
 SCREEN_TEMPLATE = CommandSpec(
     name="screen-template",
     title="Screen template",
-    summary="Read the display and print a [[screen]] block ready to paste into screens.toml.",
+    summary="Read the display and print a [[screen]] block ready to paste into screens.toml "
+            "-- or, for a page only one aircraft has, into that aircraft's profile (the "
+            "Aircraft tab's \"Record a page\" does that).",
     needs_windows=True,
     options=(
         IMAGE,
@@ -199,6 +236,22 @@ SCREEN_TEMPLATE = CommandSpec(
                help="Which display to read."),
         Option("name", "--name", label="Page name", default="unnamed-page",
                help="A name for this softkey page, e.g. 'xpdr-code'."),
+    ),
+)
+
+PROFILES = CommandSpec(
+    name="profiles",
+    title="Aircraft profiles",
+    summary="List the aircraft profiles, any that did not load, and which one an aircraft "
+            "would select -- the same words `run` logs when the aircraft changes.",
+    options=(
+        Option("icao", "--icao", label="ICAO code",
+               help="The aircraft's ICAO type code, as X-Plane reports it in "
+                    "sim/aircraft/view/acf_ICAO -- E55P for a Phenom 300, SR22 for a Cirrus."),
+        Option("acf", "--acf", label=".acf file name",
+               help="The aircraft's .acf file name, e.g. Phenom300.acf."),
+        Option("live", "--live", kind="flag", label="Ask X-Plane",
+               help="Read the loaded aircraft from the running X-Plane instead."),
     ),
 )
 
@@ -226,8 +279,8 @@ SYNTH = CommandSpec(
 )
 
 COMMANDS: tuple[CommandSpec, ...] = (
-    RUN, LIST_WINDOWS, MANAGE_WINDOWS, CALIBRATE, DUMP_CELLS, DUMP_COLORS,
-    BENCH, SCREEN_TEMPLATE, TUNE, SYNTH,
+    RUN, LIST_WINDOWS, MANAGE_WINDOWS, CALIBRATE, DUMP_CELLS, DUMP_COLORS, DUMP_RADIOS,
+    BENCH, SCREEN_TEMPLATE, PROFILES, TUNE, SYNTH,
 )
 
 BY_NAME: dict[str, CommandSpec] = {spec.name: spec for spec in COMMANDS}
@@ -271,6 +324,7 @@ def build_argv(
     if verbose:
         argv.append("-v")
     argv.append(spec.name)
+    argv += spec.fixed_args
 
     values = values or {}
     for option in spec.options:
@@ -278,6 +332,14 @@ def build_argv(
         if option.kind == "flag":
             if raw:
                 argv.append(option.flag)
+            continue
+        if option.kind == "multi":
+            items = [] if raw is None else [raw] if isinstance(raw, str) else list(raw)
+            texts = [str(item).strip() for item in items if str(item).strip()]
+            if not texts and option.required:
+                raise MissingOption(f"{spec.title}: {option.label} is required")
+            for text in texts:
+                argv += [option.flag, text]
             continue
         text = "" if raw is None else str(raw).strip()
         if not text:

@@ -23,13 +23,15 @@ from typing import Any
 from dataclasses import replace
 
 from ..color import BACKGROUND_NAMES, BLACK
-from ..config import StripGeometry
-from . import checks, commands, configio, geometry, schema, wizard
+from ..config import RadioRegion, StripGeometry, region_argument
+from ..profiles import ProfileError
+from . import autostart, checks, commands, configio, geometry, profileio, schema, status, wizard
 from .logparse import (
     classify,
     parse_calibration,
     parse_colors,
-    parse_health,
+    parse_profile_line,
+    parse_radio_dump,
     parse_row,
     parse_screen_block,
     parse_tuning_result,
@@ -39,12 +41,14 @@ from .runner import Event, Failed, Finished, Line, Started
 from .widgets import (
     CELL_COLORS,
     HELP_COLOR,
+    RADIO_COLORS,
     WARN_COLOR,
     GeometryCanvas,
     HintEntry,
     ImageView,
     LabelBoard,
     OutputPane,
+    RegionCanvas,
     ScrollableFrame,
     help_label,
     section_heading,
@@ -187,7 +191,8 @@ class StartTab(Tab):
             self.setup_button.configure(text="Start setup")
             self.setup_note.configure(
                 text=f"{total} steps: find the windows, line up the softkey strip, check "
-                     "what is being read, then publish to X-Plane."
+                     "what is being read, optionally mark the NAV/COM boxes, then publish "
+                     "to X-Plane."
             )
 
     def _start_setup(self) -> None:
@@ -229,12 +234,20 @@ class RunTab(Tab):
         # disagree about one setting would be worse than none -- the same
         # reasoning as the two debug-output checkboxes below.
         self.publisher = app.publisher
-        self.hz = tk.StringVar(value="")
+        # The rate and the timings switch are the app's too, for the same
+        # reason, and because a daemon started from the tray or at login goes
+        # through this tab's start() and must use what the tab shows.
+        self.hz = app.run_hz
         self.once = tk.BooleanVar(value=False)
-        self.timing = tk.BooleanVar(value=False)
+        self.timing = app.run_timing
         self.state_text = tk.StringVar(value="Stopped")
         self._boards: dict[str, LabelBoard] = {}
-        self._health: dict[str, bool] = {}
+        #: The app's, not this tab's: the Aircraft and NAV/COM tabs and the
+        #: tray describe the daemon from it too. This tab feeds it, because
+        #: this tab owns the daemon's output.
+        self.status = app.daemon_status
+        self.aircraft_text = tk.StringVar(value="-")
+        self.radio_text = tk.StringVar(value="-")
         #: What this tab believes the daemon is doing. Kept rather than asking
         #: the process, because output is drained a poll behind the process
         #: itself: between the child exiting and Finished arriving, the last
@@ -270,21 +283,141 @@ class RunTab(Tab):
         ttk.Checkbutton(controls, text="Debug output", variable=self.app.verbose,
                         command=self._verbose_changed).pack(side="left", padx=(8, 0))
 
+        # One line, where it used to be two: the row below took the other,
+        # and every line packed above the log is a line the log loses at the
+        # window's minimum size (see _build_background).
         help_label(
             self,
-            "Publish to: leave it empty to use the configuration's setting. 'console' prints "
-            "the labels without touching X-Plane -- the safe thing to watch first. Debug "
-            "output adds a line per cell: what was read, what it snapped to, confidence.",
+            "Publish to: empty uses the configuration's setting; 'console' only prints the "
+            "labels, without touching X-Plane -- the safe thing to watch first.",
             width=900,
-        ).pack(anchor="w", pady=(6, 8))
+        ).pack(anchor="w", pady=(6, 2))
+
+        # What the daemon has said about itself beyond the labels. X-Plane and
+        # the windows are the state line beside Start; this is the aircraft
+        # and the NAV/COM rows.
+        facts = ttk.Frame(self)
+        facts.pack(fill="x", pady=(0, 6))
+        for column, (title, variable) in enumerate((
+                ("Aircraft", self.aircraft_text), ("NAV/COM", self.radio_text))):
+            ttk.Label(facts, text=title, foreground=HELP_COLOR).grid(
+                row=0, column=2 * column, sticky="w", padx=(0 if column == 0 else 14, 4))
+            ttk.Label(facts, textvariable=variable).grid(row=0, column=2 * column + 1,
+                                                         sticky="w")
 
         self.boards = ttk.Frame(self)
         self.boards.pack(fill="x")
 
-        self.output = OutputPane(self, height=13)
-        self.output.pack(fill="both", expand=True, pady=(10, 0))
+        self._build_background()
+
+        # Asks for fewer lines than it used to (13): it expands into whatever
+        # the window has, and a smaller request is what lets the section
+        # above fit at the window's minimum size without squeezing it out.
+        self.output = OutputPane(self, height=6)
+        self.output.pack(fill="both", expand=True, pady=(8, 0))
 
         app.on_config_changed(self.refresh)
+        app.on_config_changed(self.refresh_autostart)
+        self.refresh_autostart()
+
+    # -- running in the background -------------------------------------------
+
+    def _build_background(self) -> None:
+        """Closing to the tray, starting on open, and starting at login.
+
+        On this tab because all three are about when the daemon runs, which
+        is what this tab is for -- and Start, which every one of them ends up
+        pressing, is the button at the top of it.
+
+        One row, plus a line of notes only when there is something to say,
+        and kept that short on purpose: it is packed before the output pane,
+        and pack gives space in packing order, so every line here is a line
+        the log loses at the window's minimum size. A first version with a
+        row per checkbox and a permanent note left the log one line tall at
+        940x640 (seen under Xvfb).
+        """
+        frame = ttk.LabelFrame(self, text="In the background", padding=(8, 0, 8, 2))
+        frame.pack(fill="x", pady=(6, 0))
+        self.close_to_tray_box = ttk.Checkbutton(
+            frame, text="Close to the tray", variable=self.app.close_to_tray,
+            command=self._background_changed)
+        self.close_to_tray_box.grid(row=0, column=0, sticky="w")
+        self.start_on_open_box = ttk.Checkbutton(
+            frame, text="Start monitoring when opened", variable=self.app.start_on_open,
+            command=self._background_changed)
+        self.start_on_open_box.grid(row=0, column=1, sticky="w", padx=(16, 0))
+        #: Not a preference: whether this is ticked is read back from the
+        #: registry every time (see autostart.py), and this variable only
+        #: mirrors it.
+        self.autostart = tk.BooleanVar(value=False)
+        self.autostart_box = ttk.Checkbutton(
+            frame, text="Start with Windows, in the tray, monitoring", variable=self.autostart,
+            command=self._autostart_toggled)
+        self.autostart_box.grid(row=0, column=2, sticky="w", padx=(16, 0))
+        self.autostart_fix = ttk.Button(frame, text="Point it at this install",
+                                        command=self._autostart_fix)
+        self.autostart_note = ttk.Label(frame, text="", foreground=HELP_COLOR,
+                                        wraplength=880, justify="left")
+        if self.app.tray is None:
+            self.close_to_tray_box.configure(state="disabled")
+
+    def _background_changed(self) -> None:
+        # Saved at once rather than on close: a window that is closed to the
+        # tray and then ended by a Windows logoff never reaches on_close.
+        self.app.save_prefs()
+
+    def autostart_command(self) -> str:
+        """What we would register for this install and the open config file."""
+        return autostart.build_command(autostart.windowless_interpreter(),
+                                       self.app.config_argument())
+
+    def autostart_status(self) -> autostart.Status:
+        return autostart.status(self.app.registry, self.autostart_command())
+
+    def refresh_autostart(self) -> None:
+        current = self.autostart_status()
+        self.autostart.set(current.enabled)
+        self.autostart_box.configure(
+            state="disabled" if current.state == autostart.UNAVAILABLE else "normal")
+        notes = []
+        if current.state in (autostart.STALE, autostart.UNAVAILABLE):
+            # ON and OFF are what the tick says; only these need words.
+            notes.append(current.describe())
+        if self.app.tray is None:
+            notes.append("The tray icon is only used on Windows, so here closing the "
+                         "window always quits.")
+        self.autostart_note.configure(
+            text=" ".join(notes),
+            foreground=WARN_COLOR if current.state == autostart.STALE else HELP_COLOR)
+        if notes:
+            self.autostart_note.grid(row=1, column=0, columnspan=4, sticky="w")
+        else:
+            self.autostart_note.grid_remove()
+        if current.state == autostart.STALE:
+            self.autostart_fix.grid(row=0, column=3, sticky="w", padx=(12, 0))
+        else:
+            self.autostart_fix.grid_remove()
+
+    def _autostart_toggled(self) -> None:
+        registry = self.app.registry
+        if registry is None:
+            self.refresh_autostart()
+            return
+        try:
+            if self.autostart.get():
+                autostart.enable(registry, self.autostart_command())
+                self.app.set_status("GlassLinkXP will start in the notification area when you "
+                                    "log in.")
+            else:
+                autostart.disable(registry)
+                self.app.set_status("GlassLinkXP will no longer start when you log in.")
+        except OSError as exc:
+            self.app.set_status(f"Could not change the startup entry: {exc}", "error")
+        self.refresh_autostart()
+
+    def _autostart_fix(self) -> None:
+        self.autostart.set(True)
+        self._autostart_toggled()
 
     # -- boards --------------------------------------------------------------
 
@@ -322,6 +455,9 @@ class RunTab(Tab):
             # The daemon would refuse this config on startup anyway; saying so
             # here means the reason is on screen next to the settings that
             # caused it, rather than in a log the user has to go and find.
+            # Started from the tray or at login, that screen is hidden: bring
+            # it back first, or the dialog has nothing to sit on.
+            self.app.show_window()
             messagebox.showerror(
                 "GlassLinkXP",
                 f"The configuration will not load:\n\n{problem}\n\nFix it on the Settings tab.",
@@ -330,7 +466,6 @@ class RunTab(Tab):
             return
         for board in self._boards.values():
             board.set_idle("...")
-        self._health = {}
         if self.app.start_daemon(values, self.on_event):
             self._set_running(True)
 
@@ -352,11 +487,22 @@ class RunTab(Tab):
             self.app.set_status(f"Debug output {state}.")
 
     def _set_running(self, running: bool) -> None:
+        """The daemon started or stopped: everything it said is forgotten.
+
+        Only on a real change, because Start sets this and the Started event
+        that follows sets it again -- and forgetting on the second would
+        throw away whatever the daemon logged in between.
+        """
+        changed = running != self._running or running != self.status.running
         self._running = running
         self.start_button.configure(state="disabled" if running else "normal")
         self.stop_button.configure(state="normal" if running else "disabled")
-        self.state_text.set("Running" if running else "Stopped")
-        self.state_label.configure(foreground="#14670f" if running else HELP_COLOR)
+        if changed:
+            if running:
+                self.status.start()
+            else:
+                self.status.stop()
+        self._show_status()
 
     def on_event(self, event: Event) -> None:
         if isinstance(event, Started):
@@ -368,6 +514,7 @@ class RunTab(Tab):
             self.output.append(event.message, "error")
             self.app.set_status(event.message, "error")
             self._set_running(False)
+            self.app.monitoring_ended(None, event.message)
             return
         if isinstance(event, Finished):
             self.output.append(f"-- daemon stopped, exit code {event.returncode} --",
@@ -380,6 +527,7 @@ class RunTab(Tab):
                 else f"The daemon exited with code {event.returncode}. The output says why.",
                 "info" if event.returncode in (0, 130) else "error",
             )
+            self.app.monitoring_ended(event.returncode)
             return
         if not isinstance(event, Line):
             return
@@ -390,25 +538,46 @@ class RunTab(Tab):
             board = self._boards.get(row.display)
             if board is not None:
                 board.update_cells(row.labels, row.backgrounds)
-            self._health[row.display] = True
-            self._update_state()
+            if self._running and self.status.saw_frames(row.display):
+                self._show_status()
             return
-        health = parse_health(event.text)
-        if health is not None:
-            display, healthy = health
-            self._health[display] = healthy
-            self._update_state()
+        # Not while stopped: output is drained a poll behind the process, and
+        # the last lines of a daemon already seen to stop must not describe it
+        # as running again.
+        if self._running and self.status.feed(event.text):
+            self._show_status()
 
-    def _update_state(self) -> None:
-        if not self._running:
-            return
-        starved = sorted(key for key, ok in self._health.items() if not ok)
-        if starved:
-            self.state_text.set(f"No frames from {', '.join(starved)}")
-            self.state_label.configure(foreground="#8a5300")
-        else:
-            self.state_text.set("Running")
-            self.state_label.configure(foreground="#14670f")
+    #: The state label's colour for each ``status`` level.
+    LEVEL_COLORS = {
+        status.STOPPED: HELP_COLOR,
+        status.WAITING: "#2f6db3",
+        status.WARNING: "#8a5300",
+        status.RUNNING: "#14670f",
+    }
+
+    def _show_status(self) -> None:
+        """Show what :attr:`status` says -- here, on the icon, and to every
+        tab listening -- from the one object, so none can disagree."""
+        current = self.status
+        self.state_text.set(current.state_line())
+        self.state_label.configure(foreground=self.LEVEL_COLORS.get(current.level, HELP_COLOR))
+        self.aircraft_text.set(current.aircraft_text())
+        self.radio_text.set(current.radio_text())
+        # Back to waiting for X-Plane: the boards held the last frame of a sim
+        # that has gone, which read as labels still being live. Blanked once,
+        # on the change, as Start does; the next label row refills them.
+        waiting = current.waiting_for_xplane
+        if waiting and not getattr(self, "_boards_waiting", False):
+            for board in self._boards.values():
+                board.set_idle("...")
+        self._boards_waiting = waiting
+        self.app.monitoring_changed(
+            current.running, healthy=current.level != status.WARNING,
+            detail=current.state_line() if current.running else "",
+            waiting=current.level == status.WAITING,
+            aircraft=current.aircraft_short(), radios=current.radio_short(),
+        )
+        self.app.notify_daemon_status()
 
 
 # ---------------------------------------------------------------------------
@@ -1223,6 +1392,565 @@ class CalibrateTab(Tab):
 
 
 # ---------------------------------------------------------------------------
+# NAV/COM boxes
+# ---------------------------------------------------------------------------
+
+
+#: The NAV/COM tab's "Save to" choices: config.toml's [radios], which every
+#: aircraft without boxes of its own uses, or "Profile: <key>".
+DEFAULT_TARGET = "Default (config.toml)"
+PROFILE_TARGET_PREFIX = "Profile: "
+#: Shown in "Save to" when the profile the boxes were drawn for has gone from
+#: the folder: not a target, so Save refuses until one is chosen.
+NO_TARGET = "(choose where to save)"
+
+#: How each box is named on screen, in RADIO_BOXES order.
+RADIO_BOX_LABELS = {"com": "COM", "nav": "NAV"}
+
+
+class RadiosTab(Tab):
+    """Draw where the NAV and COM frequency boxes are, and see what they read.
+
+    A sibling of the Calibrate tab rather than more of it. The strip editor is
+    one rectangle per display with cells, a three-step walk and a "copy the
+    PFD's" link; these are up to two plain rectangles per display, and they
+    belong to an *aircraft* -- the SR22 has COM on the PFD and NAV on the MFD,
+    a C172 both on each -- so they need somewhere to be saved to that the
+    strip never does: config.toml's ``[radios]`` (every aircraft without its
+    own) or one aircraft's profile. Folding that choice, and ``dump-radios``'s
+    verdict, into the strip's step panel would make both harder to follow.
+
+    What it shares with the Calibrate tab is the part that must not differ:
+    the picture (``calibrate``'s ``<display>_raw.png``, the same folder), and
+    the drawing code (``widgets.RegionCanvas`` is a ``GeometryCanvas``).
+
+    The verdict is ``dump-radios``'s, spawned, never computed here. A box that
+    has not been saved is measured with ``--region``, exactly as drawn; once
+    saved, with ``--profile`` when the target is a profile, so the check is of
+    what the daemon will actually select.
+    """
+
+    tab_title = "NAV/COM"
+
+    def __init__(self, app) -> None:
+        super().__init__(app)
+        self.display = tk.StringVar(value="")
+        self.box = tk.StringVar(value="com")
+        self.target = tk.StringVar(value=DEFAULT_TARGET)
+        self.picture_dir = tk.StringVar(value=str(app.project_root / "calibration"))
+        self.out = str(app.project_root / "radios")
+        #: (display, box) -> (x, y, w, h): every box of the target, as drawn.
+        self._regions: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+        #: The same, as the target holds it on disk; None for a profile with
+        #: no [radios] of its own (config.toml's apply to it).
+        self._saved: dict[tuple[str, str], tuple[float, float, float, float]] | None = {}
+        #: What the last check measured, and the boxes it was asked about.
+        self._dumps: list = []
+        self._measured: dict[tuple[str, str], tuple[float, float, float, float]] = {}
+        self._profiles: dict[str, Path] = {}
+        self._picture_stamp: tuple[str, int | None] | None = None
+
+        controls = ttk.Frame(self)
+        controls.pack(fill="x")
+        ttk.Button(controls, text="Take a picture", width=15,
+                   command=self.take_picture).pack(side="left")
+        ttk.Label(controls, text="Display").pack(side="left", padx=(12, 4))
+        self.display_box = ttk.Combobox(controls, textvariable=self.display,
+                                        state="readonly", width=7)
+        self.display_box.pack(side="left")
+        self.display_box.bind("<<ComboboxSelected>>", lambda _e: self._show_box())
+        ttk.Label(controls, text="Box").pack(side="left", padx=(12, 4))
+        for box in RADIO_BOX_LABELS:
+            ttk.Radiobutton(controls, text=RADIO_BOX_LABELS[box], value=box,
+                            variable=self.box, command=self._show_box).pack(side="left")
+        self.clear_button = ttk.Button(controls, text="Clear this box", command=self.clear_box)
+        self.clear_button.pack(side="left", padx=(10, 0))
+        ttk.Button(controls, text="Open folder", width=12,
+                   command=self._open_folder).pack(side="right")
+
+        saving = ttk.Frame(self)
+        saving.pack(fill="x", pady=(6, 0))
+        ttk.Label(saving, text="Save to").pack(side="left")
+        self.target_box = ttk.Combobox(saving, textvariable=self.target, state="readonly",
+                                       width=30)
+        self.target_box.pack(side="left", padx=(4, 0))
+        self.target_box.bind("<<ComboboxSelected>>", lambda _e: self._target_chosen())
+        #: The target the boxes on screen belong to, so a switch can tell
+        #: whether there are drawn boxes it would otherwise throw away.
+        self._shown_target = DEFAULT_TARGET
+        #: The profile the unsaved boxes were drawn for, when it has gone
+        #: from the folder since; None otherwise. While set, Save refuses.
+        self._lost_target: str | None = None
+        self.save_button = ttk.Button(saving, text="Save", width=8, command=self.save)
+        self.save_button.pack(side="left", padx=(8, 0))
+        ttk.Button(saving, text="Check", width=8, command=self.check).pack(side="left",
+                                                                           padx=(4, 0))
+        self.inherit_button = ttk.Button(saving, text="Use config.toml's boxes",
+                                         command=self.use_default_boxes)
+        self.target_note = ttk.Label(saving, text="", foreground=HELP_COLOR)
+        self.target_note.pack(side="left", padx=(10, 0))
+
+        # Packed before the pictures, along the bottom: pack hands out space
+        # in packing order, and the pictures would otherwise take all of it at
+        # the window's minimum size and leave the numbers dump-radios prints
+        # -- the median hue the thresholds are checked against -- no room.
+        self.output = OutputPane(self, height=3)
+        self.output.pack(side="bottom", fill="x", pady=(6, 0))
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, pady=(6, 0))
+        self.picture = RegionCanvas(
+            body, on_change=self._from_canvas, allow_draw=True, height=220,
+            placeholder="Press \"Take a picture\" to capture the display, then drag a box "
+                        "over the standby column of the box -- both rows.",
+        )
+        self.picture.pack(side="left", fill="both", expand=True)
+
+        side = ttk.Frame(body, padding=(PAD, 0, 0, 0), width=300)
+        side.pack(side="right", fill="y")
+        self.closeup = RegionCanvas(
+            side, on_change=self._from_canvas, allow_draw=False, zoom_to_strip=True,
+            height=100, placeholder="The box, magnified. Cover the STANDBY frequencies "
+                                    "of both rows; the dashed line splits row 1 from row 2.",
+        )
+        self.closeup.pack(fill="x")
+        measured = ttk.LabelFrame(side, text="  What dump-radios measured  ", padding=4)
+        measured.pack(fill="both", expand=True, pady=(4, 0))
+        # The verdict above the pictures: at the window's minimum size it is
+        # the pictures, not the sentence, that can afford to be cut short.
+        self.verdict = ttk.Label(measured, text="Not checked yet.", wraplength=285,
+                                 justify="left")
+        self.verdict.pack(anchor="w")
+        self.live = ttk.Label(measured, text="", foreground=HELP_COLOR, wraplength=285,
+                              justify="left")
+        self.live.pack(anchor="w")
+        pictures = ttk.Frame(measured)
+        pictures.pack(fill="both", expand=True, pady=(4, 0))
+        # True resolution: these are the pixels counted and the pixels that
+        # counted as cyan, and a smoothed shrink of a mask is a different mask.
+        self.crop_view = ImageView(pictures, placeholder="crop", allow_shrink=False)
+        self.crop_view.pack(side="left", fill="both", expand=True)
+        self.mask_view = ImageView(pictures, placeholder="cyan", allow_shrink=False)
+        self.mask_view.pack(side="left", fill="both", expand=True, padx=(4, 0))
+
+        app.on_config_changed(self.refresh)
+        app.on_profiles_changed(self.refresh)
+        app.on_daemon_status(self._show_live)
+
+    # -- targets -------------------------------------------------------------
+
+    def _displays(self) -> list[str]:
+        return self.app.display_keys()
+
+    def profile_folder(self) -> Path:
+        return profileio.folder(self.app.document, self.app.config_path)
+
+    def target_key(self) -> str | None:
+        """The profile saved to, or None for config.toml."""
+        value = self.target.get()
+        if value.startswith(PROFILE_TARGET_PREFIX):
+            key = value[len(PROFILE_TARGET_PREFIX):]
+            return key if key in self._profiles else None
+        return None
+
+    def refresh(self) -> None:
+        keys = self._displays()
+        self.display_box.configure(values=keys)
+        if self.display.get() not in keys:
+            self.display.set(keys[0] if keys else "")
+        found = profileio.list_profiles(self.profile_folder(), keys)
+        self._profiles = {p.key: p.path for p in found.profiles}
+        choices = [DEFAULT_TARGET, *(PROFILE_TARGET_PREFIX + k for k in self._profiles)]
+        self.target_box.configure(values=choices)
+        if self.target.get() not in choices and self.target.get() != NO_TARGET:
+            lost = self.target.get().removeprefix(PROFILE_TARGET_PREFIX)
+            if self.unsaved():
+                # Falling back to config.toml here would keep one aircraft's
+                # boxes on screen with Save now pointing at the default --
+                # so one press would apply them to every aircraft.
+                self._lost_target = lost
+                self.target.set(NO_TARGET)
+                self.app.set_status(
+                    f"The profile '{lost}' is no longer in the profiles folder. The boxes "
+                    "you drew for it are still here: choose where to save them in Save to.",
+                    "warning")
+                self._show_box()
+                self._show_live()
+                return
+            self.target.set(DEFAULT_TARGET)
+        if self._lost_target is not None:
+            self._show_box()
+            self._show_live()
+            return
+        if self.unsaved():
+            # Something else changed the configuration (a save on another
+            # tab): keep the boxes being drawn here, and only re-read what
+            # they are compared against.
+            try:
+                self._saved = self._saved_regions()
+            except Exception:  # noqa: BLE001 - load_target reports it on the next switch
+                pass
+            self._show_box()
+        else:
+            self.load_target()
+        self._show_live()
+
+    def select_target(self, key: str | None) -> None:
+        """Point the editor at a profile (or config.toml, for None)."""
+        self.refresh()
+        self.target.set(DEFAULT_TARGET if key is None or key not in self._profiles
+                        else PROFILE_TARGET_PREFIX + key)
+        self.load_target()
+
+    def _saved_regions(self):
+        """The target's boxes as saved, or None for a profile without any."""
+        key = self.target_key()
+        if key is None:
+            regions = configio.radios_in(self.app.document)
+        else:
+            regions = profileio.radios_of(self._profiles[key].read_text(encoding="utf-8-sig"))
+            if regions is None:
+                return None
+        return {(r.display, r.box): (r.x, r.y, r.w, r.h) for r in regions}
+
+    def _target_chosen(self) -> None:
+        """A new "Save to" was picked. Boxes drawn and not saved are offered
+        to the new target rather than thrown away: drawing first and then
+        deciding where they belong is the natural order."""
+        chosen = self.target.get()
+        if chosen == self._shown_target and self._lost_target is None:
+            return
+        self._lost_target = None
+        drawn = self.unsaved() and bool(self._regions)
+        if drawn and messagebox.askyesno(
+            "GlassLinkXP",
+            f"Keep the boxes you have drawn, to save them to {chosen}?\n\n"
+            "No shows the boxes it already has instead.",
+            parent=self.app.root,
+        ):
+            try:
+                self._saved = self._saved_regions()
+            except Exception as exc:  # noqa: BLE001 - a broken file is a message to show
+                self.app.set_status(f"Could not read the boxes from {chosen}: {exc}", "error")
+                self._saved = {}
+            self._shown_target = chosen
+            self._show_box()
+            return
+        self.load_target()
+
+    def load_target(self) -> None:
+        self._lost_target = None
+        if self.target.get() == NO_TARGET:
+            self.target.set(DEFAULT_TARGET)
+        self._shown_target = self.target.get()
+        try:
+            saved = self._saved_regions()
+        except Exception as exc:  # noqa: BLE001 - a broken file is a message to show
+            self._saved = {}
+            self._regions = {}
+            self.app.set_status(f"Could not read the boxes from {self.target.get()}: {exc}",
+                                "error")
+        else:
+            self._saved = saved
+            self._regions = dict(saved or {})
+        self._dumps, self._measured = [], {}
+        self._load_picture()
+        self._show_box()
+
+    def _load_picture(self) -> None:
+        """The display's picture, re-read only when it is a different file or
+        a newer picture -- this runs on every change of display or box."""
+        raw = Path(self.picture_dir.get()) / f"{self.display.get()}_raw.png"
+        try:
+            stamp = (str(raw), raw.stat().st_mtime_ns)
+        except OSError:
+            stamp = (str(raw), None)
+        if stamp == self._picture_stamp:
+            return
+        self._picture_stamp = stamp
+        path = raw if stamp[1] is not None else None
+        self.picture.set_frame(path)
+        self.closeup.set_frame(path)
+
+    # -- the box -------------------------------------------------------------
+
+    def current(self) -> tuple[str, str]:
+        return (self.display.get(), self.box.get())
+
+    def _show_box(self) -> None:
+        """Show the selected display's picture with the selected box editable."""
+        self._load_picture()
+        key = self.current()
+        rect = self._regions.get(key)
+        geometry_ = geometry.region_geometry(*rect) if rect else None
+        label = RADIO_BOX_LABELS.get(key[1], key[1].upper())
+        color = RADIO_COLORS.get(key[1], "#ffffff")
+        others = [(RADIO_BOX_LABELS.get(b, b.upper()), r, RADIO_COLORS.get(b, "#ffffff"))
+                  for (d, b), r in sorted(self._regions.items()) if d == key[0] and b != key[1]]
+        for canvas in (self.picture, self.closeup):
+            canvas.set_style(label, color)
+            canvas.set_others(others)
+            canvas.set_geometry(geometry_)
+        self.clear_button.configure(state="normal" if rect else "disabled")
+        self._show_target_note()
+        self._show_verdict()
+
+    def _from_canvas(self, value: StripGeometry) -> None:
+        self._regions[self.current()] = geometry.region_fractions(value)
+        for canvas in (self.picture, self.closeup):
+            canvas.set_geometry(value)
+        self.clear_button.configure(state="normal")
+        self._show_target_note()
+        self._show_verdict()
+
+    def clear_box(self) -> None:
+        self._regions.pop(self.current(), None)
+        self._show_box()
+        self.app.set_status("Box cleared. Save to remove it from "
+                            f"{self.target.get().removeprefix(PROFILE_TARGET_PREFIX)}.")
+
+    def regions(self) -> list[RadioRegion]:
+        """Every box of the target, as drawn, in a stable order."""
+        return [RadioRegion(display, box, *rect)
+                for (display, box), rect in sorted(self._regions.items())]
+
+    def unsaved(self) -> bool:
+        return self._regions != (self._saved or {})
+
+    def _show_target_note(self) -> None:
+        key = self.target_key()
+        parts = []
+        if self._lost_target is not None:
+            parts.append(f"'{self._lost_target}' is gone from the profiles folder: "
+                         "choose where to save these.")
+        elif key is not None and self._saved is None:
+            parts.append(f"'{key}' has no boxes of its own, so config.toml's apply to it.")
+        elif key is not None:
+            parts.append(f"Only '{key}' uses these boxes.")
+        else:
+            parts.append("Every aircraft without boxes in its own profile uses these.")
+        if self.unsaved():
+            parts.append("Not saved yet.")
+        self.target_note.configure(
+            text=" ".join(parts),
+            foreground=WARN_COLOR if self.unsaved() or self._lost_target else HELP_COLOR)
+        if key is not None and self._saved is not None and self._lost_target is None:
+            self.inherit_button.pack(side="left", padx=(8, 0), before=self.target_note)
+        else:
+            self.inherit_button.pack_forget()
+
+    # -- saving --------------------------------------------------------------
+
+    def save(self) -> None:
+        if self._lost_target is not None or self.target.get() == NO_TARGET:
+            messagebox.showwarning(
+                "GlassLinkXP",
+                f"The profile '{self._lost_target}' these boxes were drawn for is no longer "
+                "in the profiles folder.\n\nChoose where to save them in Save to first -- "
+                "the default (config.toml) applies them to every aircraft without boxes "
+                "of its own.",
+                parent=self.app.root,
+            )
+            return
+        key = self.target_key()
+        regions = self.regions()
+        if key is not None and self._saved is None and not regions:
+            # Saving nothing here would write an empty [radios] -- "this
+            # aircraft has no boxes" -- which is not what an empty editor on
+            # a profile that inherits config.toml's looks like it means.
+            self.app.set_status(
+                f"Nothing to save: '{key}' uses config.toml's boxes. Draw one to give it "
+                "its own (an empty [radios] typed on the Aircraft tab says it has none).",
+                "warning")
+            return
+        if key is None:
+            self._save_to_config(regions)
+        else:
+            self._save_to_profile(key, regions)
+
+    def _save_to_config(self, regions: list[RadioRegion]) -> None:
+        document = copy.deepcopy(self.app.document)
+        configio.set_radios(document, regions)
+        base = self.app.config_path.parent if self.app.config_path else None
+        try:
+            configio.validate(document, base_dir=base)
+        except Exception as exc:  # noqa: BLE001 - every failure is a message to show
+            messagebox.showerror("GlassLinkXP", f"Those boxes will not load:\n\n{exc}",
+                                 parent=self.app.root)
+            return
+        if self.app.config_path is None:
+            messagebox.showinfo(
+                "GlassLinkXP",
+                "There is no configuration file open yet. Press New... at the top of the "
+                "window to make one, then save again.",
+                parent=self.app.root,
+            )
+            return
+        try:
+            backup = configio.save(self.app.config_path, document)
+        except configio.ConfigIoError as exc:
+            self.app.set_status(str(exc), "error")
+            return
+        self.app.document = document
+        self.app.notify_config_changed()
+        self.app.set_status(
+            f"Saved {len(regions)} NAV/COM box(es) to {self.app.config_path.name}"
+            + (f" (previous version kept as {backup.name})" if backup else "")
+            + ". Stop and Start the daemon for it to use them."
+        )
+        self.check()
+
+    def _save_to_profile(self, key: str, regions: list[RadioRegion] | None) -> None:
+        path = self._profiles[key]
+        if tab_widget(self.app, "AircraftTab").has_unsaved_edits_to(path) and \
+                not messagebox.askokcancel(
+                    "GlassLinkXP",
+                    f"The Aircraft tab has unsaved edits to {path.name}.\n\n"
+                    "Saving the boxes writes that file now. When you then save on the "
+                    "Aircraft tab, it will say the file changed and ask which to keep -- "
+                    "its text, or these boxes.\n\nSave the boxes anyway?",
+                    parent=self.app.root, icon="warning", default="cancel"):
+            return
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            new = profileio.set_radios(text, regions)
+        except (OSError, ValueError, ProfileError) as exc:
+            messagebox.showerror("GlassLinkXP", f"Could not update {path.name}:\n\n{exc}",
+                                 parent=self.app.root)
+            return
+        result = profileio.check_text(new, path, self._displays())
+        if not result.ok:
+            messagebox.showerror(
+                "GlassLinkXP",
+                f"{path.name} would not load with those boxes, so it was not saved:\n\n"
+                f"{result.error}",
+                parent=self.app.root,
+            )
+            return
+        try:
+            backup = configio.save_text(path, new)
+        except configio.ConfigIoError as exc:
+            self.app.set_status(str(exc), "error")
+            return
+        self.app.notify_profiles_changed()
+        what = ("removed its own boxes; config.toml's apply" if regions is None
+                else f"saved {len(regions)} NAV/COM box(es)")
+        self.app.set_status(
+            f"{path.name}: {what}"
+            + (f" (previous version kept as {backup.name})" if backup else "")
+            + f". {PROFILE_PICKED_UP}"
+        )
+        self.load_target()
+        self.check()
+
+    def use_default_boxes(self) -> None:
+        key = self.target_key()
+        if key is None:
+            return
+        if not messagebox.askokcancel(
+            "GlassLinkXP",
+            f"Remove the [radios] table from '{key}', so this aircraft uses the boxes in "
+            "config.toml instead?",
+            parent=self.app.root,
+        ):
+            return
+        self._save_to_profile(key, None)
+
+    # -- checking ------------------------------------------------------------
+
+    def check(self) -> None:
+        """Run dump-radios on the boxes: as drawn if unsaved, else as saved."""
+        regions = self.regions()
+        values: dict[str, Any] = {"out": self.out}
+        key = self.target_key()
+        if key is not None and self._saved is None and not regions:
+            self.app.set_status(
+                f"'{key}' has no boxes of its own -- draw one here, or check config.toml's "
+                "boxes with Save to set to the default.", "warning")
+            return
+        if self.unsaved():
+            if not regions:
+                self.app.set_status("There is no box to check -- draw one first.", "warning")
+                return
+            values["region"] = [region_argument(region) for region in regions]
+        elif key is not None:
+            values["profile"] = key
+        self._measured = dict(self._regions)
+        self.app.run_task(commands.DUMP_RADIOS, values, self.output, on_finish=self._checked)
+
+    def _checked(self, code: int, lines: list[str]) -> None:
+        self._dumps = parse_radio_dump(lines)
+        self._show_verdict()
+        if code == 0 and not self._dumps:
+            self.app.set_status("dump-radios measured nothing -- is the display enabled, and "
+                                "is there a box on it?", "warning")
+
+    def _dump_for(self, key: tuple[str, str]):
+        for dump in self._dumps:
+            if (dump.display, dump.box) == key:
+                return dump
+        return None
+
+    def _show_verdict(self) -> None:
+        key = self.current()
+        dump = self._dump_for(key)
+        rect = self._regions.get(key)
+        label = f"{RADIO_BOX_LABELS.get(key[1], key[1])} on {key[0]}"
+        fresh = (dump is not None and rect is not None
+                 and self._measured.get(key) == rect
+                 # dump-radios prints four decimals; a pixel is ~8e-4
+                 # of a 1280-wide pop-out, so this cannot hide a move.
+                 and all(abs(a - b) < 1e-4 for a, b in zip(dump.rect, rect)))
+        picked = dump.verdict if fresh and dump.verdict is not None else None
+        for canvas in (self.picture, self.closeup):
+            canvas.set_picked(picked)
+        stem = Path(self.out) / f"{key[0]}_{key[1]}"
+        if dump is None:
+            self.crop_view.show(None)
+            self.mask_view.show(None)
+            self.verdict.configure(
+                text=f"{label}: not checked yet." if rect else f"{label}: no box drawn.",
+                foreground=HELP_COLOR)
+            return
+        self.crop_view.show(stem.with_name(stem.name + "_crop.png"))
+        self.mask_view.show(stem.with_name(stem.name + "_mask.png"))
+        fractions = " / ".join(f"{row.fraction:.3f}" for row in dump.rows)
+        if dump.verdict is None:
+            text = f"{label}: the check did not finish."
+        elif dump.verdict == 0:
+            text = f"{label}: neither row -- {dump.reason} (cyan {fractions})."
+        else:
+            text = f"{label}: row {dump.verdict} -- {dump.reason} (cyan {fractions})."
+        if not fresh:
+            text += " The box has changed since: press Check again."
+        self.verdict.configure(text=text,
+                               foreground=HELP_COLOR if not fresh else
+                               ("#14670f" if dump.verdict else WARN_COLOR))
+
+    def _show_live(self) -> None:
+        current = self.app.daemon_status
+        self.live.configure(
+            text=f"The running daemon reads: {current.radio_text()}" if current.running
+            else "")
+
+    # -- the picture ---------------------------------------------------------
+
+    def take_picture(self) -> None:
+        self.app.run_task(commands.CALIBRATE, {"out": self.picture_dir.get()}, self.output,
+                          on_finish=lambda _code, _lines: self._show_box_after_picture())
+
+    def _show_box_after_picture(self) -> None:
+        self._load_picture()
+        self._show_box()
+        self.app.set_status("Picture taken. Drag a box over the standby frequencies of both "
+                            "rows, then press Check.")
+
+    def _open_folder(self) -> None:
+        self.show_output_folder(commands.DUMP_RADIOS, {"out": self.out},
+                                "There is nothing there yet -- press Check first.")
+
+
+# ---------------------------------------------------------------------------
 # Cells
 # ---------------------------------------------------------------------------
 
@@ -1702,6 +2430,611 @@ class PagesTab(Tab):
 
 
 # ---------------------------------------------------------------------------
+# Aircraft
+# ---------------------------------------------------------------------------
+
+
+#: Put before the profile the running daemon has selected. Plain ASCII: a
+#: Treeview draws its text in the platform's default font, and an arrow glyph
+#: that font lacks came out as a blank under Xvfb.
+ACTIVE_MARK = "> "
+
+#: When a saved profile takes effect, said after every save that writes one.
+#: The daemon re-reads the folder within one identity poll of a file in it
+#: changing, so there is no need to reload the aircraft or restart.
+PROFILE_PICKED_UP = ("A running daemon picks up the change within a few seconds; "
+                     "otherwise it is read when monitoring starts.")
+
+
+class AircraftTab(Tab):
+    """Per-aircraft profiles: which exist, which one is in use, and editing one.
+
+    A profile is a hand-written, commented file, so it is edited here as text
+    -- like the vocabulary -- and checked with the daemon's own parser, not
+    turned into a form that would rewrite it. The two changes the window makes
+    for you (switching one on or off, and the NAV/COM tab's boxes) go through
+    ``profileio``, which keeps every comment.
+
+    Which profile the *running* daemon picked comes from its own log line,
+    through the app's ``daemon_status`` -- the Run tab owns that output, as it
+    owns the board rows. What X-Plane has loaded right now, when nothing is
+    running, comes from ``profiles --live``, spawned.
+    """
+
+    tab_title = "Aircraft"
+
+    def __init__(self, app) -> None:
+        super().__init__(app)
+        self.icao = tk.StringVar(value="")
+        self.acf = tk.StringVar(value="")
+        self.page_display = tk.StringVar(value="")
+        self.page_name = tk.StringVar(value="")
+        self.live_text = tk.StringVar(value="")
+        self.path_text = tk.StringVar(value="No profile open.")
+        self._found = None
+        #: The profile open in the editor: its key, the file it was read
+        #: from, and its text as last read or saved -- which is what both
+        #: "unsaved" and "changed on disk since" are measured against.
+        #: The path is kept rather than looked up by key again: after a
+        #: rename, or a change of profiles folder, the key would name a
+        #: different file or none, and Save would write over the wrong one.
+        self._key: str | None = None
+        self._path: Path | None = None
+        self._loaded_text = ""
+        self._paths: dict[str, Path] = {}
+        #: What was last said about the open file having moved, so a refresh
+        #: does not say it again every time.
+        self._moved_note = ""
+
+        top = ttk.Frame(self)
+        top.pack(fill="x")
+        ttk.Label(top, text="In use now:", foreground=HELP_COLOR).pack(side="left")
+        ttk.Label(top, textvariable=self.live_text).pack(side="left", padx=(4, 0))
+        ttk.Button(top, text="Open folder", width=12,
+                   command=self._open_folder).pack(side="right")
+        ttk.Button(top, text="Reload", width=9, command=self.refresh).pack(side="right",
+                                                                          padx=(0, 6))
+
+        panes = ttk.PanedWindow(self, orient="horizontal")
+        panes.pack(fill="both", expand=True, pady=(6, 0))
+        left = ttk.Frame(panes)
+        right = ttk.Frame(panes, padding=(PAD, 0, 0, 0))
+        panes.add(left, weight=1)
+        panes.add(right, weight=1)
+
+        # -- the list ----------------------------------------------------------
+        holder = ttk.Frame(left)
+        holder.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(holder, columns=("icao", "acf", "pages", "radios", "on"),
+                                 show="tree headings", height=5, selectmode="browse")
+        for column, title, width in (("#0", "Profile", 112), ("icao", "ICAO", 50),
+                                     ("acf", ".acf", 90), ("pages", "Pages", 44),
+                                     ("radios", "NAV/COM", 72), ("on", "On", 34)):
+            self.tree.heading(column, text=title, anchor="w")
+            self.tree.column(column, width=width, minwidth=30, stretch=column == "acf",
+                             anchor="w")
+        self.tree.tag_configure("error", foreground="#b00020")
+        self.tree.tag_configure("off", foreground=HELP_COLOR)
+        self.tree.tag_configure("active", foreground="#14670f")
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._selected())
+
+        under = ttk.Frame(left)
+        under.pack(fill="x", pady=(4, 0))
+        self.toggle_button = ttk.Button(under, text="Switch off", width=11,
+                                        command=self.toggle_enabled, state="disabled")
+        self.toggle_button.pack(side="left")
+        ttk.Button(under, text="Draw its NAV/COM boxes", command=self._to_radios).pack(
+            side="left", padx=(6, 0))
+
+        new = ttk.LabelFrame(left, text="  New profile  ", padding=(PAD, 2, PAD, PAD))
+        new.pack(fill="x", pady=(6, 0))
+        ttk.Label(new, text="ICAO").grid(row=0, column=0, sticky="w")
+        ttk.Entry(new, textvariable=self.icao, width=8).grid(row=0, column=1, sticky="w",
+                                                             padx=(4, 10))
+        ttk.Label(new, text=".acf").grid(row=0, column=2, sticky="w")
+        ttk.Entry(new, textvariable=self.acf, width=20).grid(row=0, column=3, sticky="ew",
+                                                             padx=(4, 0))
+        new.columnconfigure(3, weight=1)
+        buttons = ttk.Frame(new)
+        buttons.grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Button(buttons, text="Ask X-Plane", command=self.ask_xplane).pack(side="left")
+        ttk.Button(buttons, text="Which profile?", command=self.which_profile).pack(
+            side="left", padx=(4, 0))
+        ttk.Button(buttons, text="Create", command=self.create).pack(side="left", padx=(4, 0))
+
+        # -- the editor --------------------------------------------------------
+        ttk.Label(right, textvariable=self.path_text, foreground=HELP_COLOR).pack(anchor="w")
+        text_holder = ttk.Frame(right)
+        text_holder.pack(fill="both", expand=True, pady=(2, 0))
+        self.text = tk.Text(text_holder, wrap="none", undo=True, relief="solid",
+                            borderwidth=1, padx=6, pady=4, height=8, width=50)
+        text_scroll = ttk.Scrollbar(text_holder, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=text_scroll.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        text_scroll.pack(side="right", fill="y")
+
+        edit = ttk.Frame(right)
+        edit.pack(fill="x", pady=(4, 0))
+        ttk.Button(edit, text="Validate", width=9, command=self.validate).pack(side="left")
+        ttk.Button(edit, text="Save", width=8, command=self.save).pack(side="left", padx=(4, 0))
+        ttk.Button(edit, text="Revert", width=8, command=self.revert).pack(side="left",
+                                                                         padx=(4, 0))
+        self.check_label = ttk.Label(right, text="", foreground=HELP_COLOR, wraplength=420,
+                                     justify="left")
+        self.check_label.pack(anchor="w", pady=(2, 0))
+
+        record = ttk.Frame(right)
+        record.pack(fill="x", pady=(4, 0))
+        ttk.Label(record, text="Record a page:").pack(side="left")
+        self.page_display_box = ttk.Combobox(record, textvariable=self.page_display,
+                                             state="readonly", width=6)
+        self.page_display_box.pack(side="left", padx=(4, 0))
+        ttk.Entry(record, textvariable=self.page_name, width=12).pack(side="left", padx=(4, 0))
+        ttk.Button(record, text="Read it in", command=self.record_page).pack(side="left",
+                                                                           padx=(4, 0))
+
+        self.output = OutputPane(self, height=4)
+        self.output.pack(fill="both", expand=False, pady=(6, 0))
+
+        app.on_config_changed(self.refresh)
+        app.on_profiles_changed(self._profiles_changed)
+        app.on_daemon_status(self._show_live)
+
+    # -- the folder and the list ---------------------------------------------
+
+    def folder(self) -> Path:
+        return profileio.folder(self.app.document, self.app.config_path)
+
+    def refresh(self) -> None:
+        keys = self.app.display_keys()
+        self.page_display_box.configure(values=keys)
+        if self.page_display.get() not in keys:
+            self.page_display.set(keys[-1] if keys else "")
+        self._fill_list()
+        self._follow_open_file()
+        self._show_live()
+
+    def _profiles_changed(self) -> None:
+        """Another tab saved a profile: re-list, and re-read the open one if
+        it has no edits of its own here to lose."""
+        self._fill_list()
+        self._follow_open_file()
+
+    def _where_it_went(self) -> str:
+        """Why the open file is no longer the one the daemon reads, or ""."""
+        path = self._path
+        if path is None:
+            return ""
+        if not path.is_file():
+            return "no longer exists -- it was renamed or deleted"
+        try:
+            moved = path.parent.resolve() != self.folder().resolve()
+        except OSError:
+            moved = path.parent != self.folder()
+        if moved:
+            return f"is not in the profiles folder the configuration names now ({self.folder()})"
+        return ""
+
+    def _follow_open_file(self) -> None:
+        """Re-read the open profile from where it was opened, if it is still
+        there and has no edits here to lose; say so if it is not there."""
+        if self._key is None or self._path is None:
+            return
+        gone = self._where_it_went()
+        if gone:
+            self.path_text.set(f"{self._path} -- {gone}")
+            if gone != self._moved_note:
+                self._moved_note = gone
+                self.app.set_status(
+                    f"{self._path.name} {gone}. It is still in the editor; Save asks "
+                    "before writing it back there.", "warning")
+            return
+        self._moved_note = ""
+        if not self.unsaved():
+            self._open_path(self._key, self._path)
+        else:
+            self.path_text.set(str(self._path))
+
+    def _fill_list(self) -> None:
+        folder = self.folder()
+        self._found = profileio.list_profiles(folder, self.app.display_keys())
+        self._paths = {p.key: p.path for p in self._found.profiles}
+        for path, _reason in self._found.errors:
+            self._paths[path.stem] = path
+        selected = self._key
+        self.tree.delete(*self.tree.get_children())
+        active = self._active_key()
+        for profile in self._found.profiles:
+            radios = ("default" if profile.radios is None
+                      else "none" if not profile.radios
+                      else ", ".join(sorted({r.box.upper() for r in profile.radios})))
+            pages = str(len(profile.screens)) + ("+" if profile.include_default_screens else "")
+            tags = ["active"] if profile.key == active else []
+            if not profile.enabled:
+                tags.append("off")
+            self.tree.insert("", "end", iid=profile.key,
+                             text=(ACTIVE_MARK if profile.key == active else "") + profile.key,
+                             values=(", ".join(profile.icao) or "-",
+                                     ", ".join(profile.acf) or "-", pages, radios,
+                                     "yes" if profile.enabled else "no"),
+                             tags=tags)
+        for path, _reason in self._found.errors:
+            self.tree.insert("", "end", iid=path.stem, text=path.stem,
+                             values=("", "not loaded", "", "", ""), tags=("error",))
+        if not self.tree.get_children():
+            self.path_text.set(f"No profiles yet in {folder}. Make one below.")
+        if (selected is not None and self.tree.exists(selected)
+                and self._paths.get(selected) == self._path):
+            self.tree.selection_set(selected)
+
+    def _active_key(self) -> str | None:
+        current = self.app.daemon_status
+        line = current.profile
+        if not current.running or line is None:
+            return None
+        return line.profile
+
+    def _show_live(self) -> None:
+        current = self.app.daemon_status
+        if current.running and current.profile is not None:
+            self.live_text.set(current.aircraft_text())
+        elif current.running:
+            self.live_text.set("the daemon has not reported an aircraft yet")
+        else:
+            self.live_text.set("the daemon is not running -- Ask X-Plane below reads the "
+                               "loaded aircraft")
+        active = self._active_key()
+        for iid in self.tree.get_children():
+            tags = [t for t in self.tree.item(iid, "tags") if t != "active"]
+            text = iid
+            if iid == active:
+                tags.append("active")
+                text = ACTIVE_MARK + iid
+            self.tree.item(iid, tags=tags, text=text)
+
+    def _open_folder(self) -> None:
+        folder = self.folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.app.set_status(f"Could not create {folder}: {exc}", "error")
+            return
+        error = open_folder(folder)
+        if error:
+            self.app.set_status(error, "error")
+
+    # -- the editor ----------------------------------------------------------
+
+    def unsaved(self) -> bool:
+        return self._key is not None and self.text.get("1.0", "end-1c") != self._loaded_text
+
+    def has_unsaved_edits_to(self, path: Path) -> bool:
+        """The editor holds edits not yet saved to ``path`` -- which the
+        NAV/COM tab asks before it writes the same file."""
+        if not self.unsaved() or self._path is None:
+            return False
+        try:
+            return self._path.resolve() == Path(path).resolve()
+        except OSError:
+            return self._path == Path(path)
+
+    def _discard_ok(self) -> bool:
+        """True if there are no unsaved edits, or the user agreed to lose them."""
+        return not self.unsaved() or messagebox.askyesno(
+            "GlassLinkXP",
+            f"Discard your unsaved changes to {self._path.name if self._path else self._key}?",
+            parent=self.app.root, default="no",
+        )
+
+    def _selected(self) -> None:
+        chosen = self.tree.selection()
+        if not chosen or (chosen[0] == self._key
+                          and self._paths.get(chosen[0]) == self._path):
+            return
+        if not self._discard_ok():
+            if self._key is not None and self.tree.exists(self._key) \
+                    and self._paths.get(self._key) == self._path:
+                self.tree.selection_set(self._key)
+            else:
+                self.tree.selection_remove(*chosen)
+            return
+        self._open(chosen[0])
+
+    def _open(self, key: str) -> None:
+        path = self._paths.get(key)
+        if path is None:
+            return
+        self._open_path(key, path)
+
+    def _open_path(self, key: str, path: Path) -> None:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, ValueError) as exc:
+            self.app.set_status(f"Could not read {path}: {exc}", "error")
+            return
+        self._key = key
+        self._path = path
+        self._moved_note = ""
+        self._loaded_text = text
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.text.edit_reset()
+        self.path_text.set(str(path))
+        self._show_check(profileio.check_text(text, path, self.app.display_keys()))
+        profile = next((p for p in self._found.profiles if p.path == path), None) \
+            if self._found else None
+        self.toggle_button.configure(
+            state="normal" if profile is not None else "disabled",
+            text="Switch on" if profile is not None and not profile.enabled else "Switch off")
+
+    def _show_check(self, result: profileio.Check) -> None:
+        if not result.ok:
+            text, colour = f"Will not load: {result.error}", "#b00020"
+        else:
+            profile = result.profile
+            pages = f"{len(profile.screens)} page(s)" + (
+                " + the default pages" if profile.include_default_screens else "")
+            radios = ("config.toml's NAV/COM boxes" if profile.radios is None
+                      else "no NAV/COM boxes" if not profile.radios
+                      else "NAV/COM: " + ", ".join(f"{r.box} on {r.display}"
+                                                   for r in profile.radios))
+            state = "" if profile.enabled else " Switched off."
+            text, colour = f"Loads: {profile.name}, {pages}, {radios}.{state}", "#14670f"
+        if result.warnings:
+            text += " Ignored: " + "; ".join(result.warnings)
+            colour = WARN_COLOR if result.ok else colour
+        self.check_label.configure(text=text, foreground=colour)
+
+    def _current_path(self) -> Path | None:
+        """The file the editor was opened from -- never looked up again by key."""
+        if self._key is None or self._path is None:
+            self.app.set_status("Pick a profile from the list first.", "warning")
+            return None
+        return self._path
+
+    def validate(self) -> profileio.Check | None:
+        path = self._current_path()
+        if path is None:
+            return None
+        result = profileio.check_text(self.text.get("1.0", "end-1c"), path,
+                                      self.app.display_keys())
+        self._show_check(result)
+        self.app.set_status("The profile loads." if result.ok
+                            else f"The daemon would skip this profile: {result.error}",
+                            "info" if result.ok else "error")
+        return result
+
+    def save(self) -> None:
+        path = self._current_path()
+        if path is None:
+            return
+        gone = self._where_it_went()
+        if gone and not messagebox.askokcancel(
+            "GlassLinkXP",
+            f"{path.name} {gone}.\n\nSave the text here to {path} anyway?",
+            parent=self.app.root, icon="warning", default="cancel",
+        ):
+            return
+        if not gone and not self._disk_still_matches(path):
+            return
+        text = self.text.get("1.0", "end-1c")
+        if not text.endswith("\n"):
+            text += "\n"
+        result = profileio.check_text(text, path, self.app.display_keys())
+        self._show_check(result)
+        if not result.ok and not messagebox.askokcancel(
+            "GlassLinkXP",
+            f"The daemon would skip this profile:\n\n{result.error}\n\n"
+            "Save it anyway? (Every other profile still loads.)",
+            parent=self.app.root, icon="warning", default="cancel",
+        ):
+            return
+        try:
+            backup = configio.save_text(path, text)
+        except configio.ConfigIoError as exc:
+            messagebox.showerror("GlassLinkXP", str(exc), parent=self.app.root)
+            return
+        self._loaded_text = text
+        self._moved_note = ""
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", text)
+        self.app.notify_profiles_changed()
+        self.app.set_status(
+            f"Saved {path.name}" + (f" (previous version kept as {backup.name})" if backup
+                                   else "")
+            + f". {PROFILE_PICKED_UP}")
+
+    def _disk_still_matches(self, path: Path) -> bool:
+        """True to go on saving. If the file changed on disk since it was
+        opened here, the user chooses: overwrite, reload, or neither.
+
+        The editor's text is the whole file, so saving it over a file that
+        somebody else has written since -- the NAV/COM tab saving boxes into
+        this same profile is the easy way -- would silently put back the old
+        version of whatever they changed.
+        """
+        try:
+            on_disk = path.read_text(encoding="utf-8-sig")
+        except (OSError, ValueError):
+            return True  # gone, or unreadable: the write says what is wrong
+        if on_disk == self._loaded_text:
+            return True
+        answer = messagebox.askyesnocancel(
+            "GlassLinkXP",
+            f"{path.name} has changed on disk since it was opened here -- the NAV/COM "
+            "tab, or another editor, has saved to it.\n\n"
+            "Yes: overwrite it with the text here (what was saved there is lost).\n"
+            "No: reload it, discarding your edits here.\n"
+            "Cancel: do neither.",
+            parent=self.app.root, icon="warning", default="cancel",
+        )
+        if answer is None:
+            return False
+        if answer is False:
+            self._open_path(self._key or path.stem, path)
+            self.app.set_status(f"Reloaded {path.name} from disk; your edits were discarded.")
+            return False
+        return True
+
+    def revert(self) -> None:
+        if self._key is not None:
+            self._open(self._key)
+
+    def toggle_enabled(self) -> None:
+        path = self._current_path()
+        if path is None:
+            return
+        if self.unsaved():
+            self.app.set_status("Save or revert your edits first.", "warning")
+            return
+        gone = self._where_it_went()
+        if gone:
+            self.app.set_status(f"{path.name} {gone}; press Reload and open it again.",
+                                "warning")
+            return
+        profile = next((p for p in self._found.profiles if p.path == path), None) \
+            if self._found else None
+        if profile is None:
+            return
+        try:
+            text = profileio.set_enabled(path.read_text(encoding="utf-8-sig"), not profile.enabled)
+            configio.save_text(path, text, backup=False)
+        except (OSError, ValueError, ProfileError, configio.ConfigIoError) as exc:
+            self.app.set_status(f"Could not change {path.name}: {exc}", "error")
+            return
+        self.app.notify_profiles_changed()
+        self._open_path(self._key, path)
+        self.app.set_status(
+            f"{path.name} switched {'on' if not profile.enabled else 'off'}. "
+            + PROFILE_PICKED_UP)
+
+    def _to_radios(self) -> None:
+        gone = self._where_it_went() if self._key is not None else ""
+        if gone:
+            self.app.set_status(f"{self._path.name} {gone}; press Reload and open the "
+                                "profile again.", "warning")
+            return
+        tab = tab_widget(self.app, "RadiosTab")
+        tab.select_target(self._key)
+        self.app.select_tab(tab_index("RadiosTab"))
+
+    # -- a new profile -------------------------------------------------------
+
+    def ask_xplane(self) -> None:
+        self.app.run_task(commands.PROFILES, {"live": True}, self.output,
+                          on_finish=self._asked)
+
+    def _asked(self, _code: int, lines: list[str]) -> None:
+        # Whatever the exit code: it is 1 when some *other* profile failed to
+        # load, and the aircraft line is printed all the same.
+        for line in lines:
+            parsed = parse_profile_line(line)
+            if parsed is not None and (parsed.icao or parsed.acf):
+                self.icao.set(parsed.icao)
+                self.acf.set(parsed.acf)
+                which = (f"profile '{parsed.profile}' already matches it"
+                         if parsed.profile else "no profile matches it yet")
+                self.app.set_status(f"X-Plane has {parsed.icao or '?'} "
+                                    f"({parsed.acf or 'no .acf name'}) loaded; {which}.")
+                return
+        self.app.set_status("X-Plane did not say which aircraft is loaded -- is it running, "
+                            "with the GlassLinkXP plugin? The output says more.", "warning")
+
+    def which_profile(self) -> None:
+        if not (self.icao.get().strip() or self.acf.get().strip()):
+            self.app.set_status("Type an ICAO code or an .acf name first.", "warning")
+            return
+        self.app.run_task(commands.PROFILES,
+                          {"icao": self.icao.get().strip(), "acf": self.acf.get().strip()},
+                          self.output, on_finish=self._answered)
+
+    def _answered(self, _code: int, lines: list[str]) -> None:
+        for line in lines:
+            parsed = parse_profile_line(line)
+            if parsed is not None:
+                self.app.set_status(line.strip())
+                return
+
+    def create(self) -> None:
+        icao, acf = self.icao.get().strip(), self.acf.get().strip()
+        try:
+            text = profileio.new_profile_text(icao, acf)
+        except ProfileError as exc:
+            self.app.set_status(str(exc), "warning")
+            return
+        # The new file opens in the editor, so whatever is there now goes --
+        # asked first, as choosing another profile from the list asks.
+        if not self._discard_ok():
+            return
+        folder = self.folder()
+        key = profileio.suggest_key(icao, acf, self._paths)
+        path = profileio.path_for(folder, key)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError as exc:
+            self.app.set_status(f"Could not create {path}: {exc}", "error")
+            return
+        self._key = None
+        self._path = None
+        self.app.notify_profiles_changed()
+        self._fill_list()
+        self._open_path(key, path)
+        if self.tree.exists(key):
+            self.tree.selection_set(key)
+        self.app.set_status(
+            f"Created {path.name}. Record its softkey pages below, and draw its NAV/COM "
+            f"boxes if they differ from the default. {PROFILE_PICKED_UP}")
+
+    # -- recording a page ----------------------------------------------------
+
+    def record_page(self) -> None:
+        if self._current_path() is None:
+            return
+        name = self.page_name.get().strip()
+        if not name:
+            self.app.set_status("Give the page a name first, e.g. mfd-main.", "warning")
+            return
+        # Which profile the page is for is decided now, not when it lands:
+        # screen-template takes a while, and the editor may have moved on to
+        # another profile by the time it finishes.
+        target = self._path
+        self.app.run_task(
+            commands.SCREEN_TEMPLATE, {"display": self.page_display.get(), "name": name},
+            self.output, on_finish=lambda code, lines: self._recorded(code, lines, target))
+
+    def _recorded(self, code: int, lines: list[str], target: Path | None = None) -> None:
+        block = parse_screen_block(lines)
+        if code != 0 or not block:
+            return
+        if target is not None and target != self._path:
+            self.app.set_status(
+                f"The page was read for {target.name}, which is no longer open, so it was "
+                "not added anywhere. Its block is in the output below: open "
+                f"{target.name} and read it in again, or copy it from there.", "warning")
+            return
+        self.add_block(block)
+
+    def add_block(self, block: list[str]) -> None:
+        """Append a recorded ``[[screen]]`` block to the editor -- not to the
+        file: it is read off a display and may be wrong, and Save is where a
+        person decides it is right."""
+        current = self.text.get("1.0", "end-1c").rstrip("\n")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", current + "\n\n" + "\n".join(block) + "\n")
+        self.text.see("end")
+        self.validate()
+        self.app.set_status(
+            "The page is in the editor, not saved. Check its labels -- especially any it "
+            "flagged -- then Save.")
+
+
+# ---------------------------------------------------------------------------
 # Vocabulary
 # ---------------------------------------------------------------------------
 
@@ -1753,7 +3086,7 @@ class VocabularyTab(Tab):
         self.path_text.set(str(path))
         self.text.delete("1.0", "end")
         try:
-            self.text.insert("1.0", path.read_text(encoding="utf-8"))
+            self.text.insert("1.0", path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
             # ValueError covers UnicodeDecodeError: a file that is not UTF-8
             # is a thing to say in the pane, not an exception into Tk.
@@ -2047,7 +3380,7 @@ class SettingsTab(Tab):
                             "window to make one.\n")
             return
         try:
-            self._raw_loaded = self.app.config_path.read_text(encoding="utf-8")
+            self._raw_loaded = self.app.config_path.read_text(encoding="utf-8-sig")
         except (OSError, ValueError) as exc:  # ValueError: not UTF-8 text
             self._raw_loaded = ""
             self.raw.insert("1.0", f"# could not read {self.app.config_path}: {exc}\n")
@@ -2145,8 +3478,8 @@ class ToolsTab(Tab):
 #: deliberately not shown here -- it stays defined and tested, just not
 #: exposed to users yet.
 TAB_CLASSES = (
-    StartTab, RunTab, WindowsTab, CalibrateTab, CellsTab,
-    ColorsTab, VocabularyTab, SettingsTab, ToolsTab,
+    StartTab, RunTab, WindowsTab, CalibrateTab, RadiosTab, CellsTab,
+    ColorsTab, AircraftTab, VocabularyTab, SettingsTab, ToolsTab,
 )
 
 
@@ -2162,6 +3495,11 @@ def tab_index(class_name: str) -> int:
         if cls.__name__ == class_name:
             return index
     raise KeyError(f"no tab class named {class_name!r}")
+
+
+def tab_widget(app, class_name: str) -> Tab:
+    """The live tab of that class, for the few places one tab asks another."""
+    return app.root.nametowidget(app.notebook.tabs()[tab_index(class_name)])
 
 
 def build_tabs(app) -> list[Tab]:

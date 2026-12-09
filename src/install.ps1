@@ -19,13 +19,23 @@
          X-Plane does not already have it, and then the dataref plugin.
 
     Re-run it to update. It asks before replacing the installed app, keeps
-    your config.toml and labels.txt, and reconciles both with the settings and
-    vocabulary this version ships. Nothing outside %APPDATA%\GlassLinkXP is
-    touched other than the desktop shortcut and the TESSDATA_PREFIX
-    environment variable.
+    your config.toml, labels.txt and profiles folder, and reconciles the first
+    two with the settings and vocabulary this version ships. Your aircraft
+    profiles are put back exactly as they were. Nothing outside
+    %APPDATA%\GlassLinkXP is touched other than the desktop shortcut and the
+    TESSDATA_PREFIX environment variable.
+
+    If GlassLinkXP is running from the installed copy -- the window, the
+    notification-area icon or the daemon, as it normally is with start at
+    login -- its files cannot be replaced. The installer says so and asks you
+    to close it (or offers to stop it) before anything is removed. If removing
+    the old copy still fails, your kept files are copied back into
+    %APPDATA%\GlassLinkXP, the installer tells you where the set-aside copy is,
+    and it stops so you can run it again.
 
 .PARAMETER Force
-    Replace an existing install without asking first.
+    Replace an existing install without asking first -- including stopping a
+    GlassLinkXP that is running from it.
 
 .PARAMETER SkipXPlanePlugin
     Do not offer to install the X-Plane side (XPPython3 + the dataref
@@ -52,6 +62,45 @@ function Write-Warn2 { param($m) Write-Host "    !   $m" -ForegroundColor Yellow
 function Fail        { param($m) Write-Host "`nFAILED: $m" -ForegroundColor Red; exit 1 }
 function Test-Command { param($n) [bool](Get-Command $n -ErrorAction SilentlyContinue) }
 
+# Every process running from $Root -- its executable under it, or $Root on its
+# command line -- and every descendant of one (see step 1a for why children).
+function Get-InstalledProcesses {
+    param([string]$Root)
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $prefix = $Root.TrimEnd('\') + '\'
+    $ids = @{}
+    foreach ($p in $all) {
+        $exe = [string]$p.ExecutablePath
+        $cmd = [string]$p.CommandLine
+        if (($exe -and $exe.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -or
+            ($cmd -and $cmd.IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+            $ids[[int]$p.ProcessId] = $true
+        }
+    }
+    do {
+        $grew = $false
+        foreach ($p in $all) {
+            if (-not $ids.ContainsKey([int]$p.ProcessId) -and
+                $ids.ContainsKey([int]$p.ParentProcessId)) {
+                $ids[[int]$p.ProcessId] = $true
+                $grew = $true
+            }
+        }
+    } while ($grew)
+    # Never this installer, nor whatever started it: a console or launcher
+    # that happens to have the folder on its command line is not the app.
+    $byId = @{}
+    foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
+    $me = [int]$PID
+    while ($byId.ContainsKey($me)) {
+        $ids.Remove($me)
+        $parent = [int]$byId[$me].ParentProcessId
+        if ($parent -eq $me) { break }
+        $me = $parent
+    }
+    $all | Where-Object { $ids.ContainsKey([int]$_.ProcessId) }
+}
+
 # --------------------------------------------------------------------------
 # 0. Sanity
 # --------------------------------------------------------------------------
@@ -72,10 +121,13 @@ Write-Ok "installing from: $SourceRoot"
 #: this app last shipped, which is how the next update can tell a label you
 #: added from one it has retired. gui.json is the window's own preferences,
 #: which land in this folder on Windows because %APPDATA%\glasslinkxp and
-#: %APPDATA%\GlassLinkXP are the same directory.
+#: %APPDATA%\GlassLinkXP are the same directory. profiles is a folder: one
+#: file per aircraft, written by you, so it is kept whole -- the shipped
+#: profiles (example.toml, sr22.toml) are copied in first and your copy of the
+#: folder over them, so a profile you edited wins over the shipped one.
 $Keep = 'config.toml', 'config.toml.bak',
         'labels.txt', 'labels.txt.bak', 'labels.shipped.txt',
-        'gui.json'
+        'gui.json', 'profiles'
 $kept = $null
 
 if (Test-Path $Target) {
@@ -90,16 +142,80 @@ if (Test-Path $Target) {
             exit 0
         }
     }
+    # ----------------------------------------------------------------------
+    # 1a. Nothing may be running from the installed copy
+    # ----------------------------------------------------------------------
+    # With start at login the app is normally running from here while it is
+    # being updated -- pythonw.exe for the window, python.exe for the daemon,
+    # both out of .venv\Scripts. Windows will not delete a file a process has
+    # open, so Remove-Item would fail part way through and leave half an
+    # install. The venv's python.exe is a launcher that starts the base
+    # interpreter as its child, and that child (which holds the venv's .pyd
+    # files open) runs from uv's Python folder, not from here -- so children of
+    # what matches are taken too.
+    Write-Step 'Checking that GlassLinkXP is not running'
+    $running = @(Get-InstalledProcesses $Target)
+    while ($running.Count -gt 0) {
+        Write-Host "`nGlassLinkXP is running from the installed copy, so it cannot be replaced:" -ForegroundColor Yellow
+        foreach ($p in $running) { Write-Host "    $($p.Name) (process $($p.ProcessId))" }
+        if ($Force) {
+            $answer = 's'
+        } else {
+            Write-Host 'Close it (the notification-area icon, then Quit) and press Enter,'
+            $answer = Read-Host 'or type S to stop it now, or N to cancel [Enter/s/N]'
+        }
+        if ($answer -match '^[Nn]') {
+            Write-Host 'Cancelled. Nothing was changed.'
+            exit 0
+        }
+        if ($answer -match '^[Ss]') {
+            foreach ($p in $running) {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+            # Windows releases a stopped process's files a moment after it ends.
+            Start-Sleep -Seconds 2
+        }
+        $running = @(Get-InstalledProcesses $Target)
+    }
+    Write-Ok 'nothing is running from it'
+
     Write-Step 'Setting your configuration aside'
     $kept = Join-Path ([System.IO.Path]::GetTempPath()) ("glasslinkxp-keep-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $kept | Out-Null
     foreach ($name in $Keep) {
         $from = Join-Path $Target $name
-        if (Test-Path $from) { Copy-Item $from (Join-Path $kept $name); Write-Ok "kept $name" }
+        # -Recurse for the profiles folder: without it Copy-Item copies a
+        # folder as an empty folder.
+        if (Test-Path $from) { Copy-Item $from (Join-Path $kept $name) -Recurse; Write-Ok "kept $name" }
     }
 
     Write-Step 'Removing the installed app'
-    Remove-Item -Recurse -Force $Target
+    $removed = $false
+    $lastError = $null
+    # A few tries: an antivirus scanner or the search indexer can hold a file
+    # for a moment, and so can a process that has only just been stopped.
+    foreach ($attempt in 1..3) {
+        try {
+            Remove-Item -Recurse -Force $Target -ErrorAction Stop
+            $removed = $true
+            break
+        } catch {
+            $lastError = $_
+            Start-Sleep -Seconds 2
+        }
+    }
+    if (-not $removed) {
+        # Some of the old copy is gone, so put the user's files back where
+        # GlassLinkXP looks for them, and keep the set-aside copy as well.
+        New-Item -ItemType Directory -Force -Path $Target | Out-Null
+        Copy-Item (Join-Path $kept '*') $Target -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "`nCould not remove the old copy: $lastError" -ForegroundColor Red
+        Write-Host 'Your configuration, vocabulary and aircraft profiles have been copied back to:'
+        Write-Host "    $Target"
+        Write-Host 'and a copy of them is also kept at:'
+        Write-Host "    $kept"
+        Fail 'close anything using the GlassLinkXP folder (or restart Windows), then run the installer again.'
+    }
 }
 New-Item -ItemType Directory -Force -Path $Target | Out-Null
 
@@ -114,7 +230,7 @@ Write-Ok 'copied'
 
 if ($kept) {
     Write-Step 'Putting your configuration back'
-    Copy-Item (Join-Path $kept '*') $Target -Force
+    Copy-Item (Join-Path $kept '*') $Target -Recurse -Force
     Remove-Item -Recurse -Force $kept -ErrorAction SilentlyContinue
     Write-Ok 'restored'
 }

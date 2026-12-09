@@ -352,3 +352,391 @@ def test_the_screen_block_is_read_from_screen_template(frames, capsys):
 
 def test_output_with_no_block_in_it_gives_nothing():
     assert logparse.parse_screen_block(["reading pfd...", "nothing to say"]) == []
+
+
+# -- the waiting daemon's state lines ------------------------------------------
+#
+# Produced by running a real CaptureMonitor over a fake desktop through a whole
+# session -- no X-Plane, X-Plane found, a window missing then captured, a
+# window lost, X-Plane gone -- and laid out with main's own log format. A
+# sample typed in here would record what the lines looked like once; this
+# records what they look like now.
+
+
+def _monitor_log_lines(display_keys=("pfd", "mfd")):
+    import logging
+
+    # WindowNotFound, not a bare CaptureError: only an absent window is
+    # announced with the "not found" line this reads; any other capture
+    # failure is a warning with its reason (see monitor.WINDOW_UNCAPTURABLE).
+    from glasslinkxp.capture import WindowNotFound
+    from glasslinkxp.config import DisplayConfig
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
+    from glasslinkxp.monitor import CaptureMonitor
+
+    class Source:
+        def __init__(self):
+            self.name, self.window_closed = "fake", False
+
+        def grab(self):
+            return None
+
+        def close(self):
+            pass
+
+    world = {"xplane": False, "windows": set(), "now": 0.0}
+    built = {}
+
+    def open_source(display):
+        if display.key not in world["windows"]:
+            raise WindowNotFound("not there")
+        built[display.key] = Source()
+        return built[display.key]
+
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = Keep(level=logging.INFO)
+    logger = logging.getLogger("glasslinkxp.monitor")
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        monitor = CaptureMonitor(
+            [DisplayConfig(key=k, window_title=k) for k in display_keys],
+            open_source=open_source,
+            xplane_running=lambda: world["xplane"],
+            clock=lambda: world["now"],
+            probe_interval=0.0,
+        )
+        monitor.poll()                                  # waiting for X-Plane
+        world["xplane"] = True
+        world["windows"] = {display_keys[0]}
+        monitor.poll()                                  # found; first captured, second missing
+        world["windows"].add(display_keys[1])
+        monitor.poll()                                  # second captured
+        built[display_keys[0]].window_closed = True
+        world["windows"].discard(display_keys[0])
+        monitor.poll()                                  # first lost
+        world["xplane"] = False
+        built[display_keys[1]].window_closed = True
+        monitor.poll()                                  # second lost; waiting for X-Plane
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    return [formatter.format(r) for r in records]
+
+
+def test_every_state_line_the_monitor_logs_is_read_back():
+    S = logparse.CaptureState
+    parsed = [logparse.parse_capture_state(line) for line in _monitor_log_lines()]
+    assert parsed == [
+        S(logparse.XPLANE_WAITING),
+        S(logparse.XPLANE_FOUND),
+        S(logparse.CAPTURING, "pfd"),
+        S(logparse.WINDOW_MISSING, "mfd"),
+        S(logparse.CAPTURING, "mfd"),
+        S(logparse.WINDOW_LOST, "pfd"),
+        S(logparse.WINDOW_LOST, "mfd"),
+        S(logparse.XPLANE_WAITING),
+    ]
+
+
+def test_a_display_key_of_any_allowed_shape_survives():
+    lines = _monitor_log_lines(("copilot_pfd-2", "mfd.left"))
+    displays = {logparse.parse_capture_state(line).display for line in lines}
+    assert displays == {None, "copilot_pfd-2", "mfd.left"}
+
+
+def test_the_line_wgc_logs_as_it_attaches_is_not_a_state_change():
+    """WgcCapture logs ``capturing <WindowInfo>``: the same word, a different
+    line, and a title can end in anything."""
+    from glasslinkxp.capture import WindowInfo
+
+    window = WindowInfo(hwnd=1, title="G1000 PFD capturing", class_name="X-System",
+                        width=1280, height=960, pid=1)
+    line = f"18:04:11 INFO    glasslinkxp.capture: capturing {window}"
+    assert logparse.parse_capture_state(line) is None
+
+
+@pytest.mark.parametrize("line", [
+    PREFIX + "[pfd] 1:INSET     | 2:-",
+    PREFIX + "window management: pfd: already -- already 1280x960 at 0,0",
+    PREFIX + "no frames from pfd after 3s. The window must exist",
+    "",
+])
+def test_lines_that_are_not_state_changes_are_ignored(line):
+    assert logparse.parse_capture_state(line) is None
+
+
+# ---------------------------------------------------------------------------
+# which aircraft profile applies (aircraft.py)
+# ---------------------------------------------------------------------------
+
+
+def _profile_log_lines(tmp_path, identities, profile_keys=("phenom300",)):
+    """The lines a real ProfileTracker logs, laid out with main's real format.
+
+    Each identity in turn is what the reader returns; ``None`` stands for
+    X-Plane going away. Every profile in ``profile_keys`` matches E55P, so
+    two keys make an ambiguous pair.
+    """
+    import logging
+
+    from glasslinkxp.aircraft import ProfileTracker
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
+
+    folder = tmp_path / "profiles"
+    folder.mkdir(exist_ok=True)
+    for key in profile_keys:
+        (folder / f"{key}.toml").write_text(
+            '[aircraft]\nicao = ["E55P"]\nacf = ["Phenom"]\n', encoding="utf-8")
+
+    class Reader:
+        identity = None
+
+        def read(self):
+            return self.identity
+
+        def reset(self):
+            pass
+
+    class Pipeline:
+        def use_screens(self, library):
+            pass
+
+        def use_radios(self, regions):
+            pass
+
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    reader = Reader()
+    now = [0.0]
+    tracker = ProfileTracker([Pipeline()], None, folder, reader=reader, clock=lambda: now[0])
+    handler = Keep(level=logging.INFO)
+    logger = logging.getLogger("glasslinkxp.aircraft")
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        for identity in identities:
+            now[0] += 1000.0
+            if identity is None:
+                tracker.forget()
+            else:
+                reader.identity = identity
+                tracker.poll()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    return [formatter.format(r) for r in records if r.name == "glasslinkxp.aircraft"]
+
+
+def test_every_profile_line_the_tracker_logs_is_read_back(tmp_path):
+    from glasslinkxp.profiles import AircraftIdentity as A
+
+    P = logparse.ProfileLine
+    lines = _profile_log_lines(tmp_path, [
+        A("E55P", "Phenom300.acf"),
+        A("SR22", "Cirrus SR22 (G1000).acf"),     # spaces and parentheses in the name
+        A("E55P", ""),                             # an old plugin: no file name
+        None,                                      # X-Plane quits
+        A("", ""),                                 # a sim that reports nothing yet
+    ])
+    assert [logparse.parse_profile_line(line) for line in lines] == [
+        P(logparse.PROFILE_SELECTED, "E55P", "Phenom300.acf", "phenom300"),
+        P(logparse.PROFILE_DEFAULT, "SR22", "Cirrus SR22 (G1000).acf"),
+        P(logparse.PROFILE_SELECTED, "E55P", "", "phenom300"),
+        P(logparse.PROFILE_UNKNOWN),
+    ]  # the last identity is no change from "unknown", so it logs nothing
+
+
+def test_a_profile_key_with_an_apostrophe_survives(tmp_path):
+    """Quoted by hand, not with repr, which would switch to double quotes."""
+    from glasslinkxp.profiles import AircraftIdentity as A
+
+    (line,) = _profile_log_lines(tmp_path, [A("E55P", "Phenom300.acf")],
+                                 profile_keys=("bob's phenom",))
+    assert logparse.parse_profile_line(line).profile == "bob's phenom"
+
+
+def test_an_ambiguous_pair_is_read_back_as_the_default_pages(tmp_path):
+    from glasslinkxp.profiles import AircraftIdentity as A
+
+    (line,) = _profile_log_lines(tmp_path, [A("E55P", "Phenom300.acf")],
+                                 profile_keys=("phenom-a", "phenom-b"))
+    assert "WARNING" in line
+    parsed = logparse.parse_profile_line(line)
+    assert parsed.outcome == logparse.PROFILE_AMBIGUOUS
+    assert parsed.profile is None and parsed.icao == "E55P"
+
+
+@pytest.mark.parametrize("line", [
+    PREFIX + "[pfd] 1:INSET     | 2:-",
+    PREFIX + "X-Plane found",
+    PREFIX + "3 aircraft profile(s) in C:/profiles",
+    PREFIX + "skipping a profile that does not load: aircraft.toml: bad",
+    "",
+])
+def test_lines_that_are_not_profile_changes_are_ignored(line):
+    assert logparse.parse_profile_line(line) is None
+
+
+# ---------------------------------------------------------------------------
+# the NAV/COM tuning box
+# ---------------------------------------------------------------------------
+
+
+def _logged(logger_name, level, action):
+    """What ``action`` logs on ``logger_name``, laid out by main's real format."""
+    import logging
+
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT
+
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger(logger_name)
+    handler = Keep(level=level)
+    old_level = logger.level
+    logger.setLevel(level)
+    logger.addHandler(handler)
+    try:
+        action()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    return [formatter.format(r) for r in records if r.name == logger_name]
+
+
+def _reading(display, box, row):
+    from glasslinkxp import radios
+
+    measure = radios.RowMeasure(10, 0)
+    return radios.RadioReading(display, box, row, (measure, measure), "test")
+
+
+def test_every_radio_line_the_board_logs_is_read_back():
+    import logging
+
+    from glasslinkxp import radios
+
+    board = radios.RadioBoard()
+
+    def fly():
+        board.update([_reading("pfd", "com", 1), _reading("mfd", "nav", 2)])
+        board.update([_reading("pfd", "com", 2), _reading("mfd", "nav", 2)])
+        board.update([_reading("pfd", "nav", 1)])
+        board.update([])
+
+    lines = _logged("glasslinkxp.radios", logging.INFO, fly)
+    R = logparse.RadioLine
+    assert [logparse.parse_radio_line(line) for line in lines] == [
+        R("com", 1, "pfd"), R("nav", 2, "mfd"),
+        R("com", 2, "pfd"),
+        R("com"), R("nav", 1, "pfd"),
+        R("nav"),
+    ]
+
+
+def test_a_display_key_with_dots_and_dashes_survives_the_radio_line():
+    import logging
+
+    from glasslinkxp import radios
+
+    board = radios.RadioBoard()
+    (line,) = _logged("glasslinkxp.radios", logging.INFO,
+                      lambda: board.update([_reading("co-pilot.pfd_2", "com", 2)]))
+    assert logparse.parse_radio_line(line) == logparse.RadioLine("com", 2, "co-pilot.pfd_2")
+
+
+def test_the_minus_v_radio_line_is_read_back_from_a_real_pipeline(reader):
+    import logging
+
+    from glasslinkxp import synth
+    from glasslinkxp.config import from_mapping
+    from glasslinkxp.pipeline import DisplayPipeline
+
+    config = from_mapping({"radios": synth.radio_region_tables("pfd")})
+    pipeline = DisplayPipeline(config.display("pfd"), reader, config)
+    frames = [synth.render_menu("radios", radios={"com": 1, "nav": 2}),
+              synth.render_menu("radios", radios={"com": (1, 2), "nav": 0})]
+    lines = _logged("glasslinkxp.pipeline", logging.DEBUG,
+                    lambda: [pipeline.process(frame) for frame in frames])
+    details = [d for d in map(logparse.parse_radio_detail, lines) if d is not None]
+    assert [(d.display, d.box, d.row) for d in details] == [
+        ("pfd", "nav", 2), ("pfd", "com", 1), ("pfd", "nav", 0), ("pfd", "com", 0),
+    ]
+    assert details[1].fractions[0] > 0.05 and details[1].fractions[1] == 0.0
+    assert details[1].reason == "row 1 is cyan and row 2 is not"
+    assert details[3].reason.startswith("both rows have cyan")
+    # And the -v line is not mistaken for the INFO one, or the other way round.
+    assert all(logparse.parse_radio_line(line) is None for line in lines)
+
+
+def test_the_radio_dump_is_read_back_from_the_real_command(tmp_path, capsys):
+    import cv2
+    import tomli_w
+
+    from glasslinkxp import synth
+    from glasslinkxp.main import main
+
+    frame = tmp_path / "frame.png"
+    cv2.imwrite(str(frame), synth.render_menu("radios", radios={"com": 2, "nav": 0}))
+    config = tmp_path / "config.toml"
+    # Both displays, so the parser has to keep two headers apart.
+    config.write_text(tomli_w.dumps({"radios": {
+        **synth.radio_region_tables("pfd"),
+        "mfd": {"com": dict(zip("xywh", synth.RADIO_REGIONS["com"]))},
+    }}), encoding="utf-8")
+    assert main(["-c", str(config), "dump-radios", "--image", str(frame),
+                 "--out", str(tmp_path / "out")]) == 0
+    dumps = logparse.parse_radio_dump(capsys.readouterr().out.splitlines())
+    assert [(d.display, d.box, d.verdict) for d in dumps] == [
+        ("pfd", "nav", 0), ("pfd", "com", 2), ("mfd", "com", 2),
+    ]
+    nav, com, _mfd = dumps
+    assert [r.row for r in com.rows] == [1, 2]
+    assert com.rows[0].fraction == 0.0 and com.rows[1].fraction > 0.05
+    assert com.rows[1].cyan > 0 and com.rows[1].pixels == com.rows[0].pixels
+    assert nav.reason.startswith("neither row reaches")
+    assert com.crop[0] > 0 and com.crop[1] > 0
+
+
+def test_a_radio_dump_cut_short_keeps_what_it_measured():
+    from glasslinkxp import radios
+
+    header = radios.DUMP_REGION.format(display="pfd", box="com", x=0.1, y=0.2, w=0.3,
+                                       h=0.4, cw=12, ch=8)
+    row = radios.DUMP_ROW.format(row=1, fraction=0.25, cyan=12, pixels=48, hsv="90 210 205")
+    (dump,) = logparse.parse_radio_dump([header, row])
+    assert dump.verdict is None
+    assert dump.rows == (logparse.RadioDumpRow(1, 0.25, 12, 48, (90, 210, 205)),)
+    assert dump.rect == (0.1, 0.2, 0.3, 0.4) and dump.crop == (12, 8)
+
+
+@pytest.mark.parametrize("line", [
+    PREFIX + "radio boxes from the default: com on pfd",
+    PREFIX + "radio boxes from profile 'sr22': none configured",
+    PREFIX + "[pfd] 1:INSET     | 2:-",
+    PREFIX + "radio adf: 1 (pfd)",
+    "",
+])
+def test_lines_that_are_not_radio_answers_are_ignored(line):
+    assert logparse.parse_radio_line(line) is None
+    assert logparse.parse_radio_detail(line) is None

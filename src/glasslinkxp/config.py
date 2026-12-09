@@ -10,7 +10,7 @@ import logging
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 LOG = logging.getLogger(__name__)
 
@@ -207,6 +207,46 @@ class ColorConfig:
     yellow_hue_min: int = 18
     yellow_hue_max: int = 40
 
+    # -- the NAV/COM tuning box (radios.py) --------------------------------
+    #
+    # Not a softkey background, but the same kind of question -- what colour
+    # is this patch of pixels -- asked of the frequency boxes at the top of
+    # the display. The row the tuning box is on draws its STANDBY frequency in
+    # cyan; the other row's standby is white. These say what counts as a cyan
+    # pixel, and how decisively one half of a box has to win.
+    #
+    # Where the defaults come from, and how little that is: one JPEG
+    # screenshot of X-Plane's G1000 (docs/images/pfd-mfd.jpg), not a capture.
+    # In it the selected standby digits measure H 89-91 (5th-95th percentile),
+    # S 179-255, V 114-245; the dark box behind them V ~32 and S 0; white
+    # digits low S; the green active frequency H ~60; the PFD's sky H ~115 and
+    # the MFD's map H ~68. ``dump-radios`` prints the same measurements from a
+    # real capture, and those are what these should be moved to fit.
+
+    #: Hue window that counts as cyan (OpenCV 0-179). The JPEG's cyan digits
+    #: sit at 90; the nearest other colours near a frequency box are the sky
+    #: (~115) and the green active frequency and map (~60-68).
+    radio_hue_min: int = 80
+    radio_hue_max: int = 100
+    #: White digits are unsaturated; the cyan ones measured S 179 and up.
+    radio_saturation_min: int = 100
+    #: Below this a pixel is background, whatever its hue -- the hue of a
+    #: near-black pixel is noise. Between the box's V ~32 and the cyan digits'
+    #: anti-aliased edges (5th percentile V 114).
+    radio_value_min: int = 80
+    #: A row is only a candidate when at least this fraction of its half of
+    #: the rectangle is cyan. The JPEG gives 0.19-0.23 for a rectangle drawn
+    #: tightly round the standby digits and 0.05-0.07 for a sloppy one that
+    #: also takes in the active frequency and the label; the unselected half
+    #: measured 0.000, and 0.004 where a sloppy rectangle caught a cyan course
+    #: line on the map below the box.
+    radio_min_fraction: float = 0.02
+    #: ...and at least this many times the other half's fraction. A selected
+    #: row has a whole frequency in cyan and the other row has none, so the
+    #: real ratio is enormous (unbounded on a tight rectangle, 14 on the sloppy
+    #: one above); this only has to keep a few stray pixels from deciding.
+    radio_ratio: float = 3.0
+
     def validate(self) -> None:
         if not 0.0 < self.ring_fraction <= 0.5:
             raise ConfigError(
@@ -224,6 +264,194 @@ class ColorConfig:
                 )
         if self.yellow_hue_min > self.yellow_hue_max:
             raise ConfigError("color.yellow_hue_min must not exceed color.yellow_hue_max")
+        for name in ("radio_hue_min", "radio_hue_max"):
+            value = getattr(self, name)
+            if not 0 <= value <= 179:
+                raise ConfigError(
+                    f"color.{name} must be within 0..179 (OpenCV hue), got {value!r}"
+                )
+        if self.radio_hue_min > self.radio_hue_max:
+            raise ConfigError("color.radio_hue_min must not exceed color.radio_hue_max")
+        for name in ("radio_saturation_min", "radio_value_min"):
+            value = getattr(self, name)
+            if not 0 <= value <= 255:
+                raise ConfigError(f"color.{name} must be within 0..255, got {value!r}")
+        if not 0.0 < self.radio_min_fraction <= 1.0:
+            raise ConfigError(
+                f"color.radio_min_fraction must be within 0..1 and above 0, "
+                f"got {self.radio_min_fraction!r}"
+            )
+        # Above 1, strictly: at exactly 1 two equal halves would both win, and
+        # the rule's whole promise is that at most one row can.
+        if not self.radio_ratio > 1.0:
+            raise ConfigError(f"color.radio_ratio must be above 1, got {self.radio_ratio!r}")
+
+
+#: The G1000 frequency boxes whose tuning row is detected, in the order they
+#: are reported. The names are the keys of a ``[radios.<display>]`` table and
+#: the last part of the dataref each is published as (``glasslinkxp/radio/com``).
+RADIO_BOXES = ("com", "nav")
+
+#: The keys a radio rectangle is made of.
+RADIO_RECT_KEYS = ("x", "y", "w", "h")
+
+
+@dataclass(frozen=True)
+class RadioRegion:
+    """Where one frequency box's STANDBY column is drawn, on one display.
+
+    Fractions of the display's client area, like :class:`StripGeometry`, so a
+    window resized at the same 4:3 shape keeps its calibration. The rectangle
+    covers both rows of the box: its top half is row 1 (COM1 / NAV1) and its
+    bottom half row 2. Standby only, because the active column is drawn green
+    or white whichever row is selected and so says nothing -- though
+    ``radios.py`` is built so that a rectangle sloppy enough to take it in
+    still works, since active text is never cyan.
+
+    In TOML, under ``[radios.<display>]``::
+
+        com = { x = 0.80, y = 0.02, w = 0.10, h = 0.07 }
+    """
+
+    display: str
+    box: str
+    x: float
+    y: float
+    w: float
+    h: float
+
+    def as_dict(self) -> dict[str, float]:
+        """The rectangle as its TOML inline table holds it."""
+        return {key: getattr(self, key) for key in RADIO_RECT_KEYS}
+
+    @property
+    def where(self) -> str:
+        return f"radios.{self.display}.{self.box}"
+
+
+def _radio_region(display: str, box: str, data: Any, where: str) -> RadioRegion:
+    if not isinstance(data, Mapping):
+        raise ConfigError(
+            f"{where} must be a table like {{ x = 0.8, y = 0.02, w = 0.1, h = 0.07 }}, "
+            f"got {data!r}"
+        )
+    missing = [key for key in RADIO_RECT_KEYS if key not in data]
+    unknown = sorted(set(data) - set(RADIO_RECT_KEYS))
+    if missing or unknown:
+        raise ConfigError(
+            f"{where} must have exactly x, y, w and h"
+            + (f"; missing {', '.join(missing)}" if missing else "")
+            + (f"; unknown {', '.join(unknown)}" if unknown else "")
+        )
+    values: dict[str, float] = {}
+    for key in RADIO_RECT_KEYS:
+        value = data[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(f"{where}.{key} must be a number, got {value!r}")
+        if not 0.0 <= value <= 1.0:
+            raise ConfigError(
+                f"{where}.{key} must be a fraction of the window, within 0..1, got {value!r}"
+            )
+        values[key] = float(value)
+    if values["w"] <= 0.0 or values["h"] <= 0.0:
+        raise ConfigError(f"{where} has no area: w and h must both be above 0")
+    # A little slack for the rounding of a rectangle drawn right up to the
+    # edge: 0.7 + 0.3 is 0.9999999999999999 or 1.0000000000000002 depending
+    # on how the two were written.
+    if values["x"] + values["w"] > 1.0 + 1e-9 or values["y"] + values["h"] > 1.0 + 1e-9:
+        raise ConfigError(f"{where} extends past the edge of the window")
+    return RadioRegion(display=display, box=box, **values)
+
+
+def parse_radios(
+    data: Any, displays: Iterable[str] | None = None, where: str = "radios"
+) -> tuple[RadioRegion, ...]:
+    """A ``[radios]`` table -- ``{display: {box: rect}}`` -- as regions.
+
+    The same function reads config.toml's ``[radios]`` (the default) and an
+    aircraft profile's (``profiles.py``), so the two cannot accept different
+    things. ``displays`` is the configured display keys; a region on any
+    other display is refused, because it would never be measured and nothing
+    would say so. None skips that check, for a caller that cannot know them.
+
+    Strict rather than forgiving, unlike most of the config: a rectangle with
+    a misspelt key would otherwise sit at a default nobody chose, and a wrong
+    rectangle publishes a confident answer about the wrong pixels.
+    """
+    if not isinstance(data, Mapping):
+        raise ConfigError(f"[{where}] must be a table of displays, got {data!r}")
+    known = None if displays is None else list(displays)
+    regions: list[RadioRegion] = []
+    for display, boxes in data.items():
+        if known is not None and display not in known:
+            raise ConfigError(
+                f"[{where}.{display}]: there is no display {display!r} in the config "
+                f"(displays: {', '.join(known) or 'none'})"
+            )
+        if not isinstance(boxes, Mapping):
+            raise ConfigError(f"[{where}.{display}] must be a table, got {boxes!r}")
+        for box, rect in boxes.items():
+            if box not in RADIO_BOXES:
+                raise ConfigError(
+                    f"{where}.{display}.{box}: not a frequency box this version detects "
+                    f"(one of {', '.join(RADIO_BOXES)})"
+                )
+            regions.append(_radio_region(display, box, rect, f"{where}.{display}.{box}"))
+    return tuple(regions)
+
+
+def region_argument(region: RadioRegion) -> str:
+    """One region as ``dump-radios --region`` takes it: ``pfd:com:x,y,w,h``.
+
+    The inverse of :func:`parse_region_arguments`. Here rather than in the GUI
+    so the two halves of the format sit side by side; the GUI's calibration
+    editor writes it, the CLI reads it, and ``tests/test_main.py`` runs one
+    through the other.
+    """
+    numbers = ",".join(repr(float(getattr(region, key))) for key in RADIO_RECT_KEYS)
+    return f"{region.display}:{region.box}:{numbers}"
+
+
+def parse_region_arguments(
+    values: Iterable[str], displays: Iterable[str] | None = None
+) -> tuple[RadioRegion, ...]:
+    """``dump-radios --region`` values as regions, checked by :func:`parse_radios`.
+
+    Split from the right, so a display key with a colon in it still parses;
+    then handed to the same validator config.toml's ``[radios]`` goes through,
+    so a rectangle the editor can measure is one the daemon would accept.
+    """
+    table: dict[str, dict[str, dict[str, float]]] = {}
+    for text in values:
+        parts = str(text).rsplit(":", 2)
+        if len(parts) != 3:
+            raise ConfigError(
+                f"--region {text!r}: expected DISPLAY:BOX:X,Y,W,H, e.g. pfd:com:0.8,0.02,0.1,0.07"
+            )
+        display, box, numbers = parts
+        fields = numbers.split(",")
+        if len(fields) != len(RADIO_RECT_KEYS):
+            raise ConfigError(f"--region {text!r}: expected four numbers, x,y,w,h")
+        try:
+            rect = {key: float(value) for key, value in zip(RADIO_RECT_KEYS, fields)}
+        except ValueError as exc:
+            raise ConfigError(f"--region {text!r}: {exc}") from exc
+        if box in table.get(display, {}):
+            raise ConfigError(f"--region gives {display}:{box} more than once")
+        table.setdefault(display, {})[box] = rect
+    return parse_radios(table, displays, where="--region")
+
+
+def radios_document(regions: Iterable[RadioRegion]) -> dict[str, dict[str, dict[str, float]]]:
+    """Regions back into the ``{display: {box: rect}}`` shape TOML holds.
+
+    The inverse of :func:`parse_radios`, so a writer -- the GUI's -- never has
+    to know the layout.
+    """
+    document: dict[str, dict[str, dict[str, float]]] = {}
+    for region in regions:
+        document.setdefault(region.display, {})[region.box] = region.as_dict()
+    return document
 
 
 #: What a G1000 pop-out is sized to when the configured size cannot be used.
@@ -319,16 +547,44 @@ class PublishConfig:
     retry_interval: float = 5.0
 
 
+#: Where aircraft profiles are looked for when the config does not say: a
+#: folder beside config.toml. See ``profiles.py``.
+DEFAULT_PROFILES_DIR = "profiles"
+
+
 @dataclass(frozen=True)
 class AppConfig:
     loop_hz: float = 28.0
     change_gating: bool = True
     change_tolerance: int = 6
+    #: The folder of per-aircraft profile files (``profiles.py``). Relative
+    #: paths resolve against the config file's own folder, like the other
+    #: paths here; with no config file at all, against the folder the package
+    #: sits in, which is where config.toml lives in a checkout and an install
+    #: alike. In [app] rather than [ocr] because a profile is a container of
+    #: aircraft-specific settings -- softkey pages are only the first of them.
+    profiles_dir: str = DEFAULT_PROFILES_DIR
+    #: The folder the config file was read from, or None for the built-in
+    #: defaults. Not a setting -- nothing reads it from TOML -- but what a
+    #: relative ``profiles_dir`` is relative to. Kept beside the setting
+    #: rather than resolved into it, so the value stays what the user wrote
+    #: ("profiles") and a config read and written back by the GUI does not
+    #: turn into an absolute path pinned to one install. ``compare=False``
+    #: because two configs that say the same thing are equal wherever they
+    #: were read from.
+    config_dir: Path | None = field(default=None, compare=False)
     displays: tuple[DisplayConfig, ...] = ()
     ocr: OcrConfig = field(default_factory=OcrConfig)
     color: ColorConfig = field(default_factory=ColorConfig)
     publish: PublishConfig = field(default_factory=PublishConfig)
     window_management: WindowManagementConfig = field(default_factory=WindowManagementConfig)
+    #: The NAV/COM frequency boxes to watch, from ``[radios]``: the default
+    #: for every aircraft, which a profile with a ``[radios]`` of its own
+    #: replaces (see ``profiles.py``). Empty -- the default -- watches none,
+    #: because where the boxes are depends on the aircraft and on the pop-out,
+    #: and a shipped guess would publish a confident answer about the wrong
+    #: pixels.
+    radios: tuple[RadioRegion, ...] = ()
 
     def display(self, key: str) -> DisplayConfig:
         for disp in self.displays:
@@ -339,6 +595,21 @@ class AppConfig:
     @property
     def active_displays(self) -> tuple[DisplayConfig, ...]:
         return tuple(d for d in self.displays if d.enabled)
+
+
+def profiles_directory(config: AppConfig) -> Path:
+    """``app.profiles_dir`` as a real folder.
+
+    A relative path is relative to the config file's folder, like every other
+    path in it -- so the default, "profiles", is a folder beside config.toml.
+    With no config file at all it is relative to the folder the package sits
+    in, which is where config.toml lives in a checkout and an install alike.
+    """
+    path = Path(config.profiles_dir)
+    if path.is_absolute():
+        return path
+    base = config.config_dir if config.config_dir is not None else PACKAGE_DIR.parent
+    return (Path(base) / path).resolve()
 
 
 def default_displays() -> tuple[DisplayConfig, ...]:
@@ -380,7 +651,7 @@ def load_config(path: str | Path | None) -> AppConfig:
     if not p.is_file():
         raise ConfigNotFound(f"config file not found: {p}")
     try:
-        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+        raw = tomllib.loads(p.read_text(encoding="utf-8-sig"))
     except tomllib.TOMLDecodeError as exc:  # pragma: no cover - depends on user file
         raise ConfigError(f"{p}: {exc}") from exc
     return from_mapping(raw, base_dir=p.parent)
@@ -429,13 +700,21 @@ def from_mapping(raw: Mapping[str, Any], base_dir: Path | None = None) -> AppCon
         entry["geometry"] = geometry
         displays.append(_build(DisplayConfig, entry))
 
+    displays_used = tuple(displays) if displays else default_displays()
+    radios = parse_radios(
+        _subsection(raw, "radios"), [display.key for display in displays_used]
+    )
+
     config = AppConfig(
-        displays=tuple(displays) if displays else default_displays(),
+        displays=displays_used,
+        radios=radios,
         ocr=_build(OcrConfig, ocr_data),
         color=_build(ColorConfig, color_data),
         publish=_build(PublishConfig, publish_data),
         window_management=_build(WindowManagementConfig, window_data),
-        **{k: v for k, v in app_data.items() if k in {"loop_hz", "change_gating", "change_tolerance"}},
+        config_dir=base_dir,
+        **{k: v for k, v in app_data.items()
+           if k in {"loop_hz", "change_gating", "change_tolerance", "profiles_dir"}},
     )
     if config.loop_hz <= 0:
         raise ConfigError("app.loop_hz must be > 0")

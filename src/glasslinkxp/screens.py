@@ -18,6 +18,11 @@ Rules live in a TOML file so the library grows without touching the code:
     display = "pfd"
     match  = { 9 = "IDENT", 10 = "BKSP", 11 = "BACK" }
     labels = { 1 = "0", 2 = "1", 3 = "2" }
+
+That file is the *default* set of pages. Most pages are only right for one
+aircraft, and an aircraft profile (``profiles.py``) carries its own
+``[[screen]]`` blocks, read by :func:`parse_screens` like these, which replace
+the default ones while that aircraft is loaded.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Mapping
 
 LOG = logging.getLogger(__name__)
 
@@ -63,6 +69,39 @@ def _cells(raw, where: str) -> dict[int, str]:
     return out
 
 
+def parse_screens(raw: Mapping[str, Any], where: str) -> list[Screen]:
+    """The ``[[screen]]`` blocks of an already-parsed TOML document.
+
+    The one reader of the page format. ``screens.toml`` is read through it,
+    and so is every aircraft profile (``profiles.py``), so a page written for
+    one is a page written for the other -- copying a block between them is
+    the whole of moving a page into a profile.
+    """
+    entries = raw.get("screen", [])
+    if not isinstance(entries, list):
+        raise ScreenError(f"{where}: [[screen]] must be an array of tables")
+    screens = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise ScreenError(f"{where}: every [[screen]] must be a table")
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            raise ScreenError(f"{where}: every [[screen]] needs a name")
+        display = str(entry.get("display", "")).strip()
+        if not display:
+            raise ScreenError(f"{where}: screen {name!r} needs a display")
+        screen = Screen(
+            name=name,
+            display=display,
+            match=_cells(entry.get("match", {}), f"screen {name!r} match"),
+            labels=_cells(entry.get("labels", {}), f"screen {name!r} labels"),
+        )
+        if not screen.match:
+            raise ScreenError(f"screen {name!r} has no match cells, so it would match anything")
+        screens.append(screen)
+    return screens
+
+
 def load_screens(path: str | Path | None) -> list[Screen]:
     if not path:
         return []
@@ -73,27 +112,11 @@ def load_screens(path: str | Path | None) -> list[Screen]:
     import tomllib
 
     try:
-        raw = tomllib.loads(file.read_text(encoding="utf-8"))
+        raw = tomllib.loads(file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ScreenError(f"could not read {file}: {exc}") from exc
 
-    screens = []
-    for entry in raw.get("screen", []):
-        name = str(entry.get("name", "")).strip()
-        if not name:
-            raise ScreenError(f"{file}: every [[screen]] needs a name")
-        display = str(entry.get("display", "")).strip()
-        if not display:
-            raise ScreenError(f"{file}: screen {name!r} needs a display")
-        screen = Screen(
-            name=name,
-            display=display,
-            match=_cells(entry.get("match", {}), f"screen {name!r} match"),
-            labels=_cells(entry.get("labels", {}), f"screen {name!r} labels"),
-        )
-        if not screen.match:
-            raise ScreenError(f"screen {name!r} has no match cells, so it would match anything")
-        screens.append(screen)
+    screens = parse_screens(raw, str(file))
     LOG.info("loaded %d screen definition(s) from %s", len(screens), file)
     return screens
 
@@ -101,12 +124,16 @@ def load_screens(path: str | Path | None) -> list[Screen]:
 class ScreenLibrary:
     """The known pages, and the lookup that applies them to a strip."""
 
-    def __init__(self, screens: list[Screen] | None = None) -> None:
+    def __init__(self, screens: list[Screen] | None = None, source: str = "") -> None:
         self.screens = screens or []
+        #: Where these pages came from, for the debug line that reports none
+        #: matched: the default file, or an aircraft profile. Empty when the
+        #: caller did not say.
+        self.source = source
 
     @classmethod
     def load(cls, path: str | Path | None) -> "ScreenLibrary":
-        return cls(load_screens(path))
+        return cls(load_screens(path), source=str(path or ""))
 
     def identify(
         self, display: str, labels: dict[int, str], confidences: dict[int, float], floor: float

@@ -1,22 +1,29 @@
 """CLI entry point: run | gui | list-windows | manage-windows | calibrate | dump-cells
-| dump-colors | bench | screen-template | tune | synth."""
+| dump-colors | dump-radios | bench | screen-template | profiles | tune | synth
+| migrate-config."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import shutil
 import signal
 import statistics
 import sys
+import threading
 import time
 import tomllib
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
 from . import capture as capture_module
+from . import radios as radios_module
 from . import synth, windowmgr
+from .aircraft import IdentityReader, ProfileTracker
+from .monitor import CaptureMonitor
 from .version import __version__
 from .capture import (
     XPLANE_WINDOW_CLASS,
@@ -40,6 +47,7 @@ from .config import (
     DisplayConfig,
     default_config,
     load_config,
+    profiles_directory,
 )
 from .ocr import OcrUnavailable, SoftkeyReader
 from .pipeline import DisplayPipeline, DisplayResult
@@ -63,11 +71,18 @@ LOG = logging.getLogger("glasslinkxp")
 # ---------------------------------------------------------------------------
 
 
+#: How every log line is laid out. Named, because the GUI parses these lines
+#: (gui/logparse.py) and its tests format records with this exact layout rather
+#: than with a prefix typed in by hand.
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+LOG_DATEFMT = "%H:%M:%S"
+
+
 def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+        format=LOG_FORMAT,
+        datefmt=LOG_DATEFMT,
     )
 
 
@@ -75,7 +90,9 @@ def _open_sources(config: AppConfig, image: str | None) -> dict[str, FrameSource
     return sources_for(config.active_displays, image)
 
 
-def _log_report(report: windowmgr.Report, routine: bool) -> None:
+def _log_report(
+    report: windowmgr.Report, routine: bool, repeated: frozenset[str] = frozenset()
+) -> frozenset[str]:
     """Say what a management pass did, at a volume that suits how often it runs.
 
     The pass made on the way up is worth a line per display: it is the record
@@ -84,18 +101,34 @@ def _log_report(report: windowmgr.Report, routine: bool) -> None:
     found already correct are the ones it did not come for, and saying so at
     INFO buries the label lines the log is actually for. Anything that
     *changed*, or failed, is worth a line whenever it happens.
+
+    Except a failure that is word for word the one the previous pass reported
+    (``repeated``). A waiting daemon retries management for as long as X-Plane
+    is up without a pop-out -- a sim in its main menu, or an aircraft with no
+    G1000 -- and the same warning once a retry would bury everything else.
+    Returns this pass's failures, for the next call to compare against.
     """
     if report.skipped or not report.xplane_running:
         for line in report.lines():
             (LOG.debug if routine else LOG.info)("window management: %s", line)
-        return
+        return frozenset()
+    failed: set[str] = set()
     for outcome in report.outcomes:
-        if not outcome.ok:
-            LOG.warning("window management: %s", outcome)
+        if outcome.action == "requested":
+            # A command fired without waiting for its window. windowmgr has
+            # already said it fired one; whether the window came is said by
+            # the monitor when it is captured, or keeps waiting.
+            LOG.debug("window management: %s", outcome)
+        elif not outcome.ok:
+            failed.add(str(outcome))
+            (LOG.debug if str(outcome) in repeated else LOG.warning)(
+                "window management: %s", outcome
+            )
         elif routine and outcome.action == "already":
             LOG.debug("window management: %s", outcome)
         else:
             LOG.info("window management: %s", outcome)
+    return frozenset(failed)
 
 
 def _manage_windows(
@@ -114,47 +147,44 @@ def _manage_windows(
     return report
 
 
-#: How long to wait before trying a closed window again, when reopening it did
-#: not work. Nothing polls on this: a closed window is acted on the moment the
-#: capture reports it. The interval only stops a *failed* reopen -- X-Plane
-#: shut down, say -- from enumerating the desktop and firing pop-out commands
-#: on every cycle of the loop for as long as the daemon runs.
-REOPEN_RETRY_INTERVAL = 5.0
+class _WindowManager:
+    """Window management as the waiting daemon invokes it: ``manage(routine, wait)``.
 
-
-def _reopen_closed(
-    config: AppConfig,
-    image: str | None,
-    display: DisplayConfig,
-    sources: dict[str, FrameSource],
-) -> None:
-    """Put back a pop-out that has been closed, and capture it again.
-
-    Reached only when the capture backend has said the window went away, which
-    it reports through ``on_closed``. A WGC session does not survive its
-    window, so there is no reconnecting the existing source: the window has to
-    exist again and a new source be built on it.
-
-    The window is rebuilt whether this pass reopened it or found it already
-    back -- a user who closes a pop-out and immediately reopens it themselves
-    leaves a window that needs no managing and a capture that is dead anyway.
+    Two things the one-shot :func:`_manage_windows` does not need. A failure
+    repeated from the previous pass is logged quietly (see :func:`_log_report`).
+    And the wait for a freshly fired pop-out to appear -- up to
+    ``windowmgr.OPEN_TIMEOUT`` per display, in short sleeps -- stops sleeping
+    once the daemon has been asked to stop (a signal, or stdin closing under
+    ``--stop-on-eof``), so Stop is never held up by a window that is not
+    coming. ``wait`` False skips that wait altogether -- the monitor asks for
+    that while a display is being captured, so the live one is not frozen.
     """
-    if image is not None or not config.window_management.enabled:
-        return
-    report = _manage_windows(config, image, routine=True)
-    if display.key not in report.managed:
-        return  # no window to attach to yet; the retry interval applies
-    try:
-        rebuilt = sources_for([display], None)[display.key]
-    except CaptureError as exc:
-        LOG.warning("%s is open again, but could not be captured: %s", display.key, exc)
-        return
-    try:
-        sources[display.key].close()
-    except Exception as exc:  # noqa: BLE001 - the old one is being discarded anyway
-        LOG.debug("ignoring error closing the old %s capture: %s", display.key, exc)
-    sources[display.key] = rebuilt
-    LOG.info("%s was closed and has been reopened; capturing it again", display.key)
+
+    def __init__(self, config: AppConfig, stopping: Callable[[], bool]) -> None:
+        self._config = config
+        self._stopping = stopping
+        self._failed: frozenset[str] = frozenset()
+
+    def _sleep(self, seconds: float) -> None:
+        if not self._stopping():
+            time.sleep(seconds)
+
+    def __call__(self, routine: bool, wait: bool = True) -> None:
+        report = windowmgr.manage_windows(self._config, sleep=self._sleep,
+                                          wait_for_open=wait)
+        self._failed = _log_report(report, routine, self._failed)
+
+
+def _xplane_running(config: AppConfig) -> bool:
+    """Whether X-Plane is on this desktop -- windowmgr's own test, so the two agree."""
+    return windowmgr.xplane_running(
+        list_windows(), [d.window_title for d in config.active_displays]
+    )
+
+
+def _open_one(display: DisplayConfig) -> FrameSource:
+    """A live capture of one display's window; CaptureError if it is not there."""
+    return sources_for([display], None)[display.key]
 
 
 def _grab(source: FrameSource, retries: int = 25, delay: float = 0.2) -> np.ndarray:
@@ -400,6 +430,128 @@ def cmd_dump_colors(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+def _radio_regions_for_dump(args: argparse.Namespace, config: AppConfig):
+    """The regions ``dump-radios`` measures, and where they came from.
+
+    config.toml's ``[radios]``, or with ``--profile`` the regions that
+    profile would select -- the same rule ``run`` applies, through the same
+    function, so what is measured here is what the daemon would watch.
+
+    ``--region`` measures exactly the rectangles it is given instead, saved
+    nowhere: it is how the GUI's editor asks about a box it has drawn and not
+    yet saved. They go through the same validator as ``[radios]``.
+    """
+    from .config import parse_region_arguments
+    from .profiles import Selection, load_profiles, radios_for
+
+    if getattr(args, "region", None):
+        if args.profile:
+            print(f"--region given, so profile {args.profile!r} is not read")
+        regions = parse_region_arguments(args.region, [d.key for d in config.displays])
+        return regions, "--region (as drawn, not saved anywhere)"
+    if not args.profile:
+        return config.radios, "config.toml [radios]"
+    found = load_profiles(profiles_directory(config), [d.key for d in config.displays])
+    for path, reason in found.errors:
+        if path.stem == args.profile:
+            raise ConfigError(reason)
+    for profile in found.profiles:
+        if profile.key == args.profile:
+            regions = radios_for(Selection(None, profile=profile), config.radios)
+            source = (f"profile '{profile.key}' [radios]" if profile.radios is not None
+                      else f"config.toml [radios] (profile '{profile.key}' has none)")
+            return regions, source
+    raise ConfigError(
+        f"no profile {args.profile!r} in {profiles_directory(config)} "
+        f"(found: {', '.join(p.key for p in found.profiles) or 'none'})"
+    )
+
+
+def cmd_dump_radios(args: argparse.Namespace, config: AppConfig) -> int:
+    """Measure each configured NAV/COM box and say which row it reads as selected.
+
+    The thresholds in ``[color]``'s ``radio_*`` settings come from one JPEG
+    screenshot, not a capture -- see ``radios.py`` -- and this is the
+    measurement they should be checked against: for every box on every
+    display, each row's cyan fraction, the median HSV of its coloured pixels
+    whatever their hue (so a hue window in the wrong place shows where the
+    text really is), and the verdict ``run`` would publish. The crop, its
+    cyan mask, and the whole frame with every rectangle drawn on it are
+    written as PNGs, so the rectangles can be checked by eye.
+    """
+    import cv2
+
+    regions, source = _radio_regions_for_dump(args, config)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    color = config.color
+    print(f"radio boxes from {source}: {radios_module.describe_regions(regions)}")
+    active = {display.key for display in config.active_displays}
+    skipped = sorted({r.display for r in regions} - active)
+    for key in skipped:
+        print(f"[{key}] is not an enabled display, so its boxes are not measured")
+    # Only the displays that have a box: a window with nothing to measure on
+    # it is not a reason to fail for want of it.
+    measured = [d for d in config.active_displays if any(r.display == d.key for r in regions)]
+    sources = sources_for(measured, args.image)
+    written = 0
+    try:
+        for display in measured:
+            mine = [r for r in regions if r.display == display.key]
+            frame = _grab(sources[display.key])
+            overlay = frame.copy()
+            for region in mine:
+                rows, crop, mask = radios_module.measure_rows(frame, region, color)
+                reading = radios_module.measure(frame, region, color)
+                rect = radios_module.region_rect(frame.shape, region)
+                print()
+                print(radios_module.DUMP_REGION.format(
+                    display=display.key, box=region.box, x=region.x, y=region.y,
+                    w=region.w, h=region.h, cw=rect.w, ch=rect.h,
+                ))
+                for number, (measure, half) in enumerate(
+                    zip(rows, radios_module.half_rects(frame.shape, region)), start=1
+                ):
+                    ys, xs = half.slice
+                    hsv = radios_module.median_hsv(frame[ys, xs], color)
+                    print(radios_module.DUMP_ROW.format(
+                        row=number, fraction=measure.fraction, cyan=measure.cyan,
+                        pixels=measure.pixels,
+                        hsv="-" if hsv is None else f"{hsv[0]} {hsv[1]} {hsv[2]}",
+                    ))
+                print(radios_module.DUMP_VERDICT.format(row=reading.row, reason=reading.reason))
+                stem = f"{display.key}_{region.box}"
+                cv2.imwrite(str(out / f"{stem}_crop.png"), crop)
+                cv2.imwrite(str(out / f"{stem}_mask.png"), mask)
+                written += 2
+                cv2.rectangle(overlay, (rect.x, rect.y),
+                              (rect.x + rect.w - 1, rect.y + rect.h - 1), (0, 0, 255), 1)
+                middle = rect.y + rect.h // 2
+                cv2.line(overlay, (rect.x, middle), (rect.x + rect.w - 1, middle),
+                         (0, 0, 255), 1)
+            cv2.imwrite(str(out / f"{display.key}_radios_overlay.png"), overlay)
+            written += 1
+    finally:
+        for source_ in sources.values():
+            source_.close()
+
+    if not regions:
+        print("\nNo radio boxes configured, so nothing was measured. Add a [radios] table to "
+              "config.toml (or to an aircraft profile) -- config.example.toml shows the shape.")
+    print(
+        "\nThresholds in [color], from one JPEG screenshot rather than a capture:\n"
+        f"  cyan is H {color.radio_hue_min}..{color.radio_hue_max}, "
+        f"S >= {color.radio_saturation_min}, V >= {color.radio_value_min}\n"
+        f"  a row wins at >= {color.radio_min_fraction:g} cyan and >= "
+        f"{color.radio_ratio:g}x the other row; otherwise 0 (unknown)\n"
+        "The selected row's median hue is where the cyan window should be centred, and\n"
+        "the unselected row should show no cyan at all. If it does, the rectangle has\n"
+        "strayed onto something else that is cyan -- check the overlay PNG."
+    )
+    print(f"wrote {written} PNGs to {out.resolve()}")
+    return 0
+
+
 def cmd_bench(args: argparse.Namespace, config: AppConfig) -> int:
     sources = _open_sources(config, args.image)
     reader = SoftkeyReader(config.ocr)
@@ -489,6 +641,107 @@ def cmd_synth(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+class _CycleGuard:
+    """Keep one failed cycle from ending a daemon nobody is watching.
+
+    ``run`` is started at login and left alone, so an exception nobody
+    anticipated -- in OCR, a publisher, a profile that parses but breaks
+    something downstream -- would otherwise end it in the middle of a flight,
+    silently, with the deck frozen on its last labels. One cycle's work is
+    cheap to lose: the next frame is 36 ms away. So the loop catches
+    ``Exception`` around a cycle (never ``BaseException``: Ctrl-C and
+    ``SystemExit`` still end the run) and carries on.
+
+    What it must not do is flood the log, because a failure that happens once
+    usually happens every cycle. So the first failure is logged at WARNING with
+    its traceback straight away, and after that at most one report every
+    :data:`REPORT_EVERY` seconds, counting the failures since the last one and
+    showing the latest's traceback. A count still outstanding is reported when
+    the run ends. Five minutes is judgement: long enough that a failure at the
+    loop rate costs a line rather than a screen, short enough that a log read
+    after a flight still shows it was happening.
+    """
+
+    REPORT_EVERY = 300.0
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._pending = 0
+        self._latest: BaseException | None = None
+        self._next_report = 0.0
+        self._reported_any = False
+
+    def failed(self, exc: BaseException) -> None:
+        self._pending += 1
+        self._latest = exc
+        self._report_if_due()
+
+    def succeeded(self) -> None:
+        if self._pending:
+            self._report_if_due()
+
+    def close(self) -> None:
+        if self._pending:
+            self._report()
+
+    def _report_if_due(self) -> None:
+        if self._clock() >= self._next_report:
+            self._report()
+
+    def _report(self) -> None:
+        exc = self._latest
+        if not self._reported_any:
+            LOG.warning(
+                "a cycle failed and was skipped; carrying on with the next one. Further "
+                "failures are counted and reported at most every %.0f min",
+                self.REPORT_EVERY / 60, exc_info=exc,
+            )
+        else:
+            LOG.warning(
+                "%d cycle(s) failed and were skipped since the last report; the latest",
+                self._pending, exc_info=exc,
+            )
+        self._reported_any = True
+        self._pending = 0
+        self._next_report = self._clock() + self.REPORT_EVERY
+
+def _stop_when_stdin_closes(stopping: threading.Event) -> None:
+    """``run --stop-on-eof``: end the run when stdin reaches end of file.
+
+    This is how the GUI stops the daemon, and it is a pipe rather than a
+    signal for two reasons. The GUI runs under ``pythonw.exe``, which has no
+    console, and ``CTRL_BREAK_EVENT`` travels through GenerateConsoleCtrlEvent,
+    which only reaches processes sharing the sender's console -- so a signal
+    may never arrive. And if the GUI itself dies, the operating system closes
+    its end of the pipe, so the daemon still hears "stop" and shuts down
+    through ``cmd_run``'s ``finally`` instead of running on, orphaned.
+
+    Nothing read is interpreted: the GUI writes nothing, and only the end of
+    the stream means anything. ``os.read`` on the raw descriptor rather than
+    ``sys.stdin``, so this thread holds no lock on a buffered stream that
+    interpreter shutdown would then wait for. Opt-in because a run started
+    with stdin at ``/dev/null`` -- from a scheduler, or ``< /dev/null`` --
+    would otherwise read end of file at once and exit.
+    """
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        LOG.warning("--stop-on-eof: this process has no stdin to watch, so only a "
+                    "signal will stop it")
+        return
+
+    def _watch() -> None:
+        try:
+            while os.read(fd, 4096):
+                pass
+        except OSError:  # a broken pipe is the end of the stream too
+            pass
+        LOG.info("stdin closed, shutting down")
+        stopping.set()
+
+    threading.Thread(target=_watch, name="stdin-watch", daemon=True).start()
+
+
 def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     if args.publisher:
         object.__setattr__(config.publish, "target", args.publisher)
@@ -497,127 +750,231 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
             LOG.error("--hz must be > 0")
             return 2
         object.__setattr__(config, "loop_hz", args.hz)
-    # Before the sources are opened: WgcCapture resolves its window in its
-    # constructor and fails if it is not there, so a pop-out that has to be
-    # opened has to be opened before that, not after.
-    _manage_windows(config, args.image)
-    sources = _open_sources(config, args.image)
+
+    # A long-running daemon waits for X-Plane and its windows; a run that reads
+    # PNGs, or makes one pass and exits, needs everything now and fails if it
+    # is not there, exactly as it always has. Nothing waits behind --image:
+    # there is no window to wait for.
+    waits = args.image is None and not args.once
+    if waits:
+        # What waiting cannot fix -- not Windows, no capture package -- still
+        # ends the run here, with its own message, rather than waiting for ever.
+        capture_module.require_live_capture()
+        sources: dict[str, FrameSource] = {}
+    else:
+        # Before the sources are opened: WgcCapture resolves its window in its
+        # constructor and fails if it is not there, so a pop-out that has to be
+        # opened has to be opened before that, not after.
+        _manage_windows(config, args.image)
+        sources = _open_sources(config, args.image)
     reader = SoftkeyReader(config.ocr)
     names: list[str] = []
     for display in config.active_displays:
         names.extend(display.all_dataref_names())
+    # Always, whether or not any box is configured: 0 is the documented answer
+    # for a box nobody set up, and a button wired to it should read that
+    # rather than whatever X-Plane initialised the dataref to.
+    names.extend(radios_module.DATAREF_NAMES)
     publisher = create_publisher(config.publish, names)
     pipelines = {d.key: DisplayPipeline(d, reader, config) for d in config.active_displays}
+    radio_board = radios_module.RadioBoard()
 
-    stopping = False
+    live = args.image is None
+    # Which aircraft is loaded decides which softkey pages apply (see
+    # aircraft.py). Read from the sim, so only when there is one: a PNG has no
+    # aircraft, and an --image run keeps the default pages throughout.
+    identity = IdentityReader(config.publish) if live else None
+    tracker = ProfileTracker(
+        pipelines.values(), config.ocr.screens_file, profiles_directory(config),
+        reader=identity,
+        default_radios=config.radios,
+        displays=[d.key for d in config.displays],
+    )
+    tracker.start()
+    LOG.info("radio boxes from the default: %s",
+             radios_module.describe_regions(config.radios))
+
+    def _xplane_lost() -> None:
+        # A new X-Plane session numbers its datarefs afresh, and a label it
+        # has never been sent is not "unchanged" just because the last sim
+        # had it. Told when the sim goes, so the next one starts clean -- and
+        # the next one may be flying something else.
+        publisher.reset()
+        tracker.forget()
+
+    # An Event rather than a bool: besides the signal handlers (which run on
+    # the main thread), the --stop-on-eof watcher sets it from a thread of its
+    # own. The loop polls it and never calls `stopping.wait()`: a signal
+    # handler calling `set()` while the main thread sits inside `wait()` can
+    # find the Event's own (non-reentrant) lock held by that same thread.
+    stopping = threading.Event()
 
     def _stop(signum, _frame):  # pragma: no cover - signal path
-        nonlocal stopping
         LOG.info("caught signal %s, shutting down", signum)
-        stopping = True
+        stopping.set()
 
     signal.signal(signal.SIGINT, _stop)
-    # SIGBREAK is the Windows one, and it is here for the GUI: a child started
-    # in its own process group ignores Ctrl-C by default, so CTRL_BREAK_EVENT
-    # is the only console signal that can be aimed at this process alone. That
-    # is what the Stop button sends, and handling it here is what makes Stop a
-    # clean shutdown -- through the `finally` below, closing the publisher, the
-    # Tesseract API and the capture sources -- rather than a kill.
+    # SIGBREAK is the Windows one: a child started in its own process group
+    # ignores Ctrl-C by default, so CTRL_BREAK_EVENT is the only console
+    # signal that can be aimed at this process alone. The GUI sends it only as
+    # a fallback, after closing stdin (--stop-on-eof, below) has not worked:
+    # under pythonw.exe it has no console to send a console event from. Either
+    # way the run ends through the `finally` below, closing the publisher, the
+    # Tesseract API and the capture sources, rather than by a kill.
     for name in ("SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _stop)
+    if getattr(args, "stop_on_eof", False):
+        _stop_when_stdin_closes(stopping)
+
+    monitor = CaptureMonitor(
+        config.active_displays,
+        # No window behind a PNG, so nothing to rebuild one on.
+        open_source=_open_one if live else None,
+        xplane_running=lambda: _xplane_running(config),
+        manage=(_WindowManager(config, stopping.is_set)
+                if live and config.window_management.enabled else None),
+        on_xplane_lost=_xplane_lost,
+        # X-Plane appearing, or a pop-out being captured, is when the aircraft
+        # matters: whatever backoff the identity read is in -- X-Plane's
+        # window is up long before its web server answers -- it reads now.
+        on_attached=tracker.wake,
+        sources=sources,
+    )
 
     period = 1.0 / config.loop_hz
     previous: dict[str, tuple[list[str], list[int]]] = {}
     starved: dict[str, float] = {}
     warned_starved: set[str] = set()
-    next_reopen: dict[str, float] = {}
+    guard = _CycleGuard()
     LOG.info(
         "running at %.1f Hz, gating=%s, publisher=%s",
         config.loop_hz, config.change_gating, publisher.name,
     )
     try:
-        while not stopping:
+        while not stopping.is_set():
             cycle_start = time.perf_counter()
-            values: dict[str, str] = {}
-            last_results = {}
-            changed_this_cycle = False
-            for display in config.active_displays:
-                # The capture backend says when its window has gone, so acting
-                # on that is immediate and needs nothing to poll: a pop-out
-                # closed mid-flight is back within a cycle. The interval only
-                # paces a reopen that did not work.
-                if (capture_module.window_lost(sources[display.key])
-                        and time.monotonic() >= next_reopen.get(display.key, 0.0)):
-                    next_reopen[display.key] = time.monotonic() + REOPEN_RETRY_INTERVAL
-                    _reopen_closed(config, args.image, display, sources)
-                frame = sources[display.key].grab()
-                if frame is None:
-                    # A display that never delivers is a setup problem, not a
-                    # transient. Say so once, loudly, instead of a debug line
-                    # per cycle that scrolls the real output away.
-                    first = starved.setdefault(display.key, time.monotonic())
-                    waited = time.monotonic() - first
-                    if waited > 3.0 and display.key not in warned_starved:
-                        warned_starved.add(display.key)
-                        LOG.warning(
-                            "no frames from %s after %.0fs. The window must exist and be "
-                            "rendering: check it is still popped out, not minimised, and "
-                            "that window_title %r still matches. 'list-windows' shows what "
-                            "is open.",
-                            display.key, waited, display.window_title,
-                        )
-                    continue
-                if display.key in starved:
-                    del starved[display.key]
+            poll_s = 0.0
+            try:
+                values: dict[str, Value] = {}
+                last_results = {}
+                changed_this_cycle = False
+                # Every display's state, brought up to date: a closed window is
+                # dropped the cycle the capture reports it, and a waiting display
+                # is looked for when its probe falls due. Nearly always just a
+                # few comparisons.
+                poll_start = time.perf_counter()
+                live_sources = monitor.poll()
+                # Before any frame is read, so a cycle that finds a new aircraft
+                # reads its first frame on that aircraft's pages. Cheap: nothing
+                # at all until a read falls due, every few seconds.
+                tracker.poll(monitor.xplane_up)
+                poll_s = time.perf_counter() - poll_start
+                for display in config.active_displays:
+                    source = live_sources.get(display.key)
+                    if source is None:
+                        # Waiting has its own log lines (see monitor.py). A display
+                        # with no source is not starved; its clock starts again
+                        # when it has one.
+                        starved.pop(display.key, None)
+                        continue
+                    frame = source.grab()
+                    if frame is None:
+                        # A display that never delivers is a setup problem, not a
+                        # transient. Say so once, loudly, instead of a debug line
+                        # per cycle that scrolls the real output away.
+                        first = starved.setdefault(display.key, time.monotonic())
+                        waited = time.monotonic() - first
+                        if waited > 3.0 and display.key not in warned_starved:
+                            warned_starved.add(display.key)
+                            LOG.warning(
+                                "no frames from %s after %.0fs. The window must exist and be "
+                                "rendering: check it is still popped out, not minimised, and "
+                                "that window_title %r still matches. 'list-windows' shows what "
+                                "is open.",
+                                display.key, waited, display.window_title,
+                            )
+                        continue
+                    starved.pop(display.key, None)
                     if display.key in warned_starved:
                         warned_starved.discard(display.key)
                         LOG.info("%s is delivering frames again", display.key)
-                result = pipelines[display.key].process(frame)
-                last_results[display.key] = result
-                values.update(_values(display, result))
-                # Compared against labels *and* backgrounds: a softkey
-                # becoming selected changes only the colour, and a log line
-                # that ignores that reports nothing happened while the
-                # published datarefs change underneath it.
-                snapshot = (result.labels, result.backgrounds)
-                if previous.get(display.key) != snapshot:
-                    previous[display.key] = snapshot
-                    changed_this_cycle = True
-                    LOG.info("%s", _format_row(result))
-            publish_ms = 0.0
-            if values:
-                t0 = time.perf_counter()
-                publisher.publish(values)
-                publish_ms = (time.perf_counter() - t0) * 1000.0
-            work_ms = (time.perf_counter() - cycle_start) * 1000.0
-            if changed_this_cycle:
-                # Only report cycles that actually did something; steady-state
-                # cycles are gated down to a fraction of a millisecond.
-                stages = {}
-                for key, res in last_results.items():
-                    for stage, ms in res.timings.items():
-                        stages[stage] = stages.get(stage, 0.0) + ms
-                if getattr(args, "timing", False):
-                    detail = "  ".join(f"{k}={v:.1f}" for k, v in sorted(stages.items()))
-                    LOG.info(
-                        "cycle %.0f ms (work) + %.0f ms (sleep budget)  publish=%.1f  %s",
-                        work_ms, max(0.0, period * 1000 - work_ms), publish_ms, detail,
-                    )
-                elif work_ms > period * 1000:
-                    LOG.debug("cycle %.0f ms, publish %.0f ms", work_ms, publish_ms)
+                    result = pipelines[display.key].process(frame)
+                    last_results[display.key] = result
+                    values.update(_values(display, result))
+                    # Compared against labels *and* backgrounds: a softkey
+                    # becoming selected changes only the colour, and a log line
+                    # that ignores that reports nothing happened while the
+                    # published datarefs change underneath it.
+                    snapshot = (result.labels, result.backgrounds)
+                    if previous.get(display.key) != snapshot:
+                        previous[display.key] = snapshot
+                        changed_this_cycle = True
+                        LOG.info("%s", _format_row(result))
+                if values:
+                    # Only on a cycle that read something, like the labels: with
+                    # no display delivering there is nothing to say, and a sim
+                    # that is not there is not worth knocking on. Every box's value
+                    # goes in every such cycle, not only on a change -- see
+                    # RadioBoard for why that is what gets them to a restarted
+                    # X-Plane. Taken in configured display order, which is the
+                    # order a box on two displays is answered from.
+                    values.update(radio_board.update(
+                        reading
+                        for display in config.active_displays
+                        if display.key in last_results
+                        for reading in last_results[display.key].radios
+                    ))
+                publish_ms = 0.0
+                if values:
+                    t0 = time.perf_counter()
+                    publisher.publish(values)
+                    publish_ms = (time.perf_counter() - t0) * 1000.0
+                work_ms = (time.perf_counter() - cycle_start) * 1000.0
+                if changed_this_cycle:
+                    # Only report cycles that actually did something; steady-state
+                    # cycles are gated down to a fraction of a millisecond.
+                    stages = {}
+                    for key, res in last_results.items():
+                        for stage, ms in res.timings.items():
+                            stages[stage] = stages.get(stage, 0.0) + ms
+                    if getattr(args, "timing", False):
+                        detail = "  ".join(f"{k}={v:.1f}" for k, v in sorted(stages.items()))
+                        LOG.info(
+                            "cycle %.0f ms (work) + %.0f ms (sleep budget)  publish=%.1f  %s",
+                            work_ms, max(0.0, period * 1000 - work_ms), publish_ms, detail,
+                        )
+                    elif work_ms > period * 1000:
+                        LOG.debug("cycle %.0f ms, publish %.0f ms", work_ms, publish_ms)
+            except Exception as exc:  # noqa: BLE001 - see _CycleGuard
+                if args.once:
+                    # One pass is all there is, so its failure is the run's:
+                    # main() reports it and exits non-zero, as it always has.
+                    raise
+                guard.failed(exc)
+            else:
+                guard.succeeded()
             if args.once:
                 break
+            # One loop period at most, so a signal is acted on within a cycle
+            # even while every display is waiting.
             elapsed = time.perf_counter() - cycle_start
             if elapsed < period:
                 time.sleep(period - elapsed)
-            elif elapsed > period * 2:
-                LOG.warning("loop overran: %.0f ms > %.0f ms budget", elapsed * 1000, period * 1000)
+            elif elapsed - poll_s > period * 2:
+                # Not counting poll(): a window-management pass inside it can
+                # take seconds, waiting for a pop-out to appear, and that is
+                # not the pipeline falling behind.
+                LOG.warning("loop overran: %.0f ms > %.0f ms budget",
+                            (elapsed - poll_s) * 1000, period * 1000)
     finally:
+        guard.close()
         publisher.close()
         reader.close()
-        for source in sources.values():
-            source.close()
+        monitor.close()
+        if identity is not None:
+            identity.close()
+        LOG.info("stopped: publisher, OCR and capture closed")
     return 0
 
 
@@ -715,6 +1072,75 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
+    """List the aircraft profiles, and say which one an aircraft would get.
+
+    With ``--icao`` and/or ``--acf`` it answers for that aircraft; with
+    ``--live`` it asks the running X-Plane which aircraft is loaded, through
+    the same reader ``run`` uses. The answer is printed in the very words
+    ``run`` logs when the aircraft changes (``aircraft.selection_message``),
+    so what this says is what the daemon would do.
+
+    Exits 1 when a profile file did not load, so a broken file is not
+    mistaken for a clean listing.
+    """
+    from .aircraft import selection_message
+    from .profiles import AircraftIdentity, load_profiles, radios_for, select
+    from .screens import ScreenError, load_screens
+
+    directory = profiles_directory(config)
+    found = load_profiles(directory, [d.key for d in config.displays])
+    print(f"profiles in {directory}:")
+    if not found.profiles:
+        print("  (none)")
+    for profile in found.profiles:
+        state = "" if profile.enabled else "  [disabled]"
+        print(f"  {profile.key}: {profile.name}{state}")
+        extra = " + the default pages" if profile.include_default_screens else ""
+        print(f"      icao {', '.join(profile.icao) or '-'}   "
+              f"acf {', '.join(profile.acf) or '-'}   "
+              f"{len(profile.screens)} page(s){extra}")
+        if profile.radios is not None:
+            print(f"      radio boxes: {radios_module.describe_regions(profile.radios)}")
+    if found.errors:
+        print("not loaded:")
+        for _path, reason in found.errors:
+            print(f"  {reason}")
+    try:
+        default = load_screens(config.ocr.screens_file)
+        print(f"default pages: {len(default)} from {config.ocr.screens_file}")
+    except ScreenError as exc:
+        print(f"default pages: not loaded -- {exc}")
+    print(f"default radio boxes: {radios_module.describe_regions(config.radios)}")
+
+    identity = None
+    if args.live:
+        if args.icao or args.acf:
+            print("--live asks X-Plane, so --icao and --acf are ignored")
+        reader = IdentityReader(config.publish)
+        try:
+            identity = reader.read()
+        finally:
+            reader.close()
+        if identity is None:
+            print(f"X-Plane did not answer at {config.publish.base_url}")
+            return 1
+    elif args.icao or args.acf:
+        identity = AircraftIdentity(icao=args.icao or "", acf=args.acf or "")
+
+    if identity is not None or args.live:
+        selection = select(found.profiles, identity)
+        _level, message = selection_message(selection)
+        print(message)
+        if selection.profile is not None:
+            pages = ", ".join(s.name for s in selection.profile.screens) or "none"
+            print(f"  pages: {pages}"
+                  + (" + the default pages" if selection.profile.include_default_screens else ""))
+        print("  radio boxes: "
+              + radios_module.describe_regions(radios_for(selection, config.radios)))
+    return 1 if found.errors else 0
+
+
 def cmd_gui(args: argparse.Namespace, config: AppConfig) -> int:
     """Open the graphical interface.
 
@@ -725,7 +1151,7 @@ def cmd_gui(args: argparse.Namespace, config: AppConfig) -> int:
     """
     from .gui import launch
 
-    return launch(getattr(args, "config", None))
+    return launch(getattr(args, "config", None), tray=bool(getattr(args, "tray", False)))
 
 
 def cmd_migrate_config(args: argparse.Namespace, config: AppConfig) -> int:
@@ -750,8 +1176,8 @@ def cmd_migrate_config(args: argparse.Namespace, config: AppConfig) -> int:
         LOG.error("cannot find the settings this version has: %s", example_path)
         return 2
 
-    user = tomllib.loads(path.read_text(encoding="utf-8"))
-    example = tomllib.loads(example_path.read_text(encoding="utf-8"))
+    user = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    example = tomllib.loads(example_path.read_text(encoding="utf-8-sig"))
     merged, changes = configmigrate.reconcile(user, example)
 
     if changes.any:
@@ -808,9 +1234,9 @@ def _migrate_vocabulary(config_path: Path, document: dict) -> int:
         return 0
 
     merged, changes = configmigrate.reconcile_labels(
-        user_labels.read_text(encoding="utf-8"),
-        shipped.read_text(encoding="utf-8"),
-        snapshot.read_text(encoding="utf-8") if snapshot.is_file() else None,
+        user_labels.read_text(encoding="utf-8-sig"),
+        shipped.read_text(encoding="utf-8-sig"),
+        snapshot.read_text(encoding="utf-8-sig") if snapshot.is_file() else None,
     )
     if changes.any:
         shutil.copy2(user_labels, user_labels.with_suffix(".txt.bak"))
@@ -879,6 +1305,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="log a per-stage latency breakdown whenever labels change")
     run.add_argument("--publisher", choices=["websocket", "webapi", "console"],
                      help="override publish.target from the config")
+    run.add_argument("--stop-on-eof", action="store_true",
+                     help="stop cleanly when stdin is closed (how the GUI stops the "
+                          "daemon; it also stops it if the GUI dies)")
     run.set_defaults(func=cmd_run)
 
     gui = sub.add_parser(
@@ -889,6 +1318,11 @@ def build_parser() -> argparse.ArgumentParser:
     # that is not there: creating that file is one of the things it does. It
     # gets no more licence than that -- a file that exists and is broken is an
     # error for `gui` exactly as for the rest.
+    gui.add_argument(
+        "--tray", action="store_true",
+        help="start hidden in the notification area and start monitoring with the Run "
+             "tab's saved settings (Windows; elsewhere the window opens and monitors)",
+    )
     gui.set_defaults(func=cmd_gui, tolerate_missing_config=True)
 
     windows = sub.add_parser("list-windows", help="list top-level windows (Windows only)", parents=[common])
@@ -926,19 +1360,54 @@ def build_parser() -> argparse.ArgumentParser:
     colors.add_argument("--json", help="also write the measurements to this JSON file")
     colors.set_defaults(func=cmd_dump_colors)
 
+    radios = sub.add_parser(
+        "dump-radios",
+        help="measure each configured NAV/COM box: cyan per row, median HSV, verdict, PNGs",
+        parents=[common],
+    )
+    add_image(radios)
+    radios.add_argument("--out", default="radios", help="output directory")
+    radios.add_argument(
+        "--profile",
+        help="measure the boxes this aircraft profile selects (its file name without .toml) "
+             "instead of config.toml's [radios]",
+    )
+    radios.add_argument(
+        "--region", action="append", metavar="DISPLAY:BOX:X,Y,W,H",
+        help="measure this rectangle instead of any saved one, e.g. pfd:com:0.8,0.02,0.1,0.07 "
+             "(fractions of the window; repeat for more boxes). How the GUI checks a box "
+             "it has drawn before saving it",
+    )
+    radios.set_defaults(func=cmd_dump_radios)
+
     bench = sub.add_parser("bench", help="measure per-stage timings", parents=[common])
     add_image(bench)
     bench.add_argument("-n", "--iterations", type=int, default=50)
     bench.set_defaults(func=cmd_bench)
 
     template = sub.add_parser(
-        "screen-template", help="print a [[screen]] block from the current display",
+        "screen-template",
+        help="print a [[screen]] block from the current display, for screens.toml or an "
+             "aircraft profile",
         parents=[common],
     )
     add_image(template)
     template.add_argument("--display", default="pfd")
     template.add_argument("--name", default="unnamed-page", help="a name for this page")
     template.set_defaults(func=cmd_screen_template)
+
+    profiles = sub.add_parser(
+        "profiles",
+        help="list the aircraft profiles, and which one an aircraft would select",
+        parents=[common],
+    )
+    profiles.add_argument("--icao", help="an ICAO type code, as acf_ICAO reports it (e.g. E55P)")
+    profiles.add_argument("--acf", help="an .acf file name (e.g. Phenom300.acf)")
+    profiles.add_argument(
+        "--live", action="store_true",
+        help="ask the running X-Plane which aircraft is loaded (overrides --icao/--acf)",
+    )
+    profiles.set_defaults(func=cmd_profiles)
 
     tune = sub.add_parser(
         "tune", help="search sharpening-ladder settings across one or more captured pages",

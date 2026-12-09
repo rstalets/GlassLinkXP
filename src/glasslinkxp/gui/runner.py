@@ -69,10 +69,19 @@ class CommandRunner:
     A runner is reusable: :meth:`start` after the previous child has exited
     begins a new one. Starting while a child is still alive is a programming
     error, not a queue-up.
+
+    ``stop_by_closing_stdin`` is for the daemon, which is started with
+    ``run --stop-on-eof``: the child gets a pipe for stdin that this runner
+    holds open, and closing it is the first thing :meth:`stop` does. It needs
+    no console and no signal, which a GUI under ``pythonw.exe`` cannot be
+    sure of sending, and the operating system closes the pipe for us if this
+    process dies -- so the daemon is not orphaned. Every other child gets
+    ``DEVNULL``, which to a ``--stop-on-eof`` child would mean "stop now".
     """
 
-    def __init__(self, name: str = "command") -> None:
+    def __init__(self, name: str = "command", *, stop_by_closing_stdin: bool = False) -> None:
         self.name = name
+        self.stop_by_closing_stdin = stop_by_closing_stdin
         self.events: queue.Queue[Event] = queue.Queue()
         self._process: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
@@ -111,7 +120,7 @@ class CommandRunner:
                 self._process = subprocess.Popen(  # noqa: S603 - argv built by commands.py
                     self.command,
                     cwd=str(cwd) if cwd else None,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if self.stop_by_closing_stdin else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     # Merged rather than a second pipe: the daemon prints to
                     # stdout and logs to stderr, and two pipes would interleave
@@ -145,20 +154,28 @@ class CommandRunner:
             pass
         finally:
             returncode = process.wait()
+            # The child has gone, so the pipe it read from has nobody on the
+            # other end; close our side rather than leak a handle per run.
+            self._close_stdin(process)
             self.events.put(Finished(returncode))
 
     def stop(self, grace: float = 4.0, poll: float = 0.05) -> None:
         """Ask the child to stop, then insist.
 
-        The first step is the signal the daemon actually handles, so it shuts
-        down through its own ``finally`` block -- closing the WebSocket, the
+        The first steps are the ones the daemon handles, so it shuts down
+        through its own ``finally`` block -- closing the WebSocket, the
         Tesseract API and the capture sources -- rather than being cut off
-        mid-publish. Only if that is ignored does this escalate.
+        mid-publish: closing its stdin, where the runner holds it, and then
+        the console signal. Only if both are ignored does this escalate to
+        ``terminate`` and ``kill``. Each step gets ``grace`` seconds.
         """
         process = self._process
         if process is None or process.poll() is not None:
             return
-        for step in (self._interrupt, process.terminate, process.kill):
+        steps = [self._interrupt, process.terminate, process.kill]
+        if process.stdin is not None:
+            steps.insert(0, lambda: self._close_stdin(process))
+        for step in steps:
             try:
                 step()
             except (OSError, PermissionError):
@@ -169,11 +186,28 @@ class CommandRunner:
                     return
                 time.sleep(poll)
 
+    @staticmethod
+    def _close_stdin(process: subprocess.Popen[str]) -> None:
+        """Close the child's stdin pipe, if it has one. Safe to repeat.
+
+        To a ``--stop-on-eof`` daemon this is the request to stop.
+        """
+        stream = process.stdin
+        if stream is None:
+            return
+        try:
+            stream.close()
+        except (OSError, ValueError):  # broken pipe: the child is already gone
+            pass
+
     def _interrupt(self) -> None:
         process = self._process
         if process is None:
             return
         if sys.platform == "win32":
+            # Only reached if closing stdin did not work, and it may not work
+            # either: GenerateConsoleCtrlEvent reaches processes sharing the
+            # caller's console, and under pythonw.exe the GUI has none.
             # CTRL_BREAK rather than CTRL_C: with CREATE_NEW_PROCESS_GROUP the
             # child ignores Ctrl-C by default, and CTRL_C_EVENT cannot be
             # aimed at a single group anyway. The daemon handles SIGBREAK for

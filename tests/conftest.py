@@ -14,6 +14,17 @@ def config():
     return default_config()
 
 
+@pytest.fixture(autouse=True)
+def _forget_reported_window_ambiguities():
+    """capture.best_window reports an ambiguous set of windows once per
+    process; each test is a fresh desktop and must see its own report."""
+    from glasslinkxp import capture
+
+    capture._REPORTED_AMBIGUITIES.clear()
+    yield
+    capture._REPORTED_AMBIGUITIES.clear()
+
+
 @pytest.fixture(scope="session")
 def reader(config):
     """One Tesseract instance for the whole test session (it is expensive)."""

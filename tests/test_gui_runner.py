@@ -1,5 +1,8 @@
 """Starting, reading and stopping a child process."""
 
+import os
+import signal
+import subprocess
 import sys
 import time
 
@@ -112,6 +115,157 @@ def test_a_child_that_ignores_the_signal_is_killed_anyway():
     time.sleep(0.5)
     runner.stop(grace=1.0)
     assert not runner.is_running
+
+
+def _wait_for(runner, text, seconds=60.0):
+    """Lines the child printed, up to and including the first containing ``text``."""
+    seen = []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        seen += [e.text for e in runner.drain() if isinstance(e, Line)]
+        if any(text in line for line in seen):
+            return seen
+        time.sleep(0.02)
+    raise AssertionError(f"never saw {text!r}; saw {seen}")
+
+
+def test_closing_stdin_is_tried_before_any_signal():
+    """The daemon's stop request needs no console: under pythonw.exe the GUI
+    has none, and a console control event may never reach the child. So a
+    runner holding the child's stdin closes it first -- and this child ignores
+    SIGINT, so it can only have left because of that."""
+    runner = CommandRunner("daemon", stop_by_closing_stdin=True)
+    runner.start(_python(
+        "import signal, sys\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "print('ready', flush=True)\n"
+        "sys.stdin.read()\n"
+        "print('eof', flush=True)\n"
+    ))
+    _wait_for(runner, "ready", seconds=10)
+    started = time.monotonic()
+    runner.stop(grace=5.0)
+    assert time.monotonic() - started < 5.0, "it should not have waited for the signal step"
+    events = _drain(runner)
+    assert "eof" in [e.text for e in events if isinstance(e, Line)]
+    assert events[-1] == Finished(0)
+
+
+def test_one_shot_children_get_no_stdin_to_hold():
+    """Only the daemon's runner holds a pipe; anything else reads end of file
+    at once, as it always has, and stops the old way."""
+    runner = CommandRunner()
+    runner.start(_python("import sys\nprint(repr(sys.stdin.read()), flush=True)"))
+    assert [e.text for e in _drain(runner) if isinstance(e, Line)] == ["''"]
+
+
+def _daemon_command(frame):
+    return [sys.executable, "-m", "glasslinkxp.main", "run", "--image", str(frame),
+            "--publisher", "console"]
+
+
+@pytest.fixture(scope="module")
+def frame(tmp_path_factory):
+    from glasslinkxp import synth
+
+    path = tmp_path_factory.mktemp("frames")
+    synth.write_menus(path)
+    return path / "pfd_top.png"
+
+
+def _wait_for_file(path, text, seconds=60.0):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and text in path.read_text(encoding="utf-8", errors="replace"):
+            return
+        time.sleep(0.05)
+    content = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    raise AssertionError(f"never saw {text!r} in {path}:\n{content}")
+
+
+def test_the_real_daemon_stops_cleanly_when_its_stdin_closes(frame):
+    """End to end over the real CLI: `run --stop-on-eof`, held by the runner
+    the GUI uses, stopped by the runner's own `stop()`. It has to leave through
+    its `finally` (the "stopped" line), with exit code 0, and without the
+    signal step ever being reached."""
+    runner = CommandRunner("daemon", stop_by_closing_stdin=True)
+    runner.start([*_daemon_command(frame), "--stop-on-eof"], cwd=prefs.project_root())
+    _wait_for(runner, "running at")
+    started = time.monotonic()
+    runner.stop(grace=10.0)
+    elapsed = time.monotonic() - started
+    events = _drain(runner)
+    lines = [e.text for e in events if isinstance(e, Line)]
+    assert events[-1] == Finished(0)
+    assert any("stdin closed, shutting down" in line for line in lines)
+    assert any("stopped: publisher, OCR and capture closed" in line for line in lines)
+    assert not any("caught signal" in line for line in lines), "the fallback was needed"
+    assert elapsed < 10.0
+
+
+def test_without_the_flag_closing_stdin_does_not_stop_the_daemon(frame, tmp_path):
+    """`run < /dev/null` from a scheduler must not exit the moment it starts,
+    so watching stdin is opt-in."""
+    log = tmp_path / "daemon.log"
+    with open(log, "wb") as out:
+        child = subprocess.Popen(  # noqa: S603
+            _daemon_command(frame), cwd=prefs.project_root(), stdin=subprocess.PIPE,
+            stdout=out, stderr=subprocess.STDOUT, env=child_environment(),
+        )
+    try:
+        _wait_for_file(log, "running at")
+        child.stdin.close()
+        time.sleep(1.5)
+        assert child.poll() is None, log.read_text(encoding="utf-8", errors="replace")
+        child.send_signal(signal.SIGINT)
+        assert child.wait(timeout=20) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    text = log.read_text(encoding="utf-8", errors="replace")
+    assert "stdin closed" not in text
+    assert "caught signal" in text and "stopped: publisher" in text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="kills a parent with SIGKILL")
+def test_a_daemon_whose_parent_dies_still_shuts_down_cleanly(frame, tmp_path):
+    """The orphan case. A parent holding the daemon's stdin -- as the GUI
+    does -- is killed outright, with no chance to call `stop()`. The kernel
+    closes its end of the pipe, the daemon reads end of file and leaves
+    through its own `finally` rather than running on with nobody to stop it.
+
+    The daemon writes to a file rather than back to the parent, so what it
+    said survives the parent; the stdin pipe is the only thing they share.
+    """
+    log = tmp_path / "daemon.log"
+    parent_code = (
+        "import subprocess, sys, time\n"
+        f"out = open({str(log)!r}, 'wb')\n"
+        f"child = subprocess.Popen({[*_daemon_command(frame), '--stop-on-eof']!r},\n"
+        "    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(600)\n"
+    )
+    parent = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", parent_code], cwd=prefs.project_root(),
+        stdout=subprocess.PIPE, text=True, env=child_environment(),
+    )
+    daemon_pid = int(parent.stdout.readline())
+    try:
+        _wait_for_file(log, "running at")
+        parent.kill()
+        parent.wait()
+        _wait_for_file(log, "stopped: publisher, OCR and capture closed", seconds=20)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+        try:
+            os.kill(daemon_pid, signal.SIGKILL)  # only matters if the test failed
+        except ProcessLookupError:
+            pass
+    assert "stdin closed, shutting down" in log.read_text(encoding="utf-8", errors="replace")
 
 
 def test_stopping_something_that_is_not_running_is_harmless():

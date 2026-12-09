@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -209,15 +210,33 @@ def test_create_publisher_rejects_unknown_targets():
 
 
 class _FakeWs:
+    """A connected websocket-client socket, set non-blocking as the publisher sets it.
+
+    ``replies`` is what X-Plane has sent back and not yet been read. A
+    ``recv`` with nothing there raises what a real non-blocking socket raises
+    -- ``BlockingIOError`` -- rather than waiting.
+    """
+
     def __init__(self):
         self.sent = []
         self.closed = False
+        self.replies: list = []
+        self.recvs = 0
 
     def settimeout(self, _value):
         return None
 
     def send(self, message):
         self.sent.append(message)
+
+    def recv(self):
+        self.recvs += 1
+        if not self.replies:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
     def close(self):
         self.closed = True
@@ -533,3 +552,182 @@ def test_websocket_sends_a_colour_change_with_an_unchanged_label(ws_env_with_col
     datarefs = json.loads(ws.sent[0])["params"]["datarefs"]
     assert len(datarefs) == 1
     assert datarefs[0]["value"] == 1
+
+
+# ---------------------------------------------------------------------------
+# An X-Plane restart under a daemon that keeps running
+# ---------------------------------------------------------------------------
+#
+# The daemon stops publishing when the sim goes (no windows, no frames), so no
+# write fails while it is away and nothing is invalidated by a failure. The
+# next session numbers its datarefs afresh and starts them empty. `run` calls
+# reset() when X-Plane leaves the desktop; these pin what that has to achieve.
+
+
+def _restart(session, offset=500):
+    """The same datarefs, as a new X-Plane session numbers them."""
+    session.ids = {name: offset + i for i, name in enumerate(NAMES)}
+
+
+def test_without_reset_a_restarted_sim_showing_the_same_labels_gets_nothing():
+    """The failure reset() exists for, recorded so it is not reintroduced
+    by someone deciding the method is redundant."""
+    session = FakeSession()
+    publisher = WebApiPublisher(PublishConfig(), NAMES, session=session)
+    publisher.publish({NAMES[0]: "INSET"})
+    _restart(session)
+    session.patches.clear()
+
+    publisher.publish({NAMES[0]: "INSET"})
+
+    assert session.patches == [], "unchanged as far as the publisher knows"
+
+
+def test_after_reset_the_new_session_is_resolved_and_sent_everything():
+    session = FakeSession()
+    publisher = WebApiPublisher(PublishConfig(), NAMES, session=session)
+    publisher.publish({NAMES[0]: "INSET", NAMES[1]: "PFD"})
+    _restart(session)
+    session.patches.clear()
+    lists, capabilities = session.list_calls, session.capability_calls
+
+    publisher.reset()
+    publisher.publish({NAMES[0]: "INSET", NAMES[1]: "PFD"})
+
+    assert session.list_calls == lists + 1, "re-resolved at once, not after retry_interval"
+    assert session.capability_calls == capabilities + 1, "and the version asked again"
+    assert sorted(url.rsplit("/", 2)[-2] for url, _ in session.patches) == ["500", "501"]
+
+
+def test_reset_while_the_sim_is_still_starting_retries_until_it_answers():
+    session = FakeSession()
+    publisher = WebApiPublisher(PublishConfig(retry_interval=0.0), NAMES, session=session)
+    publisher.publish({NAMES[0]: "INSET"})
+    publisher.reset()
+
+    session.fail = True  # web server not up yet
+    publisher.publish({NAMES[0]: "INSET"})  # must not raise
+    session.fail = False
+    _restart(session)
+    publisher.publish({NAMES[0]: "INSET"})
+
+    assert session.patches[-1][0].endswith("/datarefs/500/value")
+
+
+def test_websocket_reset_drops_the_socket_and_resends_on_a_new_one(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    labels = {n: "PFD" for n in names}
+    pub.publish(labels)
+    old_socket = pub._ws
+
+    pub.reset()
+    assert old_socket.closed, "the socket was to the sim that quit"
+    assert pub._ws is None
+
+    ws.sent.clear()
+    ws.closed = False
+    pub.publish(labels)  # the same labels: a new session has never had them
+
+    assert pub._ws is not None
+    assert len(ws.sent) == 1
+    assert len(json.loads(ws.sent[0])["params"]["datarefs"]) == len(names)
+
+
+def test_console_reset_logs_the_labels_again(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    pub = ConsolePublisher()
+    pub.publish({"a": "INSET"})
+    caplog.clear()
+    pub.reset()
+    pub.publish({"a": "INSET"})
+    assert "INSET" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# X-Plane's replies are read, not left to pile up
+# ---------------------------------------------------------------------------
+
+
+def _result(req_id, success=True, **extra):
+    return json.dumps({"req_id": req_id, "type": "result", "success": success, **extra})
+
+
+def test_websocket_reads_the_replies_that_have_arrived_before_sending(ws_env):
+    """X-Plane answers every dataref_set_values with a result. Nothing ever
+    read them, so over an all-day session they could only accumulate in the
+    receive buffer (whether that ever filled it was not measured)."""
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1), _result(1)]
+    pub.publish({names[0]: "OBS"})
+    assert ws.replies == [], "everything that had arrived was read"
+    assert len(ws.sent) == 2
+    assert pub._ws is ws, "and an empty buffer is not a dead socket"
+
+
+def test_websocket_drains_even_on_a_cycle_that_sends_nothing(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1)]
+    pub.publish({names[0]: "INSET"})     # unchanged: nothing to send
+    assert ws.replies == [] and len(ws.sent) == 1
+
+
+def test_a_refused_write_is_logged_at_debug_with_x_planes_reason(ws_env, caplog):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1, success=False, error_code="invalid_dataref",
+                          error_message="dataref id 1000 is not writable")]
+    with caplog.at_level(logging.DEBUG, logger="glasslinkxp.publish"):
+        pub.publish({names[0]: "OBS"})
+    refused = [r for r in caplog.records if "refused" in r.getMessage()]
+    assert len(refused) == 1 and refused[0].levelno == logging.DEBUG
+    assert "dataref id 1000 is not writable" in refused[0].getMessage()
+
+
+def test_a_drain_is_bounded_so_a_flood_cannot_hold_the_loop(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [_result(1)] * (publish.WebSocketPublisher.DRAIN_MAX + 10)
+    pub.publish({names[0]: "OBS"})
+    assert len(ws.replies) == 10
+
+
+def test_a_connection_that_fails_while_draining_is_dropped_and_the_labels_still_go(ws_env):
+    names, ws, session = ws_env
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [ConnectionResetError("peer went away")]
+    pub.publish({names[0]: "OBS"})
+    # Dropped, then reconnected at once for this cycle's send (the stub hands
+    # back the same object), so OBS still went out as one message.
+    assert ws.closed
+    assert json.loads(ws.sent[-1])["params"]["datarefs"][0]["id"] == 1000
+    assert len(ws.sent) == 2
+
+
+def test_the_library_timeout_counts_as_nothing_waiting(ws_env):
+    names, ws, session = ws_env
+
+    class WebSocketTimeoutException(Exception):
+        pass
+
+    pub = publish.WebSocketPublisher(PublishConfig(target="websocket"), names, session=session)
+    pub.publish({names[0]: "INSET"})
+    ws.replies = [WebSocketTimeoutException("timed out")]
+    pub.publish({names[0]: "OBS"})
+    assert not ws.closed and pub._ws is ws
+
+
+def test_the_missing_dataref_warning_points_at_an_outdated_plugin_too(caplog):
+    session = FakeSession(ids={NAMES[0]: 100})
+    with caplog.at_level(logging.WARNING):
+        WebApiPublisher(PublishConfig(target="webapi"), NAMES, session=session)
+    assert "up to date" in caplog.text and "Reinstall it from this version" in caplog.text

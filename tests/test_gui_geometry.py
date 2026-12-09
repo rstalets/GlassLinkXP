@@ -262,3 +262,36 @@ def test_every_step_of_a_calibration_still_agrees_with_split_cells():
         assert rect.x >= strip[0] and rect.y >= strip[1]
         assert rect.x + rect.w <= strip[0] + strip[2]
         assert rect.y + rect.h <= strip[1] + strip[3]
+
+
+# -- the NAV/COM boxes -------------------------------------------------------
+
+
+@pytest.mark.parametrize("rect", [
+    (0.770, 0.012, 0.110, 0.088),
+    (0.060, 0.012, 0.110, 0.087),     # an odd pixel height on some frames
+    (0.0, 0.0, 1.0, 1.0),
+    (0.4321, 0.6789, 0.0123, 0.0456),
+])
+@pytest.mark.parametrize("frame", [(1280, 960), (1600, 1200), (1023, 767)])
+def test_the_editors_radio_box_is_the_box_the_daemon_measures(rect, frame):
+    """The box the NAV/COM editor draws, and its two halves, are the pixels
+    radios.measure_rows counts -- checked against radios.py itself."""
+    from glasslinkxp import radios
+    from glasslinkxp.config import RadioRegion
+
+    width, height = frame
+    region = RadioRegion("pfd", "com", *rect)
+    shape = (height, width, 3)
+    drawn = geo.strip_pixels(geo.region_geometry(*rect), width, height)
+    real = radios.region_rect(shape, region)
+    assert drawn == (real.x, real.y, real.w, real.h)
+    top, bottom = radios.half_rects(shape, region)
+    assert geo.half_pixels(*drawn) == ((top.x, top.y, top.w, top.h),
+                                       (bottom.x, bottom.y, bottom.w, bottom.h))
+
+
+def test_a_radio_box_survives_the_round_trip_through_the_editor():
+    rect = (0.77, 0.012, 0.11, 0.088)
+    assert geo.region_fractions(geo.region_geometry(*rect)) == pytest.approx(rect)
+    assert geo.region_geometry(*rect).cells == 1

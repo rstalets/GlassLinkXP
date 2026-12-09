@@ -904,3 +904,133 @@ def _render_region(image, source: tuple[int, int, int, int], scale: float):
         resample = Image.NEAREST if scale >= 1.0 else Image.LANCZOS
         region = region.resize(target, resample)
     return ImageTk.PhotoImage(region)
+
+
+# ---------------------------------------------------------------------------
+# the NAV/COM boxes
+# ---------------------------------------------------------------------------
+
+#: One colour per box, on every picture of it. Neither is anywhere near cyan,
+#: which is the colour being measured under them, nor the strip editor's red
+#: and green.
+RADIO_COLORS = {"com": "#ff9500", "nav": "#ff2d92"}
+
+
+class RegionCanvas(GeometryCanvas):
+    """The captured frame with the NAV/COM boxes on it; one of them editable.
+
+    A box is a :class:`GeometryCanvas` geometry with one cell and no trim
+    (``geometry.region_geometry``), so drawing, moving and the resize handles
+    are the strip editor's own code. What differs is what is drawn: no cell
+    boxes, but the line between the box's two rows, each half numbered, the
+    other boxes on the same display in their own colours, and -- once
+    ``dump-radios`` has measured it -- the half its verdict picked, tinted.
+
+    The halves are ``geometry.half_pixels``, which ``test_gui_geometry.py``
+    checks against ``radios.half_rects``: the line is drawn where the counting
+    splits, not where it looks as if it ought to.
+
+    With no box yet, a drag anywhere draws one: there is nothing on screen to
+    swallow the press, so there is no need to ask for it first.
+    """
+
+    def __init__(self, parent: tk.Misc, **kwargs) -> None:
+        super().__init__(parent, **kwargs)
+        self.label = ""
+        self.color = STRIP_COLOR
+        #: (label, (x, y, w, h) in fractions, colour) for the other boxes.
+        self._others: list[tuple[str, tuple[float, float, float, float], str]] = []
+        #: The row the last measurement picked for the editable box: 1, 2,
+        #: 0 (neither), or None (not measured, or measured somewhere else).
+        self._picked: int | None = None
+
+    def set_style(self, label: str, color: str) -> None:
+        if (label, color) != (self.label, self.color):
+            self.label, self.color = label, color
+            self.redraw()
+
+    def set_others(self, others) -> None:
+        others = list(others)
+        if others != self._others:
+            self._others = others
+            self.redraw()
+
+    def set_picked(self, row: int | None) -> None:
+        if row != self._picked:
+            self._picked = row
+            self.redraw()
+
+    @property
+    def picked(self) -> int | None:
+        return self._picked
+
+    def redraw(self) -> None:
+        super().redraw()
+        if self.view() is not None and self._geometry is None and self._others:
+            self._draw_others(self.view())
+
+    def _draw_others(self, view) -> None:
+        from . import geometry as geo  # noqa: PLC0415
+
+        frame_w, frame_h = self.frame_size
+        for label, rect, color in self._others:
+            x, y, w, h = geo.strip_pixels(geo.region_geometry(*rect), frame_w, frame_h)
+            x0, y0, x1, y1 = view.rect_to_canvas(x, y, w, h)
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=1, dash=(4, 3))
+            self.canvas.create_text(x0 + 3, y0 + 2, anchor="nw", text=label, fill=color,
+                                    font=("TkDefaultFont", 8, "bold"))
+
+    def _draw_boxes(self, view) -> None:
+        from . import geometry as geo  # noqa: PLC0415
+
+        self._draw_others(view)
+        frame_w, frame_h = self.frame_size
+        x, y, w, h = geo.strip_pixels(self._geometry, frame_w, frame_h)
+        top, bottom = geo.half_pixels(x, y, w, h)
+        x0, y0, x1, y1 = view.rect_to_canvas(x, y, w, h)
+        if self._picked in (1, 2):
+            half = top if self._picked == 1 else bottom
+            hx0, hy0, hx1, hy1 = view.rect_to_canvas(*half)
+            # Stippled, because a canvas has no transparency: the digits under
+            # the tint are what the verdict was about and must stay visible.
+            self.canvas.create_rectangle(hx0, hy0, hx1, hy1, outline="", fill=self.color,
+                                         stipple="gray25", tags=("picked",))
+        middle = view.to_canvas(x, y + h / 2.0)[1]
+        self.canvas.create_line(x0, middle, x1, middle, fill=self.color, dash=(3, 2),
+                                tags=("midline",))
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=self.color, width=2,
+                                     tags=("box",))
+        if y1 - y0 >= 28:
+            for number, half in ((1, top), (2, bottom)):
+                hx0, hy0, _hx1, hy1 = view.rect_to_canvas(*half)
+                self.canvas.create_text(hx0 - 4, (hy0 + hy1) / 2, anchor="e",
+                                        text=str(number), fill=self.color,
+                                        font=("TkDefaultFont", 9, "bold"))
+        if self.label:
+            self.canvas.create_text(x0, y0 - 3, anchor="sw", text=self.label, fill=self.color,
+                                    font=("TkDefaultFont", 9, "bold"))
+        if not self.allow_draw and not self.zoom_to_strip:
+            return
+        for _name, (px, py) in geo.handle_points(x0, y0, x1 - x0, y1 - y0).items():
+            self.canvas.create_rectangle(px - 4, py - 4, px + 4, py + 4,
+                                         outline=self.color, fill=HANDLE_FILL, width=1)
+
+    def _on_press(self, event: tk.Event) -> None:
+        if self._geometry is None:
+            view = self.view()
+            if view is None or not self.allow_draw:
+                return
+            self._armed = False
+            frame_x, frame_y = view.to_frame(event.x, event.y)
+            self._drag = ("draw", frame_x, frame_y)
+            return
+        super()._on_press(event)
+
+    def _on_motion(self, event: tk.Event) -> None:
+        from . import geometry as geo  # noqa: PLC0415
+
+        if self._geometry is None and self._drag is not None and self._drag[0] == "draw":
+            # A template for geometry_from_pixels to fill in; replaced by the
+            # drag's own rectangle before anything is drawn.
+            self._geometry = geo.region_geometry(0.0, 0.0, 0.01, 0.01)
+        super()._on_motion(event)
