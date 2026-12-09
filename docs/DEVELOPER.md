@@ -721,6 +721,20 @@ Still not seen: the tray icon's colours, tooltip and right-click menu (a
 full-screen X-Plane covers the taskbar), and the Start-with-Windows entry
 running at a real login.
 
+Found by that run and fixed after it, each with a test that fails on the code
+before: the main-menu read that blamed a current plugin (now: no `acf_ICAO`
+means no conclusion); a pair of windows matching one title, logged at each
+pop-out opening (now: an exact title wins, then X-Plane's class, then the
+larger window, and only a true tie is reported, once, naming every
+candidate -- what the second window was is still unknown); the Run tab's
+NAV/COM text and label board still showing the last values with X-Plane
+gone; a profile saved with a UTF-8 byte-order mark not loading at all (every
+hand-edited file is now read as `utf-8-sig`); and the close-to-tray balloon
+headed "Python" (now an explicit AppUserModelID, `gui/appid.py`). The
+`DisplayName` registry value was seen written to the real HKCU; the toast it
+should rename was not seen, because Windows' Do Not Disturb, which turns on
+for a full-screen game, suppressed every banner during the re-test.
+
 Run from inside the Claude desktop app, `install.ps1` deleted the *real*
 `%APPDATA%\GlassLinkXP` but wrote the new copy into that app's private
 package copy of `%APPDATA%` (MSIX virtualisation): an installer started from

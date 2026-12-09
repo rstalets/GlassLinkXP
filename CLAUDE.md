@@ -100,15 +100,16 @@ src/glasslinkxp/
                 where the strip is drawn on the frame with the mouse, and the
                 setup wizard (wizard.py: the steps, no Tk in it), and running
                 in the background: the tray icon (tray.py), start at Windows
-                login (autostart.py) and one window per session
-                (instance.py); the NAV/COM box editor (a RegionCanvas over the
+                login (autostart.py), one window per session
+                (instance.py) and the process's Windows identity, which names
+                its notifications (appid.py); the NAV/COM box editor (a RegionCanvas over the
                 strip editor's drawing code), the Aircraft tab (profileio.py:
                 profiles listed and checked with the daemon's own parser,
                 edited with tomlkit so their comments survive), and
                 status.py, the one place the daemon's state lines are kept
                 for the Run tab, those two tabs and the tray. Only app.py,
                 tabs.py and widgets.py import Tk; the rest, geometry.py,
-                wizard.py, status.py, profileio.py and the three above
+                wizard.py, status.py, profileio.py and the four above
                 included, is tested without a display
 ```
 
@@ -320,7 +321,8 @@ resizing and placement, the installer scripts, anything touching a live
 X-Plane, and these in the GUI -- `pythonw.exe`, the daemon reading end of
 file on its stdin pipe when the GUI closes it or dies (and the
 `CTRL_BREAK_EVENT` fallback behind it), `os.startfile`, the pystray icon itself,
-the `winreg` Run entry, and the named mutex. The tray's decisions, the
+the `winreg` Run entry, the named mutex, and the AppUserModelID `appid.py`
+sets. The tray's decisions, the
 login command line and the single-instance hand-over are tested against
 fakes; the calls that reach Windows are not.
 

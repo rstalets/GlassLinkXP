@@ -877,6 +877,10 @@ glasslinkxp/gui/
                 back and spotting a stale one (winreg behind an interface)
   instance.py   one window per session: the lock, and the loopback channel a
                 second launch uses to ask the first to show itself
+  appid.py      the process's Windows identity (AppUserModelID GlassLinkXP.GUI
+                and its DisplayName under HKCU\Software\Classes), set before
+                the first window so a notification is headed "GlassLinkXP"
+                rather than "Python", pythonw.exe's description
 ```
 
 Nothing outside `app.py`, `tabs.py` and `widgets.py` imports Tk, which is why

@@ -84,6 +84,11 @@ def launch(config_path: str | Path | None = None, tray: bool = False) -> int:
     backend, why_not = traymod.load_backend()
     if why_not and tray:
         print(f"GlassLinkXP: no notification-area icon -- {why_not}.", file=sys.stderr)
+    # Before the first window: notifications and the taskbar button say
+    # "GlassLinkXP" rather than "Python" (see appid.py).
+    from . import appid
+
+    appid.register()
     app = None
     try:
         root = tk.Tk()
