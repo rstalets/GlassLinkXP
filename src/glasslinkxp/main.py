@@ -1176,8 +1176,8 @@ def cmd_migrate_config(args: argparse.Namespace, config: AppConfig) -> int:
         LOG.error("cannot find the settings this version has: %s", example_path)
         return 2
 
-    user = tomllib.loads(path.read_text(encoding="utf-8"))
-    example = tomllib.loads(example_path.read_text(encoding="utf-8"))
+    user = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    example = tomllib.loads(example_path.read_text(encoding="utf-8-sig"))
     merged, changes = configmigrate.reconcile(user, example)
 
     if changes.any:
@@ -1234,9 +1234,9 @@ def _migrate_vocabulary(config_path: Path, document: dict) -> int:
         return 0
 
     merged, changes = configmigrate.reconcile_labels(
-        user_labels.read_text(encoding="utf-8"),
-        shipped.read_text(encoding="utf-8"),
-        snapshot.read_text(encoding="utf-8") if snapshot.is_file() else None,
+        user_labels.read_text(encoding="utf-8-sig"),
+        shipped.read_text(encoding="utf-8-sig"),
+        snapshot.read_text(encoding="utf-8-sig") if snapshot.is_file() else None,
     )
     if changes.any:
         shutil.copy2(user_labels, user_labels.with_suffix(".txt.bak"))

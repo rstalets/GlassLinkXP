@@ -651,7 +651,7 @@ def load_config(path: str | Path | None) -> AppConfig:
     if not p.is_file():
         raise ConfigNotFound(f"config file not found: {p}")
     try:
-        raw = tomllib.loads(p.read_text(encoding="utf-8"))
+        raw = tomllib.loads(p.read_text(encoding="utf-8-sig"))
     except tomllib.TOMLDecodeError as exc:  # pragma: no cover - depends on user file
         raise ConfigError(f"{p}: {exc}") from exc
     return from_mapping(raw, base_dir=p.parent)

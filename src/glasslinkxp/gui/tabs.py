@@ -1600,7 +1600,7 @@ class RadiosTab(Tab):
         if key is None:
             regions = configio.radios_in(self.app.document)
         else:
-            regions = profileio.radios_of(self._profiles[key].read_text(encoding="utf-8"))
+            regions = profileio.radios_of(self._profiles[key].read_text(encoding="utf-8-sig"))
             if regions is None:
                 return None
         return {(r.display, r.box): (r.x, r.y, r.w, r.h) for r in regions}
@@ -1804,7 +1804,7 @@ class RadiosTab(Tab):
                     parent=self.app.root, icon="warning", default="cancel"):
             return
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8-sig")
             new = profileio.set_radios(text, regions)
         except (OSError, ValueError, ProfileError) as exc:
             messagebox.showerror("GlassLinkXP", f"Could not update {path.name}:\n\n{exc}",
@@ -2744,7 +2744,7 @@ class AircraftTab(Tab):
 
     def _open_path(self, key: str, path: Path) -> None:
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8-sig")
         except (OSError, ValueError) as exc:
             self.app.set_status(f"Could not read {path}: {exc}", "error")
             return
@@ -2850,7 +2850,7 @@ class AircraftTab(Tab):
         version of whatever they changed.
         """
         try:
-            on_disk = path.read_text(encoding="utf-8")
+            on_disk = path.read_text(encoding="utf-8-sig")
         except (OSError, ValueError):
             return True  # gone, or unreadable: the write says what is wrong
         if on_disk == self._loaded_text:
@@ -2893,7 +2893,7 @@ class AircraftTab(Tab):
         if profile is None:
             return
         try:
-            text = profileio.set_enabled(path.read_text(encoding="utf-8"), not profile.enabled)
+            text = profileio.set_enabled(path.read_text(encoding="utf-8-sig"), not profile.enabled)
             configio.save_text(path, text, backup=False)
         except (OSError, ValueError, ProfileError, configio.ConfigIoError) as exc:
             self.app.set_status(f"Could not change {path.name}: {exc}", "error")
@@ -3078,7 +3078,7 @@ class VocabularyTab(Tab):
         self.path_text.set(str(path))
         self.text.delete("1.0", "end")
         try:
-            self.text.insert("1.0", path.read_text(encoding="utf-8"))
+            self.text.insert("1.0", path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
             # ValueError covers UnicodeDecodeError: a file that is not UTF-8
             # is a thing to say in the pane, not an exception into Tk.
@@ -3372,7 +3372,7 @@ class SettingsTab(Tab):
                             "window to make one.\n")
             return
         try:
-            self._raw_loaded = self.app.config_path.read_text(encoding="utf-8")
+            self._raw_loaded = self.app.config_path.read_text(encoding="utf-8-sig")
         except (OSError, ValueError) as exc:  # ValueError: not UTF-8 text
             self._raw_loaded = ""
             self.raw.insert("1.0", f"# could not read {self.app.config_path}: {exc}\n")

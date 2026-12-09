@@ -230,7 +230,7 @@ def parse_profile(
 def load_profile(path: str | Path, displays: Iterable[str] | None = None) -> Profile:
     file = Path(path)
     try:
-        raw = tomllib.loads(file.read_text(encoding="utf-8"))
+        raw = tomllib.loads(file.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ProfileError(f"{file.name}: {exc}") from exc
     return parse_profile(raw, file, displays)

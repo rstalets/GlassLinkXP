@@ -71,7 +71,7 @@ def read_document(path: str | Path) -> dict[str, Any]:
     """
     p = Path(path)
     try:
-        text = p.read_text(encoding="utf-8")
+        text = p.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise ConfigIoError(f"could not read {p}: {exc}") from exc
     except ValueError as exc:  # UnicodeDecodeError, and anything like it

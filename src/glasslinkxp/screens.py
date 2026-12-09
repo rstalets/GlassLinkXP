@@ -112,7 +112,7 @@ def load_screens(path: str | Path | None) -> list[Screen]:
     import tomllib
 
     try:
-        raw = tomllib.loads(file.read_text(encoding="utf-8"))
+        raw = tomllib.loads(file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ScreenError(f"could not read {file}: {exc}") from exc
 

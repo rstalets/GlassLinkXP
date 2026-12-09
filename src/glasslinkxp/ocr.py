@@ -202,7 +202,7 @@ class LabelVocabulary:
         file = Path(path)
         if not file.is_file():
             raise FileNotFoundError(f"label vocabulary not found: {file}")
-        labels = parse_labels(file.read_text(encoding="utf-8"))
+        labels = parse_labels(file.read_text(encoding="utf-8-sig"))
         LOG.info("loaded %d labels from %s", len(labels), file)
         return cls(labels, cutoff)
 
