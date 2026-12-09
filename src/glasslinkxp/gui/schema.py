@@ -133,7 +133,8 @@ DISPLAY = Group(
                 "fly with the PFD popped out."),
         Setting("window_title", "text", "Window title contains",
                 "A distinctive part of the pop-out window's title, matched case "
-                "insensitively. Use the Find windows tab to see the real titles."),
+                "insensitively; when several windows contain it, one titled exactly "
+                "this wins. Use the Find windows tab to see the real titles."),
         Setting("dataref_prefix", "path", "Dataref prefix",
                 "Where the labels are published. Leave empty for glasslinkxp/softkey/<name>. "
                 "Changing it means re-editing every Stream Deck button.", optional=True),

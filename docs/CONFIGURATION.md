@@ -78,7 +78,7 @@ Turn off to ignore this display entirely -- for instance if you only fly with th
 
 *Window title contains* — text. Default: `''`.
 
-A distinctive part of the pop-out window's title, matched case insensitively. Use the Find windows tab to see the real titles.
+A distinctive part of the pop-out window's title, matched case insensitively; when several windows contain it, one titled exactly this wins. Use the Find windows tab to see the real titles.
 
 ### `dataref_prefix`
 

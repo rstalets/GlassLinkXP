@@ -451,7 +451,9 @@ def test_overlapping_titles_are_only_warned_about_once_per_pass(caplog, sim_wind
     title lookup, so a test that only covered that case passed on a
     short-circuit rather than on the behaviour.
     """
-    desktop = [window(2, "G1000 PFD", x=5), window(3, "G1000 PFD spare", x=6)]
+    # Two windows with the very same title: a pair the picking rule cannot
+    # tell apart, so the one lookup that picks reports it.
+    desktop = [window(2, "G1000 PFD", x=5), window(3, "G1000 PFD", x=6)]
     if sim_window_present:
         desktop.insert(0, main_window())
     ops = FakeOps(desktop)

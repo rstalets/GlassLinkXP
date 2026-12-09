@@ -222,6 +222,56 @@ def test_a_matching_window_is_found_case_insensitively(monkeypatch):
     assert find_window("g1000 pfd").title == "G1000 PFD"
 
 
+def _window(hwnd, title, cls="X-System", width=1280, height=960):
+    from glasslinkxp.capture import WindowInfo
+
+    return WindowInfo(hwnd=hwnd, title=title, class_name=cls, width=width,
+                      height=height, pid=7)
+
+
+def test_an_exact_title_beats_one_that_merely_contains_it(caplog):
+    """`pilot-1000` must not lose to a window that only has it in its title,
+    whatever order the desktop enumerates them in -- and a rule that settles
+    it has nothing to warn about."""
+    from glasslinkxp.capture import best_window
+
+    desktop = [_window(1, "Notes on pilot-1000", cls="Notepad"), _window(2, "pilot-1000")]
+    with caplog.at_level("DEBUG", logger="glasslinkxp.capture"):
+        assert best_window(desktop, "pilot-1000").hwnd == 2
+        assert best_window(list(reversed(desktop)), "pilot-1000").hwnd == 2
+    assert not [r for r in caplog.records if r.levelno >= 30]
+
+
+def test_x_planes_class_then_the_larger_window_break_a_tie_of_titles():
+    from glasslinkxp.capture import best_window
+
+    other_app = _window(1, "center-1000", cls="Chrome_WidgetWin_1", width=1600, height=1200)
+    small = _window(2, "center-1000", width=320, height=240)
+    big = _window(3, "center-1000")
+    assert best_window([other_app, small, big], "center-1000") is big
+    # Only a preference: with no X-Plane window, the other one is still found.
+    assert best_window([other_app], "center-1000") is other_app
+
+
+def test_a_tie_nothing_breaks_is_reported_once_naming_every_candidate(caplog):
+    """Seen live, once each, as a pop-out was being opened: two windows
+    matching `pilot-1000`. What the second one was is unknown, so the report
+    names them all -- and a daemon looping over the same pair says it once."""
+    from glasslinkxp.capture import best_window
+
+    pair = [_window(0x4E0A6E, "pilot-1000"), _window(0x4E0B00, "pilot-1000")]
+    with caplog.at_level("WARNING", logger="glasslinkxp.capture"):
+        for _ in range(5):
+            assert best_window(pair, "pilot-1000").hwnd == 0x4E0A6E
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= 30]
+    assert len(warnings) == 1
+    assert "0x004E0A6E" in warnings[0] and "0x004E0B00" in warnings[0]
+    # A different pair is a different event, and is reported in its turn.
+    with caplog.at_level("WARNING", logger="glasslinkxp.capture"):
+        best_window([pair[0], _window(0x4E0C00, "pilot-1000")], "pilot-1000")
+    assert len([r for r in caplog.records if r.levelno >= 30]) == 2
+
+
 def test_a_desktop_that_cannot_be_listed_is_not_a_missing_window(monkeypatch):
     """Not being able to look is not the same as looking and finding nothing."""
     from glasslinkxp import capture

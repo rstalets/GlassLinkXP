@@ -219,24 +219,82 @@ def list_windows(visible_only: bool = True) -> list[WindowInfo]:
     return results  # pragma: no cover
 
 
+#: Sets of windows an ambiguous title has already been reported for, so that
+#: the same two windows are named once rather than on every pass of a loop.
+_REPORTED_AMBIGUITIES: set[tuple[str, frozenset[int]]] = set()
+
+
+def _rank(window: WindowInfo, needle: str) -> tuple[bool, bool, int]:
+    return (
+        window.title.casefold() == needle,
+        window.class_name == XPLANE_WINDOW_CLASS,
+        window.width * window.height,
+    )
+
+
+def best_window(
+    windows: Iterable[WindowInfo],
+    title_substring: str,
+    verb: str = "using",
+    report: bool = True,
+) -> WindowInfo | None:
+    """The window ``title_substring`` picks out of ``windows``, or None.
+
+    Every window whose title contains it, case insensitively, is a candidate;
+    the one picked is the first by: title equal to it rather than merely
+    containing it, then X-Plane's window class (a preference only -- a window
+    without it is still picked when it is the only candidate), then the larger
+    client area, then enumeration order.
+
+    The two windows this exists for were seen on a live X-Plane 12.4: a log
+    line saying two windows matched ``pilot-1000`` (once) and ``center-1000``
+    (once), each at the moment a pop-out was being opened, and never again in
+    a listing taken afterwards -- so what the second window was is not known.
+    Only a tie the rule above cannot break is reported, at WARNING, naming
+    every candidate so the next occurrence can be told apart, and only once
+    for the same set of windows. ``report=False`` picks without reporting,
+    for callers only working out which windows to exclude.
+    """
+    if not title_substring:
+        return None
+    needle = title_substring.casefold()
+    matches = [w for w in windows if needle in w.title.casefold()]
+    if not matches:
+        return None
+    ranked = sorted(matches, key=lambda w: _rank(w, needle), reverse=True)
+    chosen = ranked[0]
+    if not report:
+        return chosen
+    tied = [w for w in ranked if _rank(w, needle) == _rank(chosen, needle)]
+    if len(tied) > 1:
+        key = (needle, frozenset(w.hwnd for w in tied))
+        if key not in _REPORTED_AMBIGUITIES:
+            _REPORTED_AMBIGUITIES.add(key)
+            LOG.warning(
+                "%d windows match %r equally, %s hwnd=0x%08X. Candidates: %s",
+                len(tied), title_substring, verb, chosen.hwnd,
+                "; ".join(str(w) for w in tied),
+            )
+    elif len(matches) > 1:
+        LOG.debug(
+            "%d windows contain %r; %s %s", len(matches), title_substring, verb, chosen
+        )
+    return chosen
+
+
 def find_window(title_substring: str) -> WindowInfo:
-    """First visible window whose title contains ``title_substring`` (ci).
+    """The visible window ``title_substring`` picks (see :func:`best_window`).
 
     :class:`WindowNotFound` when there is none.
     """
-    needle = title_substring.casefold()
-    matches = [w for w in list_windows() if needle in w.title.casefold()]
-    if not matches:
+    found = best_window(list_windows(), title_substring)
+    if found is None:
         raise WindowNotFound(
             f"no visible window title contains {title_substring!r}. "
             "Run 'python -m glasslinkxp.main list-windows' to see what is open, and check "
             "that the G1000 display is popped out into its own window."
         )
-    if len(matches) > 1:
-        LOG.warning(
-            "%d windows match %r, using %r", len(matches), title_substring, matches[0].title
-        )
-    return matches[0]
+    return found
 
 
 @dataclass(frozen=True)

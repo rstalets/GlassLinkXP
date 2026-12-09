@@ -42,6 +42,7 @@ from typing import Callable, Protocol
 
 from .capture import (
     XPLANE_WINDOW_CLASS,
+    best_window,
     CaptureError,
     Placement,
     WindowInfo,
@@ -173,25 +174,18 @@ class Report:
 def _match(
     windows: list[WindowInfo], title_substring: str, quiet: bool = False
 ) -> WindowInfo | None:
-    """First window whose title contains ``title_substring``, case insensitively.
+    """The window ``title_substring`` picks, by ``capture.best_window``'s rule.
 
     The non-raising counterpart of ``capture.find_window``: here a window that
-    is not open is the normal case that starts the work, not an error.
+    is not open is the normal case that starts the work, not an error. Both
+    pick by the same rule, so the window managed is the window captured.
 
     ``quiet`` suppresses the ambiguity warning for the callers that are only
     working out which windows to *exclude*. Without it a config whose two
     titles overlap warns twice per pass -- and a pass repeats while a display
     is waiting for its window, which is exactly when the log is being read.
     """
-    if not title_substring:
-        return None
-    needle = title_substring.casefold()
-    matches = [w for w in windows if needle in w.title.casefold()]
-    if len(matches) > 1 and not quiet:
-        LOG.warning(
-            "%d windows match %r, managing %r", len(matches), title_substring, matches[0].title
-        )
-    return matches[0] if matches else None
+    return best_window(windows, title_substring, verb="managing", report=not quiet)
 
 
 def _anchor(windows: list[WindowInfo], popout_titles: list[str]) -> WindowInfo | None:
