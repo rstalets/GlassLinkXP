@@ -739,6 +739,14 @@ Run from inside the Claude desktop app, `install.ps1` deleted the *real*
 `%APPDATA%\GlassLinkXP` but wrote the new copy into that app's private
 package copy of `%APPDATA%` (MSIX virtualisation): an installer started from
 any packaged app behaves this way. Install from a normal PowerShell window.
+It also leaves something behind: uv caches the project's editable build, and
+the one built inside the package mapped `glasslinkxp` to the package's
+private path. Later installs from a normal window reused it, so the real
+install imported its code from the packaged app's folder -- the old code,
+and gone when that app is. `import glasslinkxp; print(glasslinkxp.__file__)`
+in the install's venv shows it; `uv sync --locked --no-dev
+--reinstall-package glasslinkxp --refresh-package glasslinkxp` in the install
+folder rebuilds it.
 
 ## Not verified here
 
