@@ -127,6 +127,25 @@ def test_an_old_plugin_degrades_to_icao_only_with_one_warning(caplog):
     assert "ICAO" in warnings[0].getMessage()
 
 
+def test_a_sim_serving_no_datarefs_is_not_ready_and_blames_no_plugin(caplog):
+    """At X-Plane's main menu the Web API answers but has no datarefs at all
+    -- not even X-Plane's own (measured on 12.4.4: datarefs/count is 0). The
+    reader once took the missing acf dataref there for an old plugin and
+    warned, on a current one. It is a read that says nothing, as when X-Plane
+    is down, and the next read asks again."""
+    sim = FakeXPlane()
+    real_ids = dict(sim.ids)
+    sim.ids = {}  # the main menu
+    reader = reader_for(sim)
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp.aircraft"):
+        assert reader.read() is None
+        assert reader.read() is None
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert ACF_DATAREF not in sim.lookups, "the plugin's dataref was judged on a sim with none"
+    sim.ids = real_ids  # a flight loaded: asked again at once, not after MISSING_RECHECK
+    assert reader.read() == AircraftIdentity(icao="E55P", acf="Phenom300.acf")
+
+
 def test_a_missing_dataref_is_asked_for_again_after_a_while():
     """A read made while plugins were still loading must not decide for the
     whole session."""
@@ -175,7 +194,9 @@ def test_an_x_plane_that_ignores_the_filter_is_not_trusted_blindly():
         return real_get(url, params=params, timeout=timeout)
 
     sim.get = unfiltered
-    assert reader_for(sim).read() == AircraftIdentity()
+    # Neither name is in what came back, so not even acf_ICAO was found: a
+    # read that says nothing, rather than a wrong id trusted.
+    assert reader_for(sim).read() is None
 
 
 def test_reset_forgets_the_session():

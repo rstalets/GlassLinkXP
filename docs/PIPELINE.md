@@ -207,7 +207,7 @@ flowchart TD
     DUE([Every cycle, after the capture states]) --> UP{"X-Plane up, per the monitor,<br/>and a read due?"}
     UP -->|no| SKIP([Carry on, pages unchanged])
     UP -->|yes| READ["GET acf_ICAO and glasslinkxp/aircraft/acf<br/>REST, 0.5 s timeout"]
-    READ -->|"no answer"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60;<br/>at once when X-Plane appears or a pop-out is captured"]
+    READ -->|"no answer, or no acf_ICAO:<br/>main menu / loading"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60;<br/>at once when X-Plane appears or a pop-out is captured"]
     BACK --> SKIP
     READ -->|answered| SAME{"The same aircraft<br/>as last time?"}
     SAME -->|yes| FILES{"Profile files and the default pages<br/>unchanged on disk?<br/>names, sizes and times only"}
@@ -701,7 +701,7 @@ saved profile changes which pages apply:
 | `aircraft <icao> (<acf>): no profile matches, using the default pages` | no enabled profile names this aircraft. |
 | `aircraft <icao> (<acf>): profiles '<a>', '<b>' match equally well, ...` | a WARNING: two profiles match at the same rank, so neither is used. Make one more specific. |
 | `aircraft unknown, using the default pages` | X-Plane has gone, or reported no aircraft yet. |
-| `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once. |
+| `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once -- only once X-Plane's own `acf_ICAO` is there, since at the main menu and while a flight loads the sim serves no datarefs at all and nothing is concluded. |
 | `skipping a profile that does not load: ...` | a WARNING naming the file and the problem; the other profiles still load. |
 | `aircraft profiles changed on disk; selecting again` | a profile, or the default pages file, was saved, created or deleted; the profile line that follows says what applies now. |
 

@@ -190,6 +190,15 @@ class IdentityReader:
                 self._api_version = negotiate_api_version(
                     self._session, self.config.base_url, self._timeout, self.config.api_version
                 )
+            if self._resolve(ICAO_DATAREF) is None:
+                # X-Plane's own dataref is missing too, so the sim is serving
+                # none yet: at its main menu, and while a flight loads, the
+                # Web API answers with no datarefs at all (measured: count 0).
+                # That says nothing about the aircraft -- or about the plugin,
+                # so the acf dataref is not asked for and not judged missing.
+                # Not remembered as missing either: the next read asks again.
+                self._missing.pop(ICAO_DATAREF, None)
+                raise _Unavailable("X-Plane is serving no datarefs yet (main menu or loading)")
             icao = self._value(ICAO_DATAREF)
             acf = self._value(ACF_DATAREF)
         except _Unavailable as exc:
