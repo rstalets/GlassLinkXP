@@ -236,7 +236,8 @@ tessdata/
 src/glasslinkxp/VERSION
 
 # Aircraft profiles made by running the app here are this machine's aircraft,
-# not the project's. Only the shipped example is tracked (and only it is
-# zipped -- see tools/make_zip.py).
+# not the project's. Only the shipped profiles are tracked (and only they are
+# zipped -- see SHIPPED_PROFILES in tools/make_zip.py).
 src/profiles/*
 !src/profiles/example.toml
+!src/profiles/sr22.toml

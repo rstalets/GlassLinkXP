@@ -30,6 +30,7 @@ MUST_SHIP = (
     "glasslinkxp-gui.cmd",
     "config.example.toml",                # what a new config is seeded from
     "profiles/example.toml",              # the aircraft profile to copy
+    "profiles/sr22.toml",                 # the SR22's recorded pages
     "xppython3/PI_GlassLinkXP.py",        # the X-Plane side
     "scripts/install-xplane-plugin.ps1",
     "README.md",
@@ -182,6 +183,25 @@ def test_the_example_profile_loads_and_can_never_apply():
         assert len(code) > 4
     assert select([example], AircraftIdentity(icao=example.icao[0])).profile is None
     assert select([enabled], AircraftIdentity(icao=example.icao[0])).profile is enabled
+
+
+def test_the_shipped_sr22_profile_loads_applies_and_draws_no_boxes():
+    """A shipped aircraft profile is live in every install, so it must load,
+    select the aircraft it was recorded on, keep the transponder keypad the
+    default pages give every other aircraft, and carry no [radios]: a NAV/COM
+    rectangle is a guess about somebody else's pop-out."""
+    from glasslinkxp.profiles import AircraftIdentity, load_profile, select
+    from glasslinkxp.screens import load_screens
+
+    sr22 = load_profile(SHIPPED / "profiles" / "sr22.toml")
+    assert sr22.enabled
+    assert sr22.radios is None, "a shipped profile must not draw NAV/COM boxes"
+    names = {screen.name for screen in sr22.screens}
+    for default in load_screens(SHIPPED / "glasslinkxp" / "screens.toml"):
+        assert default.name in names, f"the SR22 profile drops default page {default.name!r}"
+    chosen = select([sr22], AircraftIdentity(icao="SR22", acf="SR22.acf")).profile
+    assert chosen is sr22
+    assert select([sr22], AircraftIdentity(icao="E55P", acf="phenom300.acf")).profile is None
 
 
 # ---------------------------------------------------------------------------

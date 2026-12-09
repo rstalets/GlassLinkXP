@@ -123,7 +123,8 @@ Write-Ok "installing from: $SourceRoot"
 #: which land in this folder on Windows because %APPDATA%\glasslinkxp and
 #: %APPDATA%\GlassLinkXP are the same directory. profiles is a folder: one
 #: file per aircraft, written by you, so it is kept whole -- the shipped
-#: example.toml is copied in first and your copy of the folder over it.
+#: profiles (example.toml, sr22.toml) are copied in first and your copy of the
+#: folder over them, so a profile you edited wins over the shipped one.
 $Keep = 'config.toml', 'config.toml.bak',
         'labels.txt', 'labels.txt.bak', 'labels.shipped.txt',
         'gui.json', 'profiles'

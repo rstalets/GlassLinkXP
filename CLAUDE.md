@@ -60,7 +60,8 @@ is closing a pipe* below.
 ```
 src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
                    .python-version, README.md, LICENSE, config.example.toml,
-                   profiles/example.toml (the only profile that ships)
+                   profiles/example.toml and profiles/sr22.toml (the only
+                   profiles that ship)
 src/glasslinkxp/
   main.py       CLI: run [--stop-on-eof], gui [--tray], list-windows,
                      manage-windows, calibrate, dump-cells, dump-colors,
@@ -402,7 +403,7 @@ None of these couplings is visible to the type checker:
 | `profiles.parse_profile` / `load_profiles`, or the profile format | `test_gui_profileio.py` -- every file the window writes (new, switched on, `[radios]` added or removed) is read back with `profiles.load_profile`, and the shipped commented example must survive an edit byte for byte outside the part changed |
 | the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
 | the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a save from the Settings form, and `document_from_config` writes one back through `radios_document`; `test_config_migrate.py` -- an update keeps it as written |
-| which files in `src/profiles/` ship | `test_release.py` -- only `example.toml`; a developer's own aircraft profiles must not reach the zip |
+| which files in `src/profiles/` ship | `test_release.py` -- only `SHIPPED_PROFILES` in `tools/make_zip.py` (`example.toml`, and `sr22.toml`, recorded on a live display); a developer's own aircraft profiles must not reach the zip, and `.gitignore` must un-ignore each shipped one. `test_packaging.py` checks a shipped aircraft profile loads, selects its aircraft, keeps the default pages and carries no `[radios]` |
 | the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
 | `--stop-on-eof`, or which runner holds its child's stdin | `test_gui_app.py` -- the argv `start_daemon` builds carries the flag *and* the daemon's runner holds a pipe; `test_gui_runner.py` stops a real `run --stop-on-eof` that way, and kills its parent to show it is not orphaned |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |

@@ -62,8 +62,10 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
   xppython3/PI_GlassLinkXP.py   creates the 50 writable datarefs (24 labels +
                                 24 colours + glasslinkxp/radio/com and /nav)
                                 plus read-only glasslinkxp/aircraft/acf
-  profiles/example.toml   a commented, disabled aircraft profile to copy; the
-                only file in profiles/ that ships (tools/make_zip.py)
+  profiles/example.toml   a commented, disabled aircraft profile to copy
+  profiles/sr22.toml      the TorqueSim SR22's pages, recorded on a live
+                display; with example.toml the only files in profiles/ that
+                ship (SHIPPED_PROFILES in tools/make_zip.py)
   scripts/install-xplane-plugin.ps1   installs XPPython3 + the dataref plugin
   glasslinkxp.cmd, glasslinkxp-gui.cmd   run any command / open the window
                                           without activating a venv
@@ -667,11 +669,69 @@ says:
   the config dataclasses field by field, and the calibration editor's boxes
   are compared with the rectangles `strip.py` crops.
 
+## Verified on Windows against a live X-Plane
+
+Run once, on 2026-12-09, on Windows 11 with X-Plane 12.4.4 (Steam), XPPython3
+4.7.1, the TorqueSim Cirrus SR22 (Cirrus Perspective G1000, `SR22.acf`) and
+the Aerobask Phenom 300 (`phenom300.acf`), pop-outs at 1280x960. What was
+*measured*, superseding the matching items under *Not verified here*:
+
+* **The plugin**: 51 datarefs registered; `radio/com` and `/nav` writable
+  Int, `aircraft/acf` read-only data. The Web API **reads** the plugin's byte
+  array: `SR22.acf`, `phenom300.acf`. `acf_ICAO` read `SR22` / `E55P`.
+* **Starting before X-Plane**: `run` logged `waiting for X-Plane`, fired the
+  pop-out commands with backoff while the sim sat at its main menu (where
+  they do nothing visible), then opened, sized and captured both pop-outs once
+  a flight loaded. X-Plane serves **no commands and no datarefs at its main
+  menu** -- `/api/v3/commands` is a 404 there and `datarefs/count` is 0 --
+  and commands exist only from API **v2** on (v1 is a 404 even in flight).
+* **An X-Plane quit, and a killed X-Plane**, each with the daemon left
+  running: windows lost -> `waiting for X-Plane` -> on relaunch, 50/50 ids
+  re-resolved, both displays re-attached, the profile re-selected and every
+  label rewritten into the fresh sim (whose label datarefs read empty first).
+* **Aircraft profiles**: Ask X-Plane, Create, Record a page, Save -- each
+  picked up by the running daemon within about 5 s with no aircraft reload;
+  switching SR22 -> Phenom 300 swapped pages and radio boxes, and the SR22's
+  boxes did not follow it. An edit made to a profile file outside the window
+  survived a later Save from the window.
+* **NAV/COM on real pixels** (`dump-radios`, then the running daemon): SR22
+  COM on the PFD 0.236 / 0.000, NAV on the MFD 0.234 / 0.000; Phenom COM and
+  NAV both on the PFD, 0.165 / 0.000 and 0.170 / 0.000. The selected row is
+  cyan standby text inside the tuning box on both aircraft, inside H 80-100.
+  `radio/com` and `/nav` followed `g1000n1_com12` / `_nav12` (the SR22's NAV
+  knob is the MFD's, `g1000n3_nav12`) both ways within about 150 ms. A box
+  whose midline cut row 1's digits answered 0, as designed.
+* **Pages on a real display**: on the SR22's XPDR > CODE keypad cell 1 ("0")
+  OCRs as nothing at all and `5` / `7` at 15% / 46%; the `xpdr-code` page
+  fills and confirms them. On the Phenom PFD, `CDI` OCRs as `LAD` at 31% with
+  no page to correct it (it is not in the vocabulary, so it is published raw).
+  ALERTS (Phenom) and WARNING (SR22) in cell 12 come and go with the alerts,
+  so a shipped page must leave cell 12 out of both `match` and `labels`.
+* **The GUI on Windows**: `pythonw.exe` exists in uv's venv; Stop closed the
+  pipe and the log ended `stopped: publisher, OCR and capture closed`, exit
+  0; killing the GUI ended the daemon within a second; `gui --tray` started
+  hidden and monitoring; a second launch said `already open` and raised the
+  first window, a second `--tray` launch exited quietly; close-to-tray hid
+  the window, kept monitoring and showed the balloon.
+* **`install.ps1` over a running copy**, under Windows PowerShell 5.1: it
+  found the GUI's two `pythonw.exe` processes; N left everything as it was;
+  S stopped them, kept `profiles/`, reinstalled and migrated config.toml.
+
+Still not seen: the tray icon's colours, tooltip and right-click menu (a
+full-screen X-Plane covers the taskbar), and the Start-with-Windows entry
+running at a real login.
+
+Run from inside the Claude desktop app, `install.ps1` deleted the *real*
+`%APPDATA%\GlassLinkXP` but wrote the new copy into that app's private
+package copy of `%APPDATA%` (MSIX virtualisation): an installer started from
+any packaged app behaves this way. Install from a normal PowerShell window.
+
 ## Not verified here
 
 This project is developed in a Linux container with no Windows and no
 X-Plane. The following code paths are written from the documented APIs but
-have **never been executed**:
+had **never been executed** when written; see *Verified on Windows against a
+live X-Plane* above for the ones since run:
 
 * **The NAV/COM tuning box against anything X-Plane drew.** The cyan
   window (`radio_hue_*`, `radio_saturation_min`, `radio_value_min`) and the

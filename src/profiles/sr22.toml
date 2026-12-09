@@ -1,0 +1,62 @@
+# Aircraft profile for the TorqueSim Cirrus SR22 (Cirrus Perspective G1000),
+# shipped with GlassLinkXP. Every page below was read off a live display of
+# that aircraft in X-Plane 12.4 and checked against the picture.
+#
+# A running daemon re-reads this folder within a few seconds of a file in it
+# changing, and reads it whenever it starts: saving is all it takes. An update
+# keeps your own copy of this file if you have edited it.
+
+[aircraft]
+name = "Cirrus SR22 (TorqueSim)"
+# The type code X-Plane reports (sim/aircraft/view/acf_ICAO): exact, any of
+# the list, ignoring case. Every variant of a type shares it.
+icao = ["SR22"]
+# Part of the .acf file name, ignoring case. An acf match beats an icao
+# match, so this is what tells two variants of one type apart.
+acf = ["SR22.acf"]
+# false: only the pages below are used for this aircraft, so nothing is
+# "corrected" to a page from another aircraft. The transponder keypad from
+# the default screens.toml is repeated below for that reason.
+include_default_screens = false
+
+# No [radios] here: where the NAV and COM boxes fall depends on your pop-out,
+# so draw them on the NAV/COM tab, saving into this profile. (On this
+# aircraft COM is on the PFD and NAV on the MFD.)
+
+# -- PFD -------------------------------------------------------------------
+#
+# Cell 12 is left out of every PFD page: it reads WARNING only while a
+# warning is active, and a page's labels would otherwise fill a blank
+# cell 12 with it.
+
+[[screen]]
+name = "pfd-main"
+display = "pfd"
+# Cell 6 reads CDI at about 50%, so it is corrected by the page rather than
+# used to find it.
+match = { 2 = "INSET", 4 = "PFD", 7 = "DME", 8 = "XPDR", 9 = "IDENT", 10 = "TMR/REF", 11 = "NRST" }
+labels = { 2 = "INSET", 4 = "PFD", 6 = "CDI", 7 = "DME", 8 = "XPDR", 9 = "IDENT", 10 = "TMR/REF", 11 = "NRST" }
+
+# XPDR: the transponder mode keys.
+[[screen]]
+name = "xpdr"
+display = "pfd"
+match = { 3 = "STBY", 4 = "ON", 5 = "ALT", 6 = "GND", 7 = "VFR", 8 = "CODE", 9 = "IDENT", 11 = "BACK" }
+labels = { 3 = "STBY", 4 = "ON", 5 = "ALT", 6 = "GND", 7 = "VFR", 8 = "CODE", 9 = "IDENT", 11 = "BACK" }
+
+# XPDR > CODE: the keypad, as in the default screens.toml. Recognising a
+# ten-pixel "0" is hard -- on this display it reads as nothing at all -- but
+# IDENT / BKSP / BACK in cells 9-11 only ever appear together here.
+[[screen]]
+name = "xpdr-code"
+display = "pfd"
+match = { 9 = "IDENT", 10 = "BKSP", 11 = "BACK" }
+labels = { 1 = "0", 2 = "1", 3 = "2", 4 = "3", 5 = "4", 6 = "5", 7 = "6", 8 = "7" }
+
+# -- MFD -------------------------------------------------------------------
+
+[[screen]]
+name = "mfd-engine"
+display = "mfd"
+match = { 1 = "ENGINE", 2 = "ANTI-ICE", 6 = "ASSIST", 11 = "FUEL" }
+labels = { 1 = "ENGINE", 2 = "ANTI-ICE", 6 = "ASSIST", 11 = "FUEL" }

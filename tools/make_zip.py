@@ -68,11 +68,15 @@ EXCLUDED_FILES = frozenset({
 
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".bak")
 
-#: The aircraft profiles folder ships with exactly these files in it. Any other
-#: profile in a developer's src/profiles/ is a profile for *their* aircraft,
-#: and a zip that carried it would apply their pages to a stranger's aircraft.
+#: The aircraft profiles folder ships with exactly these files in it: the
+#: commented example, and profiles whose pages were recorded off a live
+#: display of that aircraft and checked there. Any other profile in a
+#: developer's src/profiles/ is a profile for *their* aircraft, and a zip that
+#: carried it would apply their pages to a stranger's aircraft. A shipped
+#: profile carries pages only, never [radios]: a rectangle is a guess about
+#: somebody else's pop-out.
 PROFILES_DIR = "profiles"
-SHIPPED_PROFILES = frozenset({"example.toml"})
+SHIPPED_PROFILES = frozenset({"example.toml", "sr22.toml"})
 
 #: A release number, PEP 440's common shapes only: 1.2.3, 1.2.3rc1,
 #: 1.2.3.post1, 1.2.3.dev1. Deliberately narrow -- a tag that is not one of

@@ -221,6 +221,13 @@ On the **Aircraft** tab, with the aircraft loaded in X-Plane:
    and the Run tab, then say `E55P (Phenom300.acf): profile 'phenom300'`.
 
 **Draw its NAV/COM boxes** opens the NAV/COM tab saving into that profile.
+
+A profile for the **TorqueSim Cirrus SR22** ships ready-made
+(`profiles\sr22.toml`): its PFD, transponder, transponder-keypad and MFD
+engine pages, recorded on a live display. It has no NAV/COM boxes -- where
+they fall depends on your pop-out -- so draw those into it. An update keeps
+your own copy of it if you have edited it.
+
 By hand instead: copy `profiles\example.toml` and follow its comments;
 `.\glasslinkxp.cmd profiles --live` prints what X-Plane calls the aircraft.
 
