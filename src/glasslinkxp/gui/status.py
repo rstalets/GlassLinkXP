@@ -4,8 +4,8 @@ The daemon reports its state in log lines -- waiting for X-Plane, a window
 captured or lost, a display starved of frames, which aircraft profile is in
 use, which NAV/COM row is selected -- and ``logparse`` reads each of them
 back. This is where those readings are *kept*: one object, fed every line
-the daemon writes, that the Run tab, the Aircraft tab, the NAV/COM tab and
-the tray icon all describe the daemon from. So they cannot disagree, and
+the daemon writes, that the Monitor, Setup, Aircraft and NAV/COM pages,
+the header and the tray icon all describe the daemon from. So they cannot disagree, and
 none of them parses anything itself.
 
 No Tk in here: every rule about what to show is tested without a display
@@ -20,8 +20,8 @@ Two rules worth knowing:
 * **Waiting for X-Plane hides the rest.** While the sim is not there the last
   aircraft and radio rows are history, not state, so the short summaries the
   tray uses leave them out rather than show them as if current, the radio
-  rows are forgotten, and the Run tab's NAV/COM text and label board go
-  blank (:attr:`DaemonStatus.waiting_for_xplane`).
+  rows and the last labels are forgotten, and the Monitor tab's NAV/COM
+  text and label board go blank (:attr:`DaemonStatus.waiting_for_xplane`).
 """
 
 from __future__ import annotations
@@ -55,6 +55,9 @@ class DaemonStatus:
     #: box -> the last answer logged for it. A box with no entry has never
     #: had an answer: not configured, or not read yet.
     radios: dict[str, RadioLine] = field(default_factory=dict)
+    #: display -> the labels last read off it. What the Setup page judges the
+    #: strip position by.
+    rows: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -72,20 +75,24 @@ class DaemonStatus:
         self.starved = set()
         self.profile = None
         self.radios = {}
+        self.rows = {}
 
     # -- feeding -----------------------------------------------------------------
 
-    def saw_frames(self, display: str) -> bool:
-        """A label row arrived for ``display``: it is delivering frames."""
+    def saw_frames(self, display: str, labels: tuple[str, ...] = ()) -> bool:
+        """A label row arrived for ``display``: it is delivering frames, and
+        these are its labels. True if anything shown changed."""
+        changed = self.rows.get(display) != labels
+        self.rows[display] = labels
         if display in self.starved:
             self.starved.discard(display)
             return True
-        return False
+        return changed
 
     def feed(self, line: str) -> bool:
         """Take one line of the daemon's output. True if anything shown changed.
 
-        A label row is not handled here -- the Run tab parses those for its
+        A label row is not handled here -- the Monitor tab parses those for its
         board and tells this about them through :meth:`saw_frames`, so a row
         is not parsed twice on every frame.
         """
@@ -126,11 +133,12 @@ class DaemonStatus:
                 # Every window went with the sim; what the displays were doing
                 # before is not what they are doing now -- nor which row the
                 # radios were on, which was read off those windows. Seen live:
-                # the Run tab still said "COM 1 (pfd), NAV 1 (mfd)" with
+                # the Monitor tab still said "COM 1 (pfd), NAV 1 (mfd)" with
                 # X-Plane quit. The daemon logs each box afresh on re-attach.
                 self.windows = {}
                 self.starved = set()
                 self.radios = {}
+                self.rows = {}
         else:
             self.windows[state.display] = state.state
             if state.state == logparse.CAPTURING:
@@ -160,7 +168,7 @@ class DaemonStatus:
         return RUNNING
 
     def state_line(self) -> str:
-        """The Run tab's one-line state, which is also the tray's first word."""
+        """The Monitor tab's one-line state, which is also the tray's first word."""
         if not self.running:
             return "Stopped"
         if self.waiting_for_xplane:
@@ -218,7 +226,7 @@ class DaemonStatus:
         return " ".join(parts)
 
     def radio_text(self) -> str:
-        """Each box's row and the display it was read from, for the Run tab."""
+        """Each box's row and the display it was read from, for the Monitor tab."""
         if not self.running or self.waiting_for_xplane:
             return "-"
         parts = []

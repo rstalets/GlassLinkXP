@@ -1,4 +1,4 @@
-"""The Run tab's board reads the daemon's own log lines.
+"""The Monitor tab's board reads the daemon's own log lines.
 
 That coupling is only safe while the two agree, so the round trip is tested
 against ``main._format_row`` itself rather than against a copied sample: change

@@ -163,7 +163,7 @@ WINDOW_MANAGEMENT = Group(
 GEOMETRY = Group(
     "geometry", "Softkey strip position",
     "Where the strip sits inside the window, as fractions of the window (0-1) so it "
-    "survives a resize. Set these from the Calibrate tab rather than by hand: the "
+    "survives a resize. Set these on the Strip position page rather than by hand: the "
     "overlay picture shows you immediately whether each box sits around exactly one label.",
     (
         Setting("x", "float", "Left edge", "Fraction across the window where the strip starts."),

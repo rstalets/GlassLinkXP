@@ -19,9 +19,20 @@ acf = ["SR22.acf"]
 # the default screens.toml is repeated below for that reason.
 include_default_screens = false
 
-# No [radios] here: where the NAV and COM boxes fall depends on your pop-out,
-# so draw them on the NAV/COM tab, saving into this profile. (On this
-# aircraft COM is on the PFD and NAV on the MFD.)
+# The NAV and COM tuning boxes. On this aircraft COM is on the PFD and NAV on
+# the MFD. Each rectangle covers only the STANDBY column (COM 120.950 /
+# 128.050, NAV 111.50 / 111.45), with the midline between the two rows.
+# Measured on live 1280x960 pop-outs (the window_management size): COM is
+# 73x62 px at (998, 75), NAV 54x59 px at (217, 83). On those captures the
+# selected row read 0.236 (COM) and 0.234 (NAV) cyan against 0.000 on the
+# other. If your pop-outs are another size or shape, redraw them on the
+# NAV/COM boxes page, saving into this profile.
+
+[radios.pfd]
+com = { x = 0.77965, y = 0.078226, w = 0.056804, h = 0.064645 }
+
+[radios.mfd]
+nav = { x = 0.169827, y = 0.085938, w = 0.04233, h = 0.060937 }
 
 # -- PFD -------------------------------------------------------------------
 #

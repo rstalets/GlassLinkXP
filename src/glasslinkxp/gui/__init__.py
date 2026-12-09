@@ -48,7 +48,6 @@ def launch(config_path: str | Path | None = None, tray: bool = False) -> int:
     """
     try:
         import tkinter as tk
-        from tkinter import ttk
     except ImportError:
         print(TK_MISSING.format(executable=sys.executable or "unknown"), file=sys.stderr)
         return 2
@@ -94,7 +93,6 @@ def launch(config_path: str | Path | None = None, tray: bool = False) -> int:
         root = tk.Tk()
         if tray:
             root.withdraw()  # before anything is drawn, so nothing flashes up
-        _use_native_theme(ttk.Style(root))
         app = build(root, config_path, tray_backend=backend, background=tray)
         guard.serve(app.post_action)
         root.mainloop()
@@ -119,21 +117,3 @@ def _tell(tk, message: str) -> None:
         root.destroy()
     except Exception:  # noqa: BLE001 - nothing more can be done to be heard
         pass
-
-
-def _use_native_theme(style) -> None:
-    """Prefer the platform's own ttk theme over Tk's 1990s default.
-
-    'vista' on Windows and 'aqua' on macOS are what every other application
-    there looks like; 'clam' is the least dated of the ones that exist
-    everywhere else. Failing to set a theme is not worth an error -- it only
-    means the window looks plain.
-    """
-    available = set(style.theme_names())
-    for name in ("vista", "aqua", "clam", "default"):
-        if name in available:
-            try:
-                style.theme_use(name)
-            except Exception:  # noqa: BLE001 - cosmetic only
-                continue
-            return

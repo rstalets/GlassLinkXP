@@ -22,7 +22,7 @@ flowchart LR
     end
 
     TABS --> ARGV["commands.build_argv()<br/>-c config.toml -v run --publisher console"]
-    ARGV --> DAEMON["child: main.py run<br/>long lived, Start / Stop"]
+    ARGV --> DAEMON["child: main.py run<br/>long lived, runs while<br/>the window is open"]
     ARGV --> ONESHOT["child: calibrate, dump-cells,<br/>dump-colors, bench, tune, ..."]
     DAEMON -->|"stdout + stderr,<br/>line by line"| OUT
     GUI -.->|"stdin: a pipe held open,<br/>closed = stop"| DAEMON
@@ -48,8 +48,9 @@ which Tk owns. Running the daemon in-process was never an option.
 
 ## Two children, never one
 
-The daemon is long lived and the user starts and stops it deliberately;
-everything else is a one-shot that finishes on its own. They get separate
+The daemon is long lived and runs for as long as the window is open (see
+*The daemon runs whenever the window does*); everything else is a one-shot
+that finishes on its own. They get separate
 process slots so that pressing **Take a picture** cannot silently kill a
 running daemon.
 
@@ -58,8 +59,8 @@ and it reschedules itself in a `finally`. That is not tidiness. Tkinter
 *catches* an exception raised inside an `after` callback -- it reports it and
 returns -- so a reschedule written as the last statement is skipped by any
 failure above it, and the polling stops for good while the window carries on
-looking healthy: no more log lines, no board, no `Finished` event to put the
-Start button back. One bad line of output reaching one tab's handler is
+looking healthy: no more log lines, no board, no `Finished` event to start a
+restart. One bad line of output reaching one tab's handler is
 enough, and under `pythonw.exe` the traceback goes to a stderr nobody can
 see. So the loop survives a handler that raises, and says so in the status
 bar with a count and the traceback kept on the app (`poll_failures`,
@@ -80,7 +81,7 @@ keep polling a window that is gone.)
 
 ## Stopping the daemon
 
-Stop, Quit and the tray's Stop all end in `CommandRunner.stop()`, and for the
+A restart, Quit and the tray's Stop all end in `CommandRunner.stop()`, and for the
 daemon that is a sequence, each step given four seconds to work before the
 next:
 
@@ -129,15 +130,16 @@ Two rules keep it from going wrong the other way:
 
 The window can step out of the way and leave the daemon running: an icon in
 the notification area (the "tray", by the clock) stands in for it, and Windows
-can start the whole thing at login. Three choices, all on the Run tab under
-*In the background*, plus one flag:
+can start the whole thing at login. Two choices, both under Settings ›
+General › *In the background*, plus one flag:
 
 | Choice | Stored in | What it does |
 | --- | --- | --- |
 | Close to the tray | `gui.json` (`close_to_tray`) | The close button hides the window instead of quitting. Quit moves to the icon's menu. |
-| Start monitoring when opened | `gui.json` (`start_monitoring_on_open`) | Presses Start for you once the window is up. |
-| Start with Windows, in the tray, monitoring | the registry, read back every time | A per-user `HKCU\...\Run` value named `GlassLinkXP`. |
-| `gui --tray` | the command line | Open hidden in the tray and start monitoring. What the login entry runs. |
+| Start with Windows, in the tray | the registry, read back every time | A per-user `HKCU\...\Run` value named `GlassLinkXP`. |
+| `gui --tray` | the command line | Open hidden in the tray. What the login entry runs. |
+
+There is no "start monitoring when opened": the window always does.
 
 All of it is the window's business, not the daemon's, so none of it is in
 `config.toml` -- the same reasoning as the rest of `gui.json`: that file is
@@ -160,12 +162,12 @@ flowchart TB
     POLL["app._poll, 20 Hz,<br/>on the Tk thread"] -->|drain| Q
     POLL --> H{"action"}
     H -->|show| SHOW["deiconify, lift"]
-    H -->|start| START["the Run tab's own start()<br/>same argv as the button"]
-    H -->|stop| STOP["app.stop_daemon()<br/>same as the Stop button"]
+    H -->|start| START["the Monitor tab's own start()<br/>same argv as opening the window"]
+    H -->|stop| STOP["app.stop_daemon()"]
     H -->|quit| QUIT["stop the daemon, save<br/>gui.json, remove the icon"]
-    RUN["Run tab feeds every daemon line<br/>to app.daemon_status"] --> STATUS["status.DaemonStatus<br/>state line, aircraft, NAV/COM rows"]
+    RUN["Monitor tab feeds every daemon line<br/>to app.daemon_status"] --> STATUS["status.DaemonStatus<br/>state line, aircraft, NAV/COM rows,<br/>last labels"]
     STATUS -->|monitoring_changed| ICON["icon colour,<br/>tooltip, menu"]
-    STATUS -->|notify_daemon_status| TABS2["Aircraft and<br/>NAV/COM tabs"]
+    STATUS -->|notify_daemon_status| TABS2["header pills, Setup,<br/>Aircraft and NAV/COM tabs"]
 ```
 
 Four things hold it together, and each is the answer to a way it could go
@@ -178,16 +180,15 @@ wrong:
   puts an action's name on `app.actions` -- and the poll loop that already
   drains the children's output drains that too. The rule is structural rather
   than remembered: the callbacks are given `queue.Queue.put` and nothing else.
-* **The tray presses the Run tab's buttons; it has none of its own.** Start
-  on the menu calls `RunTab.start`, the method the button calls, so the argv
-  is the same to the character (`test_gui_background.py` compares them), and
-  the icon's tooltip starts with the Run tab's state line (see *What the
-  daemon says about itself* below for the rest of it). The icon cannot describe the
-  daemon differently from the tab, or start it differently from the button.
-  That is also why the Run tab's rate and *Stage timings* are now remembered
-  (with the publisher, which already was): a daemon started at login must use
-  what the tab shows. *Single pass* deliberately is not -- remembered, it would
-  make every background start read one frame and stop.
+* **The tray starts the daemon the way the window does.** Start on the menu
+  calls `RunTab.start`, the method opening the window and a restart call, so
+  the argv is the same to the character (`test_gui_background.py` compares
+  them), and the icon's tooltip starts with the Monitor tab's state line (see
+  *What the daemon says about itself* below for the rest of it). The icon
+  cannot describe the daemon differently from the tab, or start it
+  differently from the window. Stop on the menu is the one way to pause
+  monitoring without quitting, and the Monitor tab shows a Start button for
+  exactly as long as that lasts.
 * **Never hide into nothing.** Closing hides only when the preference is on
   *and* the icon has reported itself up; otherwise the close button quits,
   exactly as before. A background launch withdraws the window first and then
@@ -206,14 +207,13 @@ wrong:
   the icon marked visible anyway, so "the icon is up" cannot be trusted there.
   The import is guarded beyond `ImportError` for the same reason -- with no
   `DISPLAY`, `import pystray` raises `Xlib.error.DisplayNameError`. Elsewhere
-  the checkbox is greyed out and closing always quits.
+  the switch is greyed out and closing always quits.
 
-A background launch that cannot sensibly run hidden says so instead: with
-nothing configured yet it opens the window on the setup wizard; with a config
-file that cannot be read it opens the window on the error rather than starting
-a daemon over the defaults standing in for the file; and a Start that fails
-validation brings the window back before showing its dialog. Each of those
-decisions is `tray.launch_plan`, tested without a display.
+A background launch that cannot sensibly run hidden says so instead: with a
+config file that cannot be read it opens the window on the error rather than
+starting a daemon over the defaults standing in for the file, and a start that
+fails validation brings the window back before showing its dialog. Each of
+those decisions is `tray.launch_plan`, tested without a display.
 
 When the daemon stops on its own while the window is hidden, the icon shows a
 notification saying so -- with the window gone it is the only place left to
@@ -221,8 +221,8 @@ say it.
 
 "Saved frames, not X-Plane" on the icon is what the running daemon was
 started with (`app.daemon_offline`, recorded by `start_daemon`), not what the
-*Frame source* field says now: the field can be edited while the daemon runs,
-and the icon describes the daemon. The menu is rebuilt only when its entries
+*Read saved frames* field says now: the field can be edited while the daemon
+runs, and the icon describes the daemon. The menu is rebuilt only when its entries
 change, not for every tooltip or colour change: it is set from the Tk thread
 while pystray's own thread may be updating it after a click.
 
@@ -250,7 +250,7 @@ Every argument is quoted by the Microsoft C runtime's rules
 implementation of the same rules and feeds what follows the module through
 `glasslinkxp.gui.__main__.build_parser()` -- the coupling table below has the
 row. Read back, an entry for another install folder or another config file is
-*stale*: the box stays ticked (the user did turn it on), the line says what it
+*stale*: the switch stays on (the user did turn it on), the line says what it
 runs, and **Point it at this install** rewrites it. Comparisons ignore case
 and slash direction, as Windows paths do.
 
@@ -294,37 +294,40 @@ The daemon reports its state in log lines -- waiting for X-Plane, a window
 captured or lost, a display starved of frames, the aircraft profile it
 selected, the NAV/COM row it read -- each built from a format constant in the
 module that logs it, and each read back by a parser in `gui/logparse.py`
-whose test runs the real producer. Several places want to show them: the Run
-tab's state line and its *Aircraft* / *NAV/COM* row, the Aircraft tab's
-*In use now*, the NAV/COM tab's "the running daemon reads", and the tray
-icon's colour and tooltip.
+whose test runs the real producer. Several places want to show them: the
+Monitor tab's state card and its *Aircraft* / *Radios being tuned* card, the
+header's two pills, the Setup checks, the Aircraft tab's *In use now*, the
+NAV/COM tab's "the running daemon reads", and the tray icon's colour and
+tooltip.
 
 So there is one place they are kept: `status.DaemonStatus`, on the app as
-`app.daemon_status`. The Run tab owns the daemon's output, exactly as it owns
-the board rows, so it is the only thing that feeds it -- every line goes to
-`DaemonStatus.feed` (a label row only says "frames are arriving", through
-`saw_frames`, so it is not parsed twice per frame) -- and when something
+`app.daemon_status`. The Monitor tab owns the daemon's output, exactly as it
+owns the board rows, so it is the only thing that feeds it -- every line goes
+to `DaemonStatus.feed` (a label row goes through `saw_frames` instead, which
+notes that frames are arriving and keeps the labels for Setup's strip check,
+so it is not parsed twice per frame) -- and when something
 changed it repaints itself, updates the icon, and calls
 `app.notify_daemon_status()` for every tab listening. None of them parses the
 log a second time, so none of them can disagree with another.
 
 | What it says | From | State line | Icon |
 | --- | --- | --- | --- |
-| stopped | the Run tab, not the daemon | Stopped | grey |
+| stopped | the Monitor tab, not the daemon | Stopped | grey |
 | `waiting for X-Plane` | `monitor.WAITING_FOR_XPLANE` | Waiting for X-Plane | blue |
 | a window lost or not found | `monitor.WINDOW_LOST` / `WINDOW_MISSING` | Waiting for the mfd window | amber |
 | `no frames from mfd after ...` | `main.cmd_run` | No frames from mfd | amber |
 | `X-Plane found`, then `pfd capturing` | `monitor` | X-Plane found, then Running | green |
-| `aircraft E55P (Phenom300.acf): profile 'phenom300'` | `aircraft.AIRCRAFT_*` | -- (the *Aircraft* row) | in the tooltip |
-| `radio com: 1 (pfd)` | `radios.RADIO_SELECTED` / `RADIO_UNKNOWN` | -- (the *NAV/COM* row) | in the tooltip |
+| `aircraft E55P (Phenom300.acf): profile 'phenom300'` | `aircraft.AIRCRAFT_*` | -- (the *Aircraft* card, and the header pill) | in the tooltip |
+| `radio com: 1 (pfd)` | `radios.RADIO_SELECTED` / `RADIO_UNKNOWN` | -- (the *Radios being tuned* card) | in the tooltip |
+| `[pfd] 1:INSET \| ...` | `main._format_row` | -- (the board, and Setup's *Softkey strip*) | -- |
 
 Two rules:
 
-* **Nothing outlives the run that said it.** Start and Stop both forget
-  everything. A stopped daemon has not "selected profile sr22", and a label
-  still saying so would describe a process that no longer exists. Lines
-  drained after the Run tab has seen the daemon stop are shown in the log but
-  not believed.
+* **Nothing outlives the run that said it.** Starting and stopping both
+  forget everything. A stopped daemon has not "selected profile sr22", and a
+  label still saying so would describe a process that no longer exists. Lines
+  drained after the Monitor tab has seen the daemon stop are shown in the log
+  but not believed.
 * **Waiting for X-Plane hides the rest from the tooltip.** The last aircraft
   and rows are history while the sim is away, so the short forms the icon
   uses leave them out: `GlassLinkXP: Waiting for X-Plane`, not a stale
@@ -337,95 +340,118 @@ passes to ctypes as is (a longer string raises inside pystray's own thread).
 `tray.tooltip` keeps it within 127 by dropping the rows, then the aircraft,
 before it ever cuts a word; `test_gui_tray.py` holds that.
 
-## The setup wizard is a bar, not a tab
+## The daemon runs whenever the window does
 
-Setup is seven steps done in six different tabs, and the first version of it
-was a list of them on the **Start here** tab with a "go there" button each.
-That is not a walkthrough. It can send somebody off to do a step and then has
-nothing further to say: they finish, and finding out what came next meant
-navigating back to a tab they had left and remembering which of the steps
-they had already done.
+There is no Start button. The window starts the daemon as it opens, and the
+daemon does the waiting itself: for X-Plane, for each pop-out, and again after
+the sim quits (`monitor.py`). Publishing while X-Plane is running is the whole
+point of the program, so a button between the two was only ever a step to
+forget -- and a stopped daemon cannot tell Setup anything.
 
-So the walkthrough is a band across the top of the window instead, above the
-notebook, and it stays there while the user works in whichever tab the step
-needs. Pressing **Next** opens the next step's tab for them.
+What that takes from the window:
+
+* **A change restarts it.** The daemon reads `config.toml`, `labels.txt` and
+  its own flags once, at start. So `app.notify_config_changed` -- which every
+  save goes through -- calls `restart_daemon`, as do the vocabulary's Save,
+  the *Publish labels to X-Plane* and *Debug output* switches, and a new
+  *Read saved frames* source. A restart is a stop and then a start *after*
+  the `Finished` event (`app.daemon_finished`), never at once: the old process
+  holds the pop-outs' capture sessions and the X-Plane connection until its
+  `finally` has run. Aircraft profiles need no restart; the daemon re-reads
+  them on its own.
+* **Not publishing is a setting, not a state.** *Publish labels to X-Plane*,
+  off, runs the daemon with `--publisher console`: it reads and shows the
+  labels and sends nothing. It is remembered in `gui.json` (`publish`).
+* **A first run makes `config.toml` without asking.** The built-in strip
+  position and window titles were measured at the default pop-out size (see
+  *Managing the pop-out windows* in PIPELINE.md), so a first run has nothing to set
+  before it can read; what it needs is a file for the tabs to save into. It is
+  written from `config.example.toml` into the install folder, and the window
+  opens on Setup.
+* **Tests do not start a real daemon.** `build(..., monitor=False)` opens the
+  window without the start; every test fixture passes it unless the test is
+  watching for starts through a patched runner.
+
+## The frame: a menu, not a tab strip
+
+Twelve tabs do not fit across the window, and most people need two of them.
+So the tabs are grouped into six sections in a menu down the left
+(`tabs.SECTIONS`, drawn by `widgets.NavMenu`), which the ☰ button folds to its
+icons. A section with more than one tab shows a row of toggle buttons beside
+its title to move between them (`widgets.PageBook`). The header carries the
+aircraft the daemon reported and what the daemon is doing, as two pills.
+
+Each tab class names its section (`Tab.section`), and `TAB_CLASSES` is the
+order they are added in. Tabs are still addressed by class name through
+`tabs.tab_index` / `tab_widget`, so moving a tab between sections cannot leave
+a button pointing at the wrong one.
+
+The look is Sun Valley's dark theme (`sv-ttk`, applied in `theme.apply`) with
+the palette and named fonts in `gui/theme.py`. Plain Tk widgets -- the label
+board, the menu, the output panes -- take their colours from the same module.
+If the theme cannot load, the window opens in the platform theme and logs why.
+
+## Setup is a set of live checks
+
+Setup used to be a bar of seven steps walked through with Next, with a check
+behind some of them asking whether the *configuration* looked finished. Once
+the defaults were measured rather than guessed, most people had nothing to do
+in it but press Next. So the Setup page now asks the running daemon whether
+each link in the chain works:
 
 ```mermaid
 flowchart LR
-    LAUNCH["gui opens"] --> Q{"config.toml<br/>found?"}
-    Q -->|no| W["wizard bar up,<br/>step 1"]
-    Q -->|"yes, but setup was<br/>closed part way"| R["wizard bar up,<br/>at the stored step"]
-    Q -->|yes| T["the remembered tab"]
-    W --> STEP
-    R --> STEP
-    STEP["show step:<br/>select its tab"] -->|Next| CHECK{"does it<br/>look done?"}
-    STEP -->|"Next, on a step<br/>with no check (optional,<br/>or judged by eye)"| STEP
-    CHECK -->|yes| STEP
-    CHECK -->|no| ASK["ask, do not refuse"]
-    ASK -->|"go on anyway"| STEP
-    ASK -->|cancel| STEP
-    STEP -->|"Finish / Close setup"| HIDE["bar down,<br/>step remembered"]
+    LOG["the daemon's log lines"] --> RUN["Monitor tab"]
+    RUN --> STATUS["status.DaemonStatus"]
+    STATUS --> FACTS["wizard.Facts"]
+    VOCAB["labels.txt"] --> FACTS
+    FACTS --> CHECKS["wizard.checks()"]
+    CHECKS --> X["X-Plane:<br/>connected / waiting"]
+    CHECKS --> W["Pop-out windows:<br/>capturing / not found → Change"]
+    CHECKS --> S["Softkey strip:<br/>labels read / none / unknown → Adjust"]
+    CHECKS --> D["Stream Deck buttons:<br/>the addresses to paste"]
 ```
 
-Three things make it a wizard rather than a nag:
+The strip check is judged against the label vocabulary, and on purpose not
+against a threshold: a strip on the bezel reads every cell blank, and one in
+the wrong place reads strings that are not labels. Both are visible without
+choosing a number. A blank cell on its own is a correct reading of a blank
+softkey, so the problem state is *every* cell blank, or any label
+`labels.txt` does not know -- which it names.
 
-* **It creates `config.toml`.** Pressing Next on step one writes one, seeded
-  from `config.example.toml`. Every tab that saves a setting degrades to
-  "this is only set for now" with no file open, so a walkthrough that did not
-  make one would spend five steps quietly discarding the user's work.
-* **It survives being closed.** The step is kept in the preferences, so
-  closing the window half way through setup is not the same as abandoning it;
-  the bar comes back where it was, and the Start here tab's button says which
-  step it would resume at.
-* **The checks ask, they never block.** Two of the steps are somebody
-  looking at a picture and deciding it is right, which nothing here can see,
-  and the two checks that do exist (a window chosen per display; a strip
-  position moved off the built-in default) can be fooled by a hand-edited
-  config. A check that cannot tell a finished step from an unusual one, but
-  refuses anyway, only teaches people to click past it -- the same reasoning
-  as the calibration editor's clipping warning.
+The Stream Deck check cannot see the Stream Deck. It lists the addresses with
+a Copy button each: the softkeys (`:s16`, because they are Data datarefs read
+as strings), their colour, and which COM and NAV radio the knobs tune (Int
+datarefs, so no suffix, reading 1, 2 or 0 for "cannot tell").
 
-One step is optional, and says so in its title: **marking the NAV and COM
-boxes**, after the Cells step. It has no check at all. "Not drawn" is a
-finished answer for anybody who does not want the radio datarefs, so a
-question there could only ever be a nag. It comes after Cells rather than
-straight after the strip because the Cells step's instruction sends people
-Back to fix the strip. Aircraft profiles have no step: they are needed only
-once a second aircraft's pages disagree with the first's, which is not a
-first-run problem, and the README says where to find them.
-
-The steps live in `gui/wizard.py` with no Tk in it, so the list, its order and
-the checks are testable without a display (`tests/test_gui_wizard.py`); the
-band itself is `widgets.WizardBar`, which is told what to draw and knows
-nothing else; `app.py` owns the one instance and drives it. Each step names
-its tab by class name through `tabs.tab_index`, so reordering the tab strip
-cannot leave a step pointing somewhere else.
+The rules are in `gui/wizard.py` with no Tk in it (`tests/test_gui_wizard.py`);
+the page is `tabs.SetupTab`, which only draws them. The two checks that have a
+page to fix them name it by class name in `wizard.FIX_TAB`.
 
 ## The tabs
 
-| Tab | Runs | For |
+| Section › tab | Runs | For |
 | --- | --- | --- |
-| Start here | `synth` | What this is, a button that starts or resumes setup, and a way to try the whole thing with no X-Plane. |
-| Run | `run` | Start/stop, the publisher, the rate, debug output, and a live board of the twelve softkeys per display. Under *In the background*: close to the tray, start monitoring when opened, and start with Windows -- see [Running in the background](#running-in-the-background). |
-| Find windows | `list-windows`, `manage-windows` | Pick the pop-out windows off a list; applying one writes `window_title` into the config. Only X-Plane's own windows are listed unless *Show every window* is ticked. *Set up pop-outs* opens, sizes and places the PFD and MFD, then lists again -- what you are here to do is pick a window, and the ones worth picking are the ones that now exist. Windows only. |
-| Calibrate | `calibrate` | Draw the strip on the captured frame with the mouse, judge it in a magnified close-up, and work through three steps. The MFD copies the PFD unless told otherwise. See below. |
-| NAV/COM | `calibrate`, `dump-radios` | Draw where the NAV and COM frequency boxes are, on the same picture, see which row `dump-radios` reads as selected, and save them to config.toml or to one aircraft's profile. See *The NAV/COM editor*. |
-| Cells | `dump-cells`, `tune` | Every cell as Tesseract receives it, next to the raw crop. Type what a cell should read, queue the page, repeat on other pages, then Run tuning searches sharpening/upscale/threshold settings that fix a queued cell without breaking another. See below. |
-| Colours | `dump-colors` | Each cell's ring BGR/HSV and how it classified, with the rows drawn in the colour they were called. |
-| Aircraft | `profiles`, `screen-template` | The aircraft profiles: which exist, which the running daemon chose, a new one for the loaded aircraft, each edited as text and checked with the daemon's parser, switched on and off, and a softkey page recorded straight into one. See *Aircraft profiles*. |
-| Vocabulary | -- | `labels.txt` in an editor. |
-| Settings | -- | Every setting in the config file, as a form, plus a raw TOML editor. `[radios]` -- the NAV/COM box rectangles -- is not in the form (`schema.NOT_IN_THE_FORM` says why; they are drawn on the NAV/COM tab) but is carried through a save untouched, and the Raw file tab edits it. |
-| Tools | `bench`, `synth` | Timings, and synthetic frames. |
+| Monitor | `run` | What the daemon is doing, the aircraft and radios it reported, a live board of the twelve softkeys per display, and the activity log. A Start button appears only while the daemon is not running. |
+| Aircraft › Profiles | `profiles`, `screen-template` | The aircraft profiles: which exist, which the running daemon chose, a new one for the loaded aircraft, each edited as text and checked with the daemon's parser, switched on and off, and a softkey page recorded straight into one. See *Aircraft profiles*. |
+| Aircraft › NAV/COM boxes | `calibrate`, `dump-radios` | Draw where the NAV and COM frequency boxes are, on the same picture, see which row `dump-radios` reads as selected, and save them to config.toml or to one aircraft's profile. See *The NAV/COM editor*. |
+| Setup › Checks | -- | The live checks above, and the Stream Deck addresses. |
+| Setup › Windows | `list-windows`, `manage-windows` | Pick the pop-out windows off a list; applying one writes `window_title` into the config. Only X-Plane's own windows are listed unless *Show every window* is ticked. *Set up pop-outs* opens, sizes and places the PFD and MFD, then lists again. Windows only. |
+| Strip position | `calibrate` | Draw the strip on the captured frame with the mouse, judge it in a magnified close-up, and work through three steps. Says whether what is saved is the built-in position or your own, and puts the built-in one back. The MFD copies the PFD unless told otherwise. See below. |
+| Diagnostics › Cells | `dump-cells`, `tune` | Every cell as Tesseract receives it, next to the raw crop. Type what a cell should read, queue the page, repeat on other pages, then Run tuning searches sharpening/upscale/threshold settings that fix a queued cell without breaking another. See below. |
+| Diagnostics › Colours | `dump-colors` | Each cell's ring BGR/HSV and how it classified, with the rows drawn in the colour they were called. |
+| Diagnostics › Tools | `bench`, `synth` | Timings, and synthetic frames. |
+| Settings › General | -- | Publishing on or off, the update rate (`app.loop_hz`), close to the tray, start with Windows, the configuration file, and for development a saved-frames source and debug output. See [Running in the background](#running-in-the-background). |
+| Settings › All settings | -- | Every setting in the config file, as a form, plus a raw TOML editor. `[radios]` -- the NAV/COM box rectangles -- is not in the form (`schema.NOT_IN_THE_FORM` says why; they are drawn on the NAV/COM tab) but is carried through a save untouched, and the Raw file tab edits it. |
+| Settings › Vocabulary | -- | `labels.txt` in an editor. |
 
 `PagesTab` (`screen-template`, records a softkey page into `screens.toml`) is
 still defined and tested but deliberately left out of `TAB_CLASSES` in
-`tabs.py`. Recording a page is now on the Aircraft tab instead, into a
-profile, because a page belongs to an aircraft: the case that made profiles
-necessary was a page recorded in one aircraft "correcting" another's. A page
-recorded into the shared default from a tab of its own would be exactly the
-page that does that, so that tab stays hidden. Eleven tabs fit across the
-window at its 940-pixel minimum (seen under Xvfb); a twelfth would be a reason
-to look again.
+`tabs.py`. Recording a page is on the Aircraft tab instead, into a profile,
+because a page belongs to an aircraft: the case that made profiles necessary
+was a page recorded in one aircraft "correcting" another's. A page recorded
+into the shared default from a tab of its own would be exactly the page that
+does that, so that tab stays hidden.
 
 ## The Cells tab: true resolution over density
 
@@ -545,11 +571,11 @@ several geometries.
 The PFD and MFD pop-outs are normally the same size and shape, so the strip
 position that works for one works for the other -- and calibrating a display
 well is enough work without doing it twice. So the displays after the first
-one default to copying it: their Calibrate screen shows no editor, just a
+one default to copying it: their Strip position screen shows no editor, just a
 panel saying whose numbers they are using and a tickbox to stop. Untick it and
 that display gets the full editor and its own entry in the config.
 
-With the box ticked, a save from the Calibrate tab writes the same geometry to
+With the box ticked, a save from the Strip position tab writes the same geometry to
 every display, whichever one is selected -- which is what makes the panel's
 copy button and the editor's Save the same action reached from two places.
 
@@ -566,7 +592,7 @@ because saving is what makes the geometries match or differ in the first place.
 
 One thing it does not police: the Settings tab still shows a geometry group
 per display and will happily let you edit a follower's numbers directly. The
-next save from the Calibrate tab will overwrite them.
+next save from the Strip position tab will overwrite them.
 
 ### The clipping warning
 
@@ -609,27 +635,24 @@ Two things in there are worth knowing about:
   move. That is correct behaviour for an editor, and it is why drawing is
   something you ask for rather than a gap you have to find.
 
-**Debug output** appears twice on purpose: once in the header, where it applies
-to whatever command any tab runs, and once on the Run tab beside Start, because
-that is where somebody chasing a bad label looks for it. Both are views of one
-Tk variable, so they cannot disagree. It becomes `-v` on the child's command
-line and is therefore fixed for the life of that child -- toggling it while the
-daemon is running says so in the status bar rather than appearing to do
-nothing.
+**Debug output** is a switch under Settings › General, and applies to
+whatever command any tab runs. It becomes `-v` on the child's command line and
+is therefore fixed for the life of that child -- so switching it restarts the
+daemon rather than appearing to do nothing.
 
-The settings that are remembered between sessions -- the frame source, debug
-output, the publisher, the Run tab's rate and stage timings, and the two
-background choices -- are Tk variables on the app rather than on the tab that
-shows them, because `app.save_prefs` is what writes the preferences file and a
-tab-local copy is a copy that can disagree. Anything a
+The settings that are remembered between sessions -- the saved-frames source,
+debug output, publishing, the folded menu and close to the tray -- are Tk
+variables on the app rather than on the tab that shows them, because
+`app.save_prefs` is what writes the preferences file and a tab-local copy is a
+copy that can disagree. Anything a
 command writes a *folder* of is declared once, as `output_option` on the
 `CommandSpec`, so the "Open folder" buttons and the child cannot end up
 looking in different places.
 
-The frame source at the top of the window is the shared `--image` argument. Set
-it to a PNG or a folder of PNGs and every tab reads from saved pictures instead
-of a live window, which is how the whole GUI can be used -- and is tested --
-with no Windows and no X-Plane.
+*Read saved frames* under Settings › General is the shared `--image`
+argument. Set it to a PNG or a folder of PNGs and every tab reads from saved
+pictures instead of a live window, which is how the whole GUI can be used --
+and is tested -- with no Windows and no X-Plane.
 
 ## The NAV/COM editor
 
@@ -637,7 +660,7 @@ Which row of the NAV and COM boxes is selected is read from one rectangle per
 box, over the standby column of both rows (`radios.py`; *NAV/COM* in
 [PIPELINE.md](PIPELINE.md)). Like the softkey strip, nobody can look at
 `x = 0.77` and say whether it is right, so the rectangle is drawn on a
-captured frame -- on a tab of its own rather than inside the Calibrate tab.
+captured frame -- on a tab of its own rather than inside the Strip position tab.
 
 **Why a sibling tab.** The strip editor is one rectangle per display with
 cells in it, a three-step walk, and a "the MFD copies the PFD" link. The
@@ -803,7 +826,7 @@ change to either fails the suite rather than the user's window:
 | what `calibrate`, `dump-colors` and `screen-template` print | `main.cmd_calibrate` / `cmd_dump_colors` / `cmd_screen_template` | `tests/test_gui_logparse.py` runs each command over the synthetic frames and parses exactly what it printed |
 | the waiting daemon's state lines (`waiting for X-Plane`, `pfd capturing`, ...) | the format constants in `monitor.py` | `tests/test_gui_logparse.py` runs a real `CaptureMonitor` through a whole session over a fake desktop, lays the records out with `main.LOG_FORMAT`, and parses each back; `tests/test_gui_status.py` feeds the same session to `DaemonStatus` and checks the state line and icon level at every step |
 | the daemon's aircraft-profile lines (`aircraft E55P (Phenom300.acf): profile 'phenom300'`, ...), and `profiles`' answer, which is the same sentence | the format constants in `aircraft.py` | `tests/test_gui_logparse.py` runs a real `ProfileTracker` through a series of aircraft and parses each line back; `tests/test_gui_aircraft.py` hands the Aircraft tab what the real `profiles --icao --acf` printed |
-| the daemon's radio lines (`radio com: 1 (pfd)`, and `-v`'s `pfd radio com: 1  cyan ...`) | the format constants in `radios.py` | `tests/test_gui_logparse.py` runs a real `RadioBoard` and a real `DisplayPipeline` over synthetic frames and parses each back; `test_gui_status.py` and `test_gui_background.py` take a real board's lines to the Run tab's row and the tooltip. `parse_radio_detail` is not read by any tab yet |
+| the daemon's radio lines (`radio com: 1 (pfd)`, and `-v`'s `pfd radio com: 1  cyan ...`) | the format constants in `radios.py` | `tests/test_gui_logparse.py` runs a real `RadioBoard` and a real `DisplayPipeline` over synthetic frames and parses each back; `test_gui_status.py` and `test_gui_background.py` take a real board's lines to the Monitor tab's card and the tooltip. `parse_radio_detail` is not read by any tab yet |
 | what `dump-radios` prints | `radios.DUMP_REGION` / `DUMP_ROW` / `DUMP_VERDICT`, printed by `main.cmd_dump_radios` | `tests/test_gui_logparse.py` runs the real command over a synthetic frame with two displays' boxes and parses what it printed; `tests/test_gui_nav_com.py` hands the NAV/COM tab what the real command printed for the argv the tab built |
 | the `--region` rectangles the NAV/COM tab passes to `dump-radios` (a coupling the other way: the GUI writes, the CLI reads) | `config.region_argument`, read by `config.parse_region_arguments` | `tests/test_main.py` builds the argv with `commands.build_argv` from `region_argument`s and runs the real command; `tests/test_gui_nav_com.py` reads the tab's own argv back through `parse_region_arguments` |
 | where a radio box and its two rows are | `radios.region_rect` / `radios.half_rects` | `tests/test_gui_geometry.py` compares `geometry.region_geometry` / `half_pixels` with them; `tests/test_gui_nav_com.py` reads the box and its midline back off the canvas |
@@ -813,7 +836,8 @@ change to either fails the suite rather than the user's window:
 | where the strip and its cells are | `strip.strip_rect` / `strip.cell_rects` | `tests/test_gui_geometry.py` compares the editor's pixels with theirs; `tests/test_gui_canvas.py` reads the drawn boxes back off the canvas |
 | whether a crop cuts a label | `strip.clipped_edges` | shared outright: the editor's amber boxes and `run -v`'s `CLIPPED?` are the same function |
 | the Windows login entry it writes | `glasslinkxp.gui.__main__.build_parser()` | `tests/test_gui_autostart.py` splits `autostart.build_command`'s line by the C runtime's rules and parses everything after `-m glasslinkxp.gui` with that parser |
-| what Start from the tray runs | `RunTab.start` | not parsed at all -- the tray calls the button's own method, and `tests/test_gui_background.py` checks the argv is identical either way |
+| what Start from the tray runs | `RunTab.start` | not parsed at all -- the tray calls the method opening the window calls, and `tests/test_gui_background.py` checks the argv is identical either way |
+| which page fixes a Setup check | `wizard.FIX_TAB`, by tab class name | `tests/test_gui_wizard.py` resolves each through `tabs.tab_index` |
 
 Every one of those parsers lives in `gui/logparse.py`, not in the tab that
 uses it, and every one is tested by *producing* its input -- formatting a real
@@ -845,9 +869,13 @@ disagreeing with the daemon. What the board shows is what the daemon said.
 glasslinkxp/gui/
   __init__.py   launch(); the message when Tk is missing
   __main__.py   python -m glasslinkxp.gui
-  app.py        the window: shared state, the two child processes, the tab strip
-  tabs.py       one class per tab
-  widgets.py    output pane, image view, the softkey board, form helpers
+  app.py        the window: shared state, the two child processes, the header,
+                starting and restarting the daemon
+  tabs.py       one class per tab, and the menu's sections
+  widgets.py    output pane, image view, the softkey board, form helpers, the
+                menu (NavMenu), the pages (PageBook) and the header's pills
+  theme.py      the dark theme: sv-ttk, the palette and the named fonts
+  wizard.py     the Setup page's checks (no Tk)
   commands.py   every subcommand the GUI can run, as data, and argv building
   geometry.py   fractions ↔ frame pixels ↔ canvas pixels, and the clamping; a
                 radio box as a one-cell geometry, and its two halves (no Tk)
@@ -860,13 +888,14 @@ glasslinkxp/gui/
                 screen-template
   schema.py     every config setting, with the text that explains it
   configio.py   config.toml in and out (tomli-w), including its [radios]
-  prefs.py      which config file was open last, the frame source, the debug
-                flag, the publisher, the rate and timings, whether the
-                displays share a calibration, and the background choices;
-                not stored in config.toml
+  prefs.py      which config file was open last, the saved-frames source, the
+                debug flag, publishing, the folded menu, whether the displays
+                share a calibration, and closing to the tray; not stored in
+                config.toml
   status.py     what the running daemon has said about itself -- X-Plane and
                 the windows, starved displays, the aircraft profile, the
-                NAV/COM rows -- fed by the Run tab, read by everything else
+                NAV/COM rows, the last labels -- fed by the Monitor tab, read
+                by everything else
   profileio.py  aircraft profiles for the window: the folder, listing and
                 checking with the daemon's own parser, a new one, and
                 comment-keeping edits (enabled, [radios]) with tomlkit
@@ -883,7 +912,7 @@ glasslinkxp/gui/
                 rather than "Python", pythonw.exe's description
 ```
 
-Nothing outside `app.py`, `tabs.py` and `widgets.py` imports Tk, which is why
+Nothing outside `app.py`, `tabs.py`, `widgets.py` and `theme.py` imports Tk, which is why
 most of the GUI is tested without a display.
 
 ## Writing config.toml

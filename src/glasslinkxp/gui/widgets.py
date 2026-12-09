@@ -11,25 +11,27 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import ttk
-from typing import Callable
+from dataclasses import dataclass
+from typing import Callable, Sequence
 
 from ..color import BLACK, RED, WHITE, YELLOW
 from ..version import display_version
+from . import theme
 
 # ---------------------------------------------------------------------------
 # palette
 # ---------------------------------------------------------------------------
 
-#: Severity colours for the output pane. Chosen to stay legible on the light
-#: background ttk gives a Text widget on every platform this may run on.
+#: Severity colours for the output pane and the status bar, on the dark
+#: theme's background (``theme.py``).
 LEVEL_COLORS = {
-    "error": "#b00020",
-    "warning": "#8a5300",
-    "info": "#1a1a1a",
-    "debug": "#6b6b6b",
-    "plain": "#1a1a1a",
-    "command": "#00507a",
-    "note": "#4a4a4a",
+    "error": theme.ERROR,
+    "warning": theme.WARN,
+    "info": theme.TEXT,
+    "debug": "#8a8a8a",
+    "plain": theme.TEXT,
+    "command": theme.ACCENT,
+    "note": "#b5b5b5",
 }
 
 #: How a softkey cell is drawn for each published background value. These are
@@ -37,15 +39,15 @@ LEVEL_COLORS = {
 #: X-Plane draws; the daemon publishes which of the four states a cell is in,
 #: and this is the GUI showing that state back.
 CELL_COLORS = {
-    BLACK: ("#101010", "#e8e8e8"),
-    WHITE: ("#f2f2f2", "#101010"),
-    YELLOW: ("#e5c100", "#101010"),
+    BLACK: ("#060606", "#f1f1f1"),
+    WHITE: ("#e9eef3", "#0a0d12"),
+    YELLOW: ("#f2d20a", "#111111"),
     RED: ("#c1272d", "#ffffff"),
 }
-CELL_IDLE = ("#3a3a3a", "#8a8a8a")
+CELL_IDLE = ("#161616", "#5c5c5c")
 
-HELP_COLOR = "#555555"
-WARN_COLOR = "#8a5300"
+HELP_COLOR = theme.MUTED
+WARN_COLOR = theme.WARN
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +60,8 @@ class ScrollableFrame(ttk.Frame):
 
     def __init__(self, parent: tk.Misc, **kwargs) -> None:
         super().__init__(parent, **kwargs)
-        self._canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        self._canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0,
+                                 background=theme.BG)
         self._scroll = ttk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
         self.body = ttk.Frame(self._canvas)
         self._window = self._canvas.create_window((0, 0), window=self.body, anchor="nw")
@@ -119,8 +122,8 @@ class OutputPane(ttk.Frame):
         holder.pack(fill="both", expand=True)
         self.text = tk.Text(
             holder, height=height, wrap="none", state="disabled",
-            font=tkfont.nametofont("TkFixedFont"), background="#fbfbfb",
-            relief="solid", borderwidth=1, padx=6, pady=4,
+            font=tkfont.nametofont("TkFixedFont"), background=theme.WELL,
+            foreground=theme.TEXT, relief="flat", borderwidth=0, padx=10, pady=8,
         )
         y = ttk.Scrollbar(holder, orient="vertical", command=self.text.yview)
         x = ttk.Scrollbar(self, orient="horizontal", command=self.text.xview)
@@ -262,39 +265,37 @@ def _load_scaled(path: Path, width: int, height: int, allow_shrink: bool = True)
 # ---------------------------------------------------------------------------
 
 
-class LabelBoard(ttk.LabelFrame):
+class LabelBoard(ttk.Frame):
     """The twelve softkeys of one display, as the daemon last reported them."""
 
     def __init__(self, parent: tk.Misc, display: str, cells: int = 12) -> None:
-        super().__init__(parent, text=f"  {display.upper()}  ")
+        super().__init__(parent)
         self.display = display
         self.cells = cells
         self._boxes: list[tk.Label] = []
-        self._numbers: list[tk.Label] = []
+        ttk.Label(self, text=display.upper(), style="Small.TLabel").pack(anchor="w",
+                                                                         pady=(0, 4))
         grid = ttk.Frame(self)
-        grid.pack(fill="both", expand=True, padx=6, pady=6)
+        grid.pack(fill="both", expand=True)
         for index in range(cells):
-            column = ttk.Frame(grid)
-            column.grid(row=0, column=index, sticky="nsew", padx=1)
             grid.columnconfigure(index, weight=1, uniform="cell")
             box = tk.Label(
-                column, text="", width=9, height=2, relief="solid", borderwidth=1,
+                grid, text="", height=2, borderwidth=0, highlightthickness=1,
+                highlightbackground=theme.BORDER, highlightcolor=theme.BORDER,
                 background=CELL_IDLE[0], foreground=CELL_IDLE[1],
-                font=tkfont.nametofont("TkDefaultFont"), wraplength=90,
+                font=theme.KEY_FONT, wraplength=90,
             )
-            box.pack(fill="both", expand=True)
-            number = ttk.Label(column, text=str(index + 1), anchor="center",
-                               foreground=HELP_COLOR)
-            number.pack(fill="x")
+            box.grid(row=0, column=index, sticky="nsew", padx=3)
             self._boxes.append(box)
-            self._numbers.append(number)
 
     def update_cells(self, labels: tuple[str, ...], backgrounds: tuple[int, ...]) -> None:
         for index, box in enumerate(self._boxes):
             text = labels[index] if index < len(labels) else ""
             background = backgrounds[index] if index < len(backgrounds) else BLACK
             colours = CELL_COLORS.get(background, CELL_COLORS[BLACK])
-            box.configure(text=text, background=colours[0], foreground=colours[1])
+            box.configure(text=text, background=colours[0], foreground=colours[1],
+                          highlightbackground=colours[0] if background != BLACK
+                          else theme.BORDER)
 
     def set_idle(self, message: str = "") -> None:
         """Every cell to the idle colour, all showing the same thing.
@@ -306,7 +307,186 @@ class LabelBoard(ttk.LabelFrame):
         meant.
         """
         for box in self._boxes:
-            box.configure(text=message, background=CELL_IDLE[0], foreground=CELL_IDLE[1])
+            box.configure(text=message, background=CELL_IDLE[0], foreground=CELL_IDLE[1],
+                          highlightbackground=theme.BORDER)
+
+
+# ---------------------------------------------------------------------------
+# the window's frame: the menu, the pages, the header's pills
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Section:
+    """One entry in the menu. A section holds one or more tabs."""
+
+    key: str
+    title: str
+    icon: str
+
+
+class NavMenu(tk.Frame):
+    """The menu down the left of the window, folded to icons by the hamburger.
+
+    Plain Tk rather than ttk buttons: each entry is an icon, a label and a
+    marker bar that change colour together, which a themed button's images
+    cannot do.
+    """
+
+    EXPANDED_WIDTH = 210
+    COLLAPSED_WIDTH = 56
+
+    def __init__(self, parent: tk.Misc, sections: Sequence[Section],
+                 on_select: Callable[[str], None]) -> None:
+        super().__init__(parent, background=theme.CHROME, width=self.EXPANDED_WIDTH)
+        self.pack_propagate(False)
+        self.on_select = on_select
+        self.collapsed = False
+        self.active = ""
+        self._items: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
+        for section in sections:
+            row = tk.Frame(self, background=theme.CHROME, cursor="hand2")
+            row.pack(fill="x", padx=6, pady=1)
+            marker = tk.Frame(row, background=theme.CHROME, width=3)
+            marker.pack(side="left", fill="y", pady=8)
+            icon = tk.Label(row, text=section.icon, font=theme.ICON_FONT, width=2,
+                            background=theme.CHROME, foreground=theme.TEXT)
+            icon.pack(side="left", padx=(8, 6), pady=7)
+            label = tk.Label(row, text=section.title, anchor="w",
+                             background=theme.CHROME, foreground=theme.TEXT)
+            label.pack(side="left", fill="x", expand=True)
+            for widget in (row, icon, label):
+                widget.bind("<Button-1>", lambda _e, key=section.key: self.on_select(key))
+                widget.bind("<Enter>", lambda _e, key=section.key: self._hover(key, True))
+                widget.bind("<Leave>", lambda _e, key=section.key: self._hover(key, False))
+            self._items[section.key] = (row, marker, icon, label)
+
+    def _paint(self, key: str, hover: bool = False) -> None:
+        row, marker, icon, label = self._items[key]
+        on = key == self.active
+        background = theme.SELECTED if on else theme.HOVER if hover else theme.CHROME
+        for widget in (row, icon, label):
+            widget.configure(background=background)
+        marker.configure(background=theme.ACCENT if on else background)
+
+    def _hover(self, key: str, inside: bool) -> None:
+        self._paint(key, hover=inside)
+
+    def set_active(self, key: str) -> None:
+        self.active = key
+        for name in self._items:
+            self._paint(name)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self.collapsed = collapsed
+        self.configure(width=self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
+        for _row, _marker, _icon, label in self._items.values():
+            if collapsed:
+                label.pack_forget()
+            else:
+                label.pack(side="left", fill="x", expand=True)
+
+    def titles(self) -> list[str]:
+        return [label.cget("text") for *_rest, label in self._items.values()]
+
+
+class PageBook(ttk.Frame):
+    """The tabs, grouped into the menu's sections, one section on screen.
+
+    Every tab is a child of this frame and is packed into :attr:`body` when it
+    is shown. A section with more than one tab shows a row of toggle buttons
+    under its title to move between them; a section with one shows only the
+    title. Tabs are addressed by their position in the order they were added,
+    which is ``tabs.TAB_CLASSES`` order -- see ``tabs.tab_index``.
+    """
+
+    def __init__(self, parent: tk.Misc, sections: Sequence[Section],
+                 on_change: Callable[[], None] | None = None) -> None:
+        super().__init__(parent)
+        self.sections = {section.key: section for section in sections}
+        self.on_change = on_change
+        self._tabs: list[tuple[ttk.Frame, str, str]] = []
+        self._current = -1
+        self._choice = tk.IntVar(value=-1)
+
+        header = ttk.Frame(self, padding=(24, 16, 24, 0))
+        header.pack(fill="x")
+        self.title = ttk.Label(header, text="", style="Title.TLabel")
+        self.title.pack(side="left")
+        self.switcher = ttk.Frame(header)
+        self.switcher.pack(side="right")
+        self.body = ttk.Frame(self, padding=(24, 12, 24, 16))
+        self.body.pack(fill="both", expand=True)
+
+    def add(self, tab: ttk.Frame, section: str, title: str) -> None:
+        if section not in self.sections:
+            raise KeyError(f"no section {section!r}")
+        self._tabs.append((tab, section, title))
+
+    def tabs(self) -> list[ttk.Frame]:
+        return [tab for tab, _section, _title in self._tabs]
+
+    def title_of(self, index: int) -> str:
+        return self._tabs[index][2]
+
+    def section_of(self, index: int) -> str:
+        return self._tabs[index][1]
+
+    def current_index(self) -> int:
+        return self._current
+
+    def current(self) -> ttk.Frame | None:
+        return self._tabs[self._current][0] if self._current >= 0 else None
+
+    def first_of(self, section: str) -> int:
+        for index, (_tab, key, _title) in enumerate(self._tabs):
+            if key == section:
+                return index
+        raise KeyError(section)
+
+    def select(self, index: int) -> None:
+        if not 0 <= index < len(self._tabs) or index == self._current:
+            return
+        previous = self.current()
+        if previous is not None:
+            previous.pack_forget()
+        self._current = index
+        tab, section, _title = self._tabs[index]
+        tab.pack(in_=self.body, fill="both", expand=True)
+        self.title.configure(text=self.sections[section].title)
+        self._draw_switcher(section)
+        if self.on_change is not None:
+            self.on_change()
+
+    def _draw_switcher(self, section: str) -> None:
+        for child in self.switcher.winfo_children():
+            child.destroy()
+        members = [i for i, (_t, key, _title) in enumerate(self._tabs) if key == section]
+        self._choice.set(self._current)
+        if len(members) < 2:
+            return
+        for index in members:
+            ttk.Radiobutton(
+                self.switcher, text=self._tabs[index][2], value=index,
+                variable=self._choice, style="Toggle.TButton",
+                command=lambda i=index: self.select(i),
+            ).pack(side="left", padx=(4, 0))
+
+
+class Pill(tk.Label):
+    """A rounded-looking status chip for the header: a dot and a few words."""
+
+    DOT = "\u25cf"
+
+    def __init__(self, parent: tk.Misc) -> None:
+        super().__init__(parent, text="", background=theme.SURFACE, foreground=theme.TEXT,
+                         padx=12, pady=3, borderwidth=0, highlightthickness=1,
+                         highlightbackground=theme.BORDER)
+
+    def show(self, text: str, dot: str | None = None) -> None:
+        """``dot`` is a colour: the dot, and the words, are drawn in it."""
+        self.configure(text=f"{self.DOT}  {text}" if dot else text,
+                       foreground=dot or theme.TEXT)
 
 
 # ---------------------------------------------------------------------------
@@ -379,108 +559,7 @@ def help_label(parent: tk.Misc, text: str, width: int = 560) -> ttk.Label:
 
 
 def section_heading(parent: tk.Misc, text: str) -> ttk.Label:
-    heading = tkfont.Font(font=tkfont.nametofont("TkDefaultFont"))
-    heading.configure(weight="bold")
-    return ttk.Label(parent, text=text, font=heading)
-
-
-#: The setup wizard's band. A light panel rather than the window's own grey,
-#: because its job is to be the thing you notice while you are working in a
-#: tab underneath it.
-WIZARD_BACKGROUND = "#eef3f7"
-WIZARD_BORDER = "#9fb6c6"
-WIZARD_DONE_COLOR = "#14670f"
-
-
-class WizardBar(tk.Frame):
-    """The setup walkthrough, across the top of the window.
-
-    Presentation only: it is told which step to draw and calls back when a
-    button is pressed. Which steps exist and what counts as finished is
-    ``wizard.py``'s, and driving them is ``app.py``'s.
-
-    It sits above the notebook rather than inside a tab so that it stays put
-    while the user works in whichever tab the current step needs -- the point
-    being that they never have to navigate back to something to find out what
-    they were doing.
-    """
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        on_back: Callable[[], None],
-        on_next: Callable[[], None],
-        on_exit: Callable[[], None],
-    ) -> None:
-        super().__init__(parent, background=WIZARD_BACKGROUND,
-                         highlightbackground=WIZARD_BORDER, highlightthickness=1)
-        self.columnconfigure(0, weight=1)
-
-        left = tk.Frame(self, background=WIZARD_BACKGROUND)
-        left.grid(row=0, column=0, sticky="ew", padx=10, pady=(7, 8))
-        left.columnconfigure(1, weight=1)
-
-        self.position = tk.Label(left, text="", background=WIZARD_BACKGROUND,
-                                 foreground=HELP_COLOR)
-        self.position.grid(row=0, column=0, sticky="w")
-        self.trail = tk.Frame(left, background=WIZARD_BACKGROUND)
-        self.trail.grid(row=0, column=1, sticky="w", padx=(10, 0))
-        self._pips: list[tk.Label] = []
-        self._plain_font = tkfont.nametofont("TkDefaultFont")
-        self._pip_font = tkfont.Font(font=self._plain_font)
-        self._pip_font.configure(weight="bold")
-
-        heading = tkfont.Font(font=tkfont.nametofont("TkDefaultFont"))
-        heading.configure(weight="bold")
-        self.title = tk.Label(left, text="", background=WIZARD_BACKGROUND, font=heading,
-                              anchor="w", justify="left")
-        self.title.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        self.instruction = tk.Label(left, text="", background=WIZARD_BACKGROUND,
-                                    foreground=HELP_COLOR, wraplength=820,
-                                    anchor="w", justify="left")
-        self.instruction.grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
-
-        buttons = tk.Frame(self, background=WIZARD_BACKGROUND)
-        buttons.grid(row=0, column=1, sticky="e", padx=10)
-        self.exit_button = ttk.Button(buttons, text="Close setup", width=12, command=on_exit)
-        self.exit_button.grid(row=0, column=0, padx=(0, 16))
-        self.back_button = ttk.Button(buttons, text="< Back", width=9, command=on_back)
-        self.back_button.grid(row=0, column=1)
-        self.next_button = ttk.Button(buttons, text="Next >", width=9, command=on_next)
-        self.next_button.grid(row=0, column=2, padx=(4, 0))
-
-    def show(self, index: int, total: int, title: str, instruction: str,
-             trail: tuple[str, ...], last: bool) -> None:
-        self.position.configure(text=f"Setup  ·  step {index + 1} of {total}")
-        self.title.configure(text=title)
-        self.instruction.configure(text=instruction)
-        self.back_button.configure(state="disabled" if index == 0 else "normal")
-        self.next_button.configure(text="Finish" if last else "Next >")
-        self._draw_trail(trail)
-
-    def _draw_trail(self, trail: tuple[str, ...]) -> None:
-        """One box per step: done, the one being worked on, still to come.
-
-        The state is carried by colour and weight over the step's own number,
-        never by a symbol. A tick (U+2713) is not in every font Tk may fall
-        back to, and Tk's failure mode for a missing glyph is to draw the
-        escape -- "\\u2713" in a box where the tick should be, which is worse
-        than the plain number it replaced.
-        """
-        while len(self._pips) < len(trail):
-            pip = tk.Label(self.trail, width=3, relief="solid", borderwidth=1)
-            pip.pack(side="left", padx=1)
-            self._pips.append(pip)
-        for index, (pip, state) in enumerate(zip(self._pips, trail), start=1):
-            if state == "done":
-                pip.configure(text=str(index), background="#cfe6c8",
-                              foreground=WIZARD_DONE_COLOR, font=self._pip_font)
-            elif state == "current":
-                pip.configure(text=str(index), background="#00507a",
-                              foreground="#ffffff", font=self._pip_font)
-            else:
-                pip.configure(text=str(index), background=WIZARD_BACKGROUND,
-                              foreground=HELP_COLOR, font=self._plain_font)
+    return ttk.Label(parent, text=text, style="Heading.TLabel")
 
 
 class StatusBar(ttk.Frame):
@@ -494,7 +573,7 @@ class StatusBar(ttk.Frame):
     """
 
     def __init__(self, parent: tk.Misc, version: str | None = None) -> None:
-        super().__init__(parent, relief="sunken", borderwidth=1)
+        super().__init__(parent, style="Chrome.TFrame")
         self._text = tk.StringVar(value="")
         # The version is packed first, and that order is load-bearing for the
         # same reason the status bar itself is packed before the notebook: a
@@ -502,10 +581,11 @@ class StatusBar(ttk.Frame):
         # which for a long status message is nothing.
         self.version = ttk.Label(
             self, text=version or display_version(), anchor="e",
-            padding=(6, 2), foreground=HELP_COLOR,
+            padding=(12, 4), style="ChromeMuted.TLabel",
         )
         self.version.pack(side="right")
-        self.label = ttk.Label(self, textvariable=self._text, anchor="w", padding=(6, 2))
+        self.label = ttk.Label(self, textvariable=self._text, anchor="w", padding=(12, 4),
+                               style="Chrome.TLabel")
         self.label.pack(side="left", fill="x", expand=True)
 
     def set(self, message: str, level: str = "info") -> None:
@@ -542,7 +622,7 @@ HANDLE_CURSORS = {
 class GeometryCanvas(ttk.Frame):
     """The captured frame with the strip and cell boxes drawn on it, editable.
 
-    Two instances of this make up the Calibrate tab: one showing the whole
+    Two instances of this make up the Strip position tab: one showing the whole
     frame, where the strip is drawn out with the mouse, and one showing only
     the strip and a small margin, magnified, where it is judged. They differ
     only in which part of the frame they are told to show -- every coordinate
@@ -587,7 +667,7 @@ class GeometryCanvas(ttk.Frame):
         self.zoom = 0.0
 
         self.canvas = tk.Canvas(self, height=height, highlightthickness=0,
-                                background="#20242a", cursor="crosshair")
+                                background=theme.WELL, cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
 
         self._source_image = None        # the PIL image, loaded once per capture

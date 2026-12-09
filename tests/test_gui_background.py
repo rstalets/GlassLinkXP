@@ -76,7 +76,9 @@ def window(tmp_path, monkeypatch):
         roots.append(root)
         make.backend = FakeBackend()
         backend = make.backend
-        kwargs = {"registry": registry}
+        # Only a test that is watching for starts gets the start a window
+        # makes on opening; any other would launch a real daemon.
+        kwargs = {"registry": registry, "monitor": daemon_starts is not None}
         if with_tray:
             kwargs["tray_backend"] = lambda: backend
         if daemon_starts is not None:
@@ -98,7 +100,7 @@ def window(tmp_path, monkeypatch):
 def _tab(app, class_name):
     from glasslinkxp.gui import tabs
 
-    return app.root.nametowidget(app.notebook.tabs()[tabs.tab_index(class_name)])
+    return tabs.tab_widget(app, class_name)
 
 
 def _ready(app):
@@ -115,7 +117,7 @@ def _alive(root):
     return True
 
 
-# -- the icon follows the Run tab ----------------------------------------------
+# -- the icon follows the Monitor tab ----------------------------------------------
 
 
 def test_the_icon_comes_up_stopped(window):
@@ -137,7 +139,7 @@ def test_the_icon_shows_what_the_run_tab_shows(window):
 
 def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window, tmp_path):
     """From the daemon's own lines -- a real ProfileTracker's and RadioBoard's
-    -- through the Run tab, to the tooltip."""
+    -- through the Monitor tab, to the tooltip."""
     import logging
 
     from test_gui_logparse import _logged, _monitor_log_lines, _profile_log_lines, _reading
@@ -167,7 +169,7 @@ def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: Waiting for X-Plane"
     assert app.tray.state.level == "waiting"
     assert run.state_text.get() == "Waiting for X-Plane"
-    # Seen live: with X-Plane quit the Run tab still said "COM 1 (pfd), NAV 1
+    # Seen live: with X-Plane quit the Monitor tab still said "COM 1 (pfd), NAV 1
     # (mfd)" over the last frame's labels, as if both were current.
     assert run.radio_text.get() == "-"
     assert all(box.cget("text") == "..." for box in run._boards["pfd"]._boxes)
@@ -204,17 +206,17 @@ def test_a_clean_stop_or_a_visible_window_needs_no_notification(window):
 # -- the menu drives the window -----------------------------------------------
 
 
-def test_start_from_the_icon_is_the_start_button(window):
-    """Same method, so the same command line, to the character."""
-    by_button, by_icon = [], []
-    app = window(daemon_starts=by_button, publisher="console", hz="7", timing=True)
+def test_start_from_the_icon_is_the_monitor_tabs_start(window):
+    """Same method, so the same command line, to the character -- including
+    the remembered choices, which a start from the icon must not forget."""
+    by_tab, by_icon = [], []
+    app = window(daemon_starts=by_tab, publish=False, verbose=True)
     _tab(app, "RunTab").start()
-    app = window(daemon_starts=by_icon, publisher="console", hz="7", timing=True)
+    app = window(daemon_starts=by_icon, publish=False, verbose=True)
     app.post_action(tray.START)
     app.drain_children()
-    assert by_icon == by_button
-    assert by_icon and "--publisher" in by_icon[0] and "--hz" in by_icon[0] \
-        and "--timing" in by_icon[0]
+    assert by_icon == by_tab
+    assert by_icon and "--publisher" in by_icon[0] and "console" in by_icon[0]
 
 
 def test_stop_from_the_icon_is_the_stop_button(window, monkeypatch):
@@ -224,8 +226,6 @@ def test_stop_from_the_icon_is_the_stop_button(window, monkeypatch):
     app.post_action(tray.STOP)
     app.drain_children()
     assert stopped == [True]
-    # The Run tab's Stop button calls the same method.
-    assert _tab(app, "RunTab").stop_button.cget("command")
 
 
 def test_open_brings_the_window_back(window):
@@ -326,33 +326,37 @@ def test_closing_quits_with_the_preference_off(window):
 
 def test_without_a_tray_the_choice_is_not_offered(window):
     app = window(with_tray=False)
-    run = _tab(app, "RunTab")
-    assert str(run.close_to_tray_box.cget("state")) == "disabled"
-    assert "only used on Windows" in run.autostart_note.cget("text")
+    general = _tab(app, "GeneralTab")
+    assert str(general.close_to_tray_box.cget("state")) == "disabled"
+    assert "only used on Windows" in general.autostart_note.cget("text")
 
 
 def test_the_background_choices_are_saved_when_they_change(window):
     """Not only on close: a window hidden in the tray and ended by a Windows
     logoff never gets to on_close."""
     app = window()
-    run = _tab(app, "RunTab")
-    run.start_on_open_box.invoke()
-    assert prefs.load()["start_monitoring_on_open"] is True
-    run.close_to_tray_box.invoke()
+    general = _tab(app, "GeneralTab")
+    general.close_to_tray_box.invoke()
     assert prefs.load()["close_to_tray"] is True
+    general.publish_box.invoke()
+    assert prefs.load()["publish"] is False
 
 
-def test_the_run_tabs_rate_and_timings_are_remembered(window):
-    app = window()
-    run = _tab(app, "RunTab")
-    run.hz.set("9")
-    run.timing.set(True)
-    run.once.set(True)
-    app.quit_app()
-    again = window()
-    run = _tab(again, "RunTab")
-    assert run.hz.get() == "9" and run.timing.get() is True
-    assert run.once.get() is False, "a single pass remembered would stop every background start"
+def test_turning_publishing_off_restarts_the_daemon_without_a_publisher(window, monkeypatch):
+    """The choice is on the daemon's command line, so it takes a restart --
+    and the window does that rather than asking somebody to."""
+    starts = []
+    app = window(daemon_starts=starts)
+    app.root.update()
+    assert len(starts) == 1 and "--publisher" not in starts[0]
+    monkeypatch.setattr(type(app.daemon), "is_running", property(lambda self: True))
+    monkeypatch.setattr(app.daemon, "stop", lambda *a, **k: None)
+    _tab(app, "GeneralTab").publish_box.invoke()
+    monkeypatch.setattr(type(app.daemon), "is_running", property(lambda self: False))
+    _tab(app, "RunTab").on_event(Finished(0))
+    app.root.update()
+    assert len(starts) == 2
+    assert starts[1][starts[1].index("--publisher") + 1] == "console"
 
 
 def test_a_window_never_shown_does_not_save_its_size_as_a_speck(window):
@@ -372,17 +376,22 @@ def test_a_background_launch_opens_hidden_and_starts_monitoring(window):
     assert len(starts) == 1 and "run" in starts[0]
     from glasslinkxp.gui import tabs
 
-    assert app.notebook.index("current") == tabs.tab_index("RunTab"), \
+    assert app.pages.current_index() == tabs.tab_index("RunTab"), \
         "whenever the window is next seen, it is on the tab that is doing something"
 
 
-def test_a_background_launch_with_nothing_set_up_opens_the_window(window):
+def test_a_first_run_makes_a_config_opens_on_setup_and_monitors(window, tmp_path):
+    """The built-in strip position is measured, so a first run has nothing
+    to set before it can read: it needs a file to save into, and a page that
+    shows whether it is working."""
+    from glasslinkxp.gui import tabs
+
     starts = []
-    app = window(config_path=None, background=True, daemon_starts=starts)
+    app = window(config_path=None, daemon_starts=starts)
     app.root.update()
-    assert not app.window_hidden
-    assert starts == []
-    assert app.wizard_active, "the wizard is what a first run has to say"
+    assert app.config_path == tmp_path / "config.toml" and app.config_path.is_file()
+    assert app.pages.current_index() == tabs.tab_index("SetupTab")
+    assert len(starts) == 1
 
 
 def test_a_background_launch_with_no_tray_keeps_the_window_open(window):
@@ -442,9 +451,10 @@ def test_an_icon_that_never_appears_brings_a_hidden_window_back(window):
     assert "did not appear" in app.status._text.get()
 
 
-def test_start_monitoring_on_open(window):
+def test_an_ordinary_launch_starts_monitoring(window):
+    """There is no Start button: the daemon runs whenever the window does."""
     starts = []
-    app = window(daemon_starts=starts, start_monitoring_on_open=True)
+    app = window(daemon_starts=starts)
     app.root.update()
     assert len(starts) == 1
     assert not app.window_hidden
@@ -457,7 +467,7 @@ def test_a_start_that_cannot_validate_shows_the_window_for_its_dialog(window, mo
     shown = []
     monkeypatch.setattr("tkinter.messagebox.showerror",
                         lambda *a, **k: shown.append(app.window_hidden))
-    app = window(config_path=bad, background=True)
+    app = window(config_path=bad, background=True, daemon_starts=[])
     app.root.update()
     assert shown == [False], "the dialog came up over a window that is showing"
 
@@ -468,15 +478,15 @@ def test_a_start_that_cannot_validate_shows_the_window_for_its_dialog(window, mo
 def test_start_at_login_writes_this_installs_command(window):
     registry = FakeRegistry()
     app = window(registry=registry)
-    run = _tab(app, "RunTab")
-    assert run.autostart.get() is False
-    run.autostart_box.invoke()
+    general = _tab(app, "GeneralTab")
+    assert general.autostart.get() is False
+    general.autostart_box.invoke()
     expected = autostart.build_command(autostart.windowless_interpreter(),
                                        app.config_argument())
     assert registry.values == {autostart.VALUE_NAME: expected}
-    assert run.autostart.get() is True
+    assert general.autostart.get() is True
     assert "--tray" in expected and str(Path(app.config_argument())) in expected
-    run.autostart_box.invoke()
+    general.autostart_box.invoke()
     assert registry.values == {}
 
 
@@ -484,17 +494,17 @@ def test_an_entry_for_another_install_is_offered_a_fix(window):
     stale = '"D:\\Old\\.venv\\Scripts\\pythonw.exe" -m glasslinkxp.gui --tray'
     registry = FakeRegistry({autostart.VALUE_NAME: stale})
     app = window(registry=registry)
-    run = _tab(app, "RunTab")
-    assert run.autostart.get() is True
-    assert run.autostart_fix.winfo_manager() == "grid"
-    assert stale in run.autostart_note.cget("text")
-    run.autostart_fix.invoke()
-    assert autostart.status(registry, run.autostart_command()).state == autostart.ON
-    assert run.autostart_fix.winfo_manager() == ""
+    general = _tab(app, "GeneralTab")
+    assert general.autostart.get() is True
+    assert general.autostart_fix.winfo_manager() == "grid"
+    assert stale in general.autostart_note.cget("text")
+    general.autostart_fix.invoke()
+    assert autostart.status(registry, general.autostart_command()).state == autostart.ON
+    assert general.autostart_fix.winfo_manager() == ""
 
 
 def test_off_windows_start_at_login_is_disabled_with_a_reason(window):
     app = window(registry=None)
-    run = _tab(app, "RunTab")
-    assert str(run.autostart_box.cget("state")) == "disabled"
-    assert "Windows" in run.autostart_note.cget("text")
+    general = _tab(app, "GeneralTab")
+    assert str(general.autostart_box.cget("state")) == "disabled"
+    assert "Windows" in general.autostart_note.cget("text")

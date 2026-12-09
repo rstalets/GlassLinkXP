@@ -360,6 +360,15 @@ it, so a size that is not 4:3 is refused and the default used instead rather
 than being taken literally. 1280x960 is the default because the G1000 renders
 to a 1024x768 texture and there is nothing to gain below it.
 
+That size is also what the built-in strip position (`config.StripGeometry`)
+and the window titles (`pilot-1000`, `center-1000`) were measured at, on a
+live X-Plane 12 display, so with window management on a fresh install reads
+without calibrating. The earlier built-in position had never been measured:
+at y 0.915 it sat on the bezel buttons below the strip, which is why every
+install used to need calibrating first. Off the default size -- display
+scaling, or X-Plane's own minimum -- the fractions still hold if the shape is
+4:3, but are not measured there.
+
 **The top-left corner, of X-Plane's monitor.** The taskbar sits along one edge
 of one monitor, normally the bottom, so the opposite corner is the one least
 likely to have anything over it. X-Plane's monitor rather than the primary one
@@ -589,11 +598,17 @@ one last written; forget everything on re-resolving ids or on `reset()`) is
 what makes them reach a restarted X-Plane, the same way the labels do. No
 "send once" path of its own to get wrong.
 
-**No shipped rectangles.** A default rectangle would be a guess about
-somebody else's pop-out from a photo, and a wrong rectangle publishes a
-confident answer about the wrong pixels. `[radios]` is empty unless the user
-fills it; `config.example.toml` and `profiles/example.toml` show the shape,
-commented out.
+**Rectangles ship only where they were measured.** A default rectangle in
+`config.toml` would be a guess about every aircraft's pop-out, and a wrong
+rectangle publishes a confident answer about the wrong pixels, so `[radios]`
+there is empty unless the user fills it; `config.example.toml` and
+`profiles/example.toml` show the shape, commented out. The shipped SR22
+profile is the exception, because its boxes were drawn on a live capture at
+the default 1280x960 pop-out size that window management sets: COM on the PFD
+at x 0.77965, y 0.078226, w 0.056804, h 0.064645 (73x62 px at 998,75), NAV on
+the MFD at x 0.169827, y 0.085938, w 0.04233, h 0.060937 (54x59 px at 217,83),
+each over the standby column only. A profile is aircraft-specific, so a guess
+there costs only that aircraft -- and these are not guesses.
 
 ### What is not verified
 
@@ -603,9 +618,12 @@ measure H 89-91, S 179+, V 114+ there; the box background V ~32; the green
 active frequency H ~60; the PFD's sky H ~115; the MFD's map H ~68; a tight
 rectangle's selected half 0.19-0.23 cyan, a sloppy one's 0.05-0.07, the
 unselected half 0.000 (0.004 where a sloppy rectangle caught a cyan course
-line on the map). JPEG smears colour and a capture does not. Nothing here has
-run against a live frame, and the synthetic frames the tests use draw the
-boxes in plausible colours, not X-Plane's. `dump-radios` prints, for each
+line on the map). JPEG smears colour and a capture does not. One live
+measurement has since been reported: the SR22 boxes above read 0.236 (COM)
+and 0.234 (NAV) cyan on the selected row against 0.000 on the other, on a
+live capture -- comfortably inside both thresholds, but one aircraft on one
+machine. The synthetic frames the tests use draw the boxes in plausible
+colours, not X-Plane's. `dump-radios` prints, for each
 configured box, each row's cyan fraction and the median HSV of its coloured
 pixels of any hue -- the measurement to check the defaults against -- and
 writes the crop, its mask and an overlay of every rectangle on the frame.

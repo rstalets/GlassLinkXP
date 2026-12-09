@@ -33,7 +33,7 @@ def gui(tmp_path, monkeypatch):
     except tk.TclError as exc:  # pragma: no cover - depends on the machine
         pytest.skip(f"no display available for Tk ({exc})")
     root.withdraw()
-    app = build(root, None)
+    app = build(root, None, monitor=False)
     yield app
     root.destroy()
 
@@ -41,8 +41,7 @@ def gui(tmp_path, monkeypatch):
 def _tab(app, class_name):
     from glasslinkxp.gui import tabs
 
-    widget = app.notebook.tabs()[tabs.tab_index(class_name)]
-    return app.root.nametowidget(widget)
+    return tabs.tab_widget(app, class_name)
 
 
 def _entry_for(settings_tab, path):
@@ -69,15 +68,49 @@ def _descendants(widget):
 def test_every_tab_builds(gui):
     from glasslinkxp.gui import tabs
 
-    assert len(gui.notebook.tabs()) == len(tabs.TAB_CLASSES)
+    assert len(gui.pages.tabs()) == len(tabs.TAB_CLASSES)
     for index in range(len(tabs.TAB_CLASSES)):
-        gui.notebook.select(index)
+        gui.select_tab(index)
         gui.root.update_idletasks()
+        assert gui.pages.current_index() == index
 
 
 def test_tab_titles_are_distinct(gui):
-    titles = [gui.notebook.tab(i, "text").strip() for i in range(len(gui.notebook.tabs()))]
+    titles = [gui.pages.title_of(i) for i in range(len(gui.pages.tabs()))]
     assert len(titles) == len(set(titles))
+
+
+def test_every_tab_sits_in_a_section_of_the_menu_and_every_section_has_one(gui):
+    from glasslinkxp.gui import tabs
+
+    keys = [section.key for section in tabs.SECTIONS]
+    used = [cls.section for cls in tabs.TAB_CLASSES]
+    assert set(used) == set(keys)
+    assert gui.menu.titles() == [section.title for section in tabs.SECTIONS]
+
+
+def test_choosing_a_section_shows_its_first_tab_and_marks_it(gui):
+    from glasslinkxp.gui import tabs
+
+    gui.show_section("settings")
+    assert gui.pages.current_index() == tabs.tab_index("GeneralTab")
+    assert gui.menu.active == "settings"
+    gui.select_tab(tabs.tab_index("VocabularyTab"))
+    assert gui.menu.active == "settings"
+    switcher = [child.cget("text") for child in gui.pages.switcher.winfo_children()]
+    assert switcher == ["General", "All settings", "Vocabulary"]
+    gui.show_section("monitor")
+    assert gui.pages.switcher.winfo_children() == [], "one tab, no switcher"
+
+
+def test_the_hamburger_folds_the_menu_and_it_stays_folded(window, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[app]\nloop_hz = 3.5\n", encoding="utf-8")
+    app = window(path)
+    app.toggle_menu()
+    assert app.menu.collapsed
+    app.on_close()
+    assert window(path).menu.collapsed
 
 
 def test_tabs_are_looked_up_by_class_not_by_position(gui):
@@ -89,10 +122,15 @@ def test_tabs_are_looked_up_by_class_not_by_position(gui):
         tabs.tab_index("NoSuchTab")
 
 
-def test_opening_with_no_config_file_falls_back_to_the_defaults(gui):
-    assert gui.config_path is None
+def test_a_first_run_writes_a_config_file_of_the_defaults(gui):
+    """Every tab that writes a setting needs a file to write it into, and the
+    built-in defaults are a working calibration -- so it is made, not asked
+    for."""
+    assert gui.first_run is True
+    assert gui.config_path == gui.project_root / "config.toml"
+    assert gui.config_path.is_file()
     assert gui.document["app"]["loop_hz"] == configio.default_document()["app"]["loop_hz"]
-    assert "no file" in gui.config_display.get()
+    assert gui.document["display"]["pfd"]["window_title"]
 
 
 @pytest.fixture
@@ -113,7 +151,7 @@ def window(tmp_path, monkeypatch):
             pytest.skip(f"no display available for Tk ({exc})")
         root.withdraw()
         roots.append(root)
-        return build(root, config_path)
+        return build(root, config_path, monitor=False)
 
     yield make
     for root in roots:
@@ -123,16 +161,12 @@ def window(tmp_path, monkeypatch):
             pass  # a test that called on_close() has already destroyed it
 
 
-def test_first_run_with_no_config_opens_the_wizard_at_step_one(window):
-    from glasslinkxp.gui import tabs, wizard
+def test_a_first_run_opens_on_setup_whatever_tab_was_remembered(window):
+    from glasslinkxp.gui import tabs
 
-    app = window(tab=tabs.tab_index("RunTab"))
+    app = window(tab=tabs.tab_index("CellsTab"))
     assert app.first_run is True
-    assert app.wizard_active is True
-    assert app.wizard_step == 0
-    # The bar is up, and the remembered tab did not win over the first step's.
-    assert app.wizard_bar.winfo_manager() == "pack"
-    assert app.notebook.index("current") == tabs.tab_index(wizard.STEPS[0].tab)
+    assert app.pages.current_index() == tabs.tab_index("SetupTab")
 
 
 def test_a_config_file_turns_first_run_off_and_honours_the_remembered_tab(window, tmp_path):
@@ -140,130 +174,60 @@ def test_a_config_file_turns_first_run_off_and_honours_the_remembered_tab(window
 
     path = tmp_path / "config.toml"
     path.write_text("[app]\nloop_hz = 3.5\n", encoding="utf-8")
-    app = window(path, tab=tabs.tab_index("RunTab"))
+    app = window(path, tab=tabs.tab_index("CellsTab"))
     assert app.first_run is False
-    assert app.wizard_active is False
-    assert app.wizard_bar.winfo_manager() == ""
-    assert app.notebook.index("current") == tabs.tab_index("RunTab")
+    assert app.pages.current_index() == tabs.tab_index("CellsTab")
 
 
-def test_setup_closed_part_way_through_is_picked_back_up_where_it_was(window, tmp_path):
-    """Closing the window mid-setup is not the same as abandoning it."""
+def test_setup_shows_what_the_daemon_said(gui):
+    """From the Monitor tab's feed, through DaemonStatus, to the checks."""
     from glasslinkxp.gui import tabs, wizard
 
-    path = tmp_path / "config.toml"
-    path.write_text("[app]\nloop_hz = 3.5\n", encoding="utf-8")
-    app = window(path, wizard_active=True, wizard_step=2, tab=tabs.tab_index("RunTab"))
-    assert app.wizard_active is True
-    assert app.wizard_step == 2
-    assert app.notebook.index("current") == tabs.tab_index(wizard.STEPS[2].tab)
+    setup = _tab(gui, "SetupTab")
+    mark, detail, _ = setup._rows[wizard.STRIP]
+    assert detail.cget("text") == "Not running"
+    run = _tab(gui, "RunTab")
+    run._set_running(True)
+    run.on_event(Line("18:04:11 INFO    glasslinkxp: [pfd] 1:INSET | 2:- | 3:PFD"))
+    assert detail.cget("text") == "2 labels read"
+    run.on_event(Line("18:04:12 INFO    glasslinkxp: [pfd] 1:- | 2:- | 3:-"))
+    assert detail.cget("text") == "No labels in 3 cells"
+    assert str(mark.cget("foreground")) == tabs.CHECK_LOOK[wizard.PROBLEM][0]
 
 
-def test_the_wizard_walks_forward_and_back_through_the_tabs(gui, monkeypatch):
-    from glasslinkxp.gui import tabs, wizard
+def test_setups_buttons_go_to_the_pages_that_fix_each_check(gui):
+    from glasslinkxp.gui import tabs
 
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
-    assert gui.wizard_step == 0
-    for expected in wizard.STEPS[1:]:
-        gui.wizard_next()
-        assert gui.notebook.index("current") == tabs.tab_index(expected.tab)
-    assert gui.wizard_step == len(wizard.STEPS) - 1
-
-    gui.wizard_back()
-    assert gui.wizard_step == len(wizard.STEPS) - 2
-    assert gui.notebook.index("current") == tabs.tab_index(wizard.STEPS[-2].tab)
+    setup = _tab(gui, "SetupTab")
+    buttons = {str(w.cget("text")): w for w in _descendants(setup)
+               if w.winfo_class() == "TButton"}
+    buttons["Change"].invoke()
+    assert gui.pages.current_index() == tabs.tab_index("WindowsTab")
+    buttons["Adjust"].invoke()
+    assert gui.pages.current_index() == tabs.tab_index("CalibrateTab")
 
 
-def test_the_first_step_creates_the_config_file(gui, monkeypatch):
-    """Every tab that writes a setting needs a file to write it into."""
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
-    assert gui.config_path is None
-
-    gui.wizard_next()
-
-    assert gui.config_path == gui.project_root / "config.toml"
-    assert gui.config_path.is_file()
-    assert gui.document["display"]["pfd"]["window_title"]
+def test_setup_copies_a_stream_deck_address(gui):
+    setup = _tab(gui, "SetupTab")
+    setup.copy("glasslinkxp/radio/com")
+    assert gui.root.clipboard_get() == "glasslinkxp/radio/com"
 
 
-def test_a_step_that_looks_unfinished_asks_before_moving_on(gui, monkeypatch):
-    from glasslinkxp.gui import wizard
-
-    asked = []
-    monkeypatch.setattr(
-        "tkinter.messagebox.askokcancel",
-        lambda *a, **k: (asked.append(a[1]), False)[1],
-    )
-    gui.wizard_step = 1  # the window picker, whose displays have no window set
-    gui.document["display"]["pfd"]["window_title"] = ""
-    gui.show_wizard_step()
-
-    gui.wizard_next()
-
-    assert gui.wizard_step == 1, "declining the question leaves the step where it was"
-    assert asked and "pfd" in asked[0]
-
-    # And saying yes moves on regardless: it asks, it does not refuse.
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
-    gui.wizard_next()
-    assert gui.wizard_step == 2
-    assert wizard.STEPS[2].key == "calibrate"
-
-
-def test_finishing_puts_the_bar_away_and_forgets_where_it_was(gui, monkeypatch):
-    from glasslinkxp.gui import wizard
-
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
-    gui.wizard_step = len(wizard.STEPS) - 1
-    gui.show_wizard_step()
-
-    gui.wizard_next()
-
-    assert gui.wizard_active is False
-    assert gui.wizard_step == 0
-    assert gui.wizard_bar.winfo_manager() == ""
-
-
-def test_closing_setup_keeps_the_step_so_it_can_be_resumed(gui):
-    gui.wizard_step = 3
-    gui.show_wizard_step()
-
-    gui.close_wizard()
-
-    assert gui.wizard_active is False
-    assert gui.wizard_step == 3
-    assert gui.wizard_bar.winfo_manager() == ""
-
-    # And the Start here tab offers to take it back up, naming the step.
-    start = _tab(gui, "StartTab")
-    assert "Resume setup" in start.setup_button.cget("text")
-    assert "step 4" in start.setup_button.cget("text")
-
-    start._start_setup()
-    assert gui.wizard_active is True
-    assert gui.wizard_step == 3, "resuming does not send you back to the beginning"
-
-
-def test_where_setup_got_to_is_remembered_between_sessions(window, tmp_path):
-    """Closing the window mid-setup and reopening it lands on the same step."""
-    from glasslinkxp.gui import tabs, wizard
-
-    path = tmp_path / "config.toml"
-    path.write_text("[app]\nloop_hz = 3.5\n", encoding="utf-8")
-    app = window(path)
-    app.start_wizard()
-    app.wizard_step = 2
-    app.show_wizard_step()
-    app.on_close()  # writes the preferences, and destroys its own root
-
-    stored = prefs.load()
-    assert stored["wizard_active"] is True
-    assert stored["wizard_step"] == 2
-
-    reopened = window(path)
-    assert reopened.wizard_active is True
-    assert reopened.wizard_step == 2
-    assert reopened.notebook.index("current") == tabs.tab_index(wizard.STEPS[2].tab)
+def test_saving_the_configuration_restarts_a_running_daemon(gui, monkeypatch):
+    """The daemon reads the file once, when it starts."""
+    stopped, started = [], []
+    monkeypatch.setattr(type(gui.daemon), "is_running", property(lambda self: True))
+    monkeypatch.setattr(gui.daemon, "stop", lambda *a, **k: stopped.append(True))
+    gui.notify_config_changed()
+    assert stopped == [True]
+    monkeypatch.setattr(type(gui.daemon), "is_running", property(lambda self: False))
+    monkeypatch.setattr(gui.daemon, "start",
+                        lambda command, cwd=None: started.append(command))
+    _tab(gui, "RunTab").on_event(Finished(0))
+    gui.root.update()
+    assert len(started) == 1, "started again once the old one had gone"
+    gui.root.update()
+    assert len(started) == 1, "and only once"
 
 
 def test_opening_a_config_file_reads_it(tmp_path, monkeypatch):
@@ -279,7 +243,7 @@ def test_opening_a_config_file_reads_it(tmp_path, monkeypatch):
         pytest.skip(f"no display available for Tk ({exc})")
     root.withdraw()
     try:
-        app = build(root, path)
+        app = build(root, path, monitor=False)
         assert app.document["app"]["loop_hz"] == 3.5
         assert app.config_argument() == str(path.resolve())
     finally:
@@ -302,7 +266,7 @@ def test_a_config_that_is_not_utf_8_still_opens_the_window(tmp_path, monkeypatch
         pytest.skip(f"no display available for Tk ({exc})")
     root.withdraw()
     try:
-        app = build(root, path)
+        app = build(root, path, monitor=False)
         assert "could not be read" in app.config_display.get()
         assert "UTF-8" in app.status._text.get()
         assert app.document  # the built-in defaults, so every tab still works
@@ -415,7 +379,9 @@ def test_a_daemon_that_will_not_start_is_reported(gui):
     run = _tab(gui, "RunTab")
     run.on_event(Failed("could not start daemon: no such file"))
     assert "could not start" in gui.status._text.get()
-    assert str(run.start_button.cget("state")) == "normal"
+    assert run.start_button.winfo_manager() == "grid", "the one time there is a Start"
+    run._set_running(True)
+    assert run.start_button.winfo_manager() == ""
 
 
 def test_the_daemon_is_started_holding_a_stdin_it_stops_on(gui, monkeypatch):
@@ -438,26 +404,6 @@ def test_the_exact_command_is_shown_above_the_output(gui):
     assert "glasslinkxp.main run" in run.output.contents()
 
 
-def test_the_run_tab_offers_debug_output(gui):
-    """It was reported missing because it was only in the header block."""
-    run = _tab(gui, "RunTab")
-    boxes = [child for child in run.winfo_children()[0].winfo_children()
-             if child.winfo_class() == "TCheckbutton"
-             and "Debug" in str(child.cget("text"))]
-    assert boxes, "the Run tab has no debug output checkbox"
-    assert str(boxes[0].cget("variable")) == str(gui.verbose)
-
-
-def test_the_two_debug_switches_are_one_setting(gui):
-    """Two checkboxes that could disagree about one flag is worse than none."""
-    run = _tab(gui, "RunTab")
-    gui.verbose.set(True)
-    boxes = [child for child in run.winfo_children()[0].winfo_children()
-             if child.winfo_class() == "TCheckbutton"
-             and "Debug" in str(child.cget("text"))]
-    assert gui.root.getvar(str(boxes[0].cget("variable"))) in (1, True, "1")
-
-
 def test_debug_output_reaches_the_daemons_command_line(gui, monkeypatch):
     started = {}
     monkeypatch.setattr(gui.daemon, "start",
@@ -474,17 +420,18 @@ def test_debug_output_reaches_the_daemons_command_line(gui, monkeypatch):
     assert "-v" not in started["command"]
 
 
-def test_toggling_debug_output_mid_run_says_it_needs_a_restart(gui):
-    """Silently doing nothing looks exactly like a checkbox that is broken."""
-    run = _tab(gui, "RunTab")
-    run._set_running(True)
-    gui.verbose.set(True)
-    run._verbose_changed()
-    assert "Start" in gui.status._text.get()
-
-    run._set_running(False)
-    run._verbose_changed()
-    assert gui.status._text.get() == "Debug output on."
+def test_switching_debug_output_restarts_a_running_daemon(gui, monkeypatch):
+    """It is on the command line; a switch that did nothing until somebody
+    restarted by hand would look broken, which is how it was reported."""
+    restarts = []
+    monkeypatch.setattr(type(gui.daemon), "is_running", property(lambda self: True))
+    monkeypatch.setattr(gui, "restart_daemon", lambda: restarts.append(True))
+    general = _tab(gui, "GeneralTab")
+    switch = [w for w in _descendants(general) if w.winfo_class() == "TCheckbutton"
+              and "Debug" in str(w.cget("text"))][0]
+    assert str(switch.cget("variable")) == str(gui.verbose)
+    switch.invoke()
+    assert restarts == [True]
 
 
 def test_the_output_pane_does_not_grow_without_limit(gui):
@@ -514,7 +461,7 @@ def _cell_pngs(tmp_path):
 
 def test_status_bar_keeps_its_own_space_when_a_tab_overflows(gui):
     """Whole-window bug, not specific to any one tab: the status bar is
-    packed after the notebook, so a tab wanting more height than the window
+    packed after the pages, so a tab wanting more height than the window
     has left it nothing -- it showed as a 1px sliver, or vanished outright."""
     gui.root.deiconify()
     gui.root.geometry("940x640")
@@ -788,32 +735,22 @@ def test_open_folder_says_so_when_there_is_nothing_there_yet(gui, monkeypatch, t
     assert "nothing there yet" in gui.status._text.get()
 
 
-def test_the_publisher_choice_is_remembered(tmp_path, monkeypatch):
-    """It was read out of the preferences at startup and never written back,
-    so "console" -- the setting somebody deliberately picks while they are
-    still checking the readings -- was forgotten every time."""
-    from glasslinkxp.gui.app import build
-
-    monkeypatch.setattr(prefs, "prefs_path", lambda: tmp_path / "gui.json")
-    monkeypatch.setattr(prefs, "project_root", lambda: tmp_path)
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:  # pragma: no cover
-        pytest.skip(f"no display available for Tk ({exc})")
-    root.withdraw()
-    app = build(root, None)
-    run = _tab(app, "RunTab")
-    assert run.publisher is app.publisher  # one setting, not two variables
-    run.publisher.set("console")
+def test_the_publish_choice_is_remembered(window, tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[app]\nloop_hz = 3.5\n", encoding="utf-8")
+    app = window(path)
+    _tab(app, "GeneralTab").publish_box.invoke()
+    assert app.publish.get() is False
     app.on_close()  # writes the preferences, and destroys its own root
+    assert window(path).publish.get() is False
 
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        reopened = build(root, None)
-        assert _tab(reopened, "RunTab").publisher.get() == "console"
-    finally:
-        root.destroy()
+
+def test_the_update_rate_is_saved_into_the_configuration(gui):
+    general = _tab(gui, "GeneralTab")
+    general.rate.set("12.5")
+    general.save_rate()
+    assert gui.document["app"]["loop_hz"] == 12.5
+    assert "loop_hz = 12.5" in gui.config_path.read_text(encoding="utf-8")
 
 
 # -- the poll loop ---------------------------------------------------------
@@ -1272,7 +1209,7 @@ def test_a_geometry_off_the_edge_of_the_frame_is_refused(gui, tmp_path, monkeypa
 
 @pytest.fixture
 def calibrated(gui, tmp_path):
-    """The Calibrate tab, with a real config file open."""
+    """The Strip position tab, with a real config file open."""
     path = tmp_path / "config.toml"
     configio.save(path, configio.default_document(), backup=False)
     gui.config_path = path
@@ -1431,7 +1368,7 @@ def test_the_colour_table_is_parsed(gui):
 
 
 def test_a_recorded_page_can_be_appended_to_the_pages_file(gui, tmp_path, monkeypatch):
-    """PagesTab is not shown in the notebook (see TAB_CLASSES), but the class
+    """PagesTab is not shown in the menu (see TAB_CLASSES), but the class
     itself is still exercised directly here rather than dropped along with it."""
     from glasslinkxp.gui.tabs import PagesTab
 

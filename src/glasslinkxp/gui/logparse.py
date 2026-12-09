@@ -1,6 +1,6 @@
 """Read the daemon's own log lines back into structured labels.
 
-The Run tab shows a live board of the twelve softkeys, and the numbers on it
+The Monitor tab shows a live board of the twelve softkeys, and the numbers on it
 come from parsing the lines ``cmd_run`` already logs. That is a coupling: this
 module reads a format that ``main._format_row`` writes, and nothing in the
 compiler or the type checker connects the two.
@@ -372,7 +372,7 @@ def classify(line: str) -> str:
     return "plain"
 
 
-#: Lines the daemon logs when a display is not delivering frames. The Run tab
+#: Lines the daemon logs when a display is not delivering frames. The Monitor tab
 #: turns these into a visible state rather than a line that scrolls away,
 #: because "nothing is happening" is the failure a new user hits first.
 _STARVED = re.compile(r"no frames from (?P<display>\S+) after")
@@ -538,7 +538,7 @@ def parse_profile_line(line: str) -> ProfileLine | None:
 # Three things, all produced by radios.py's own format constants:
 #
 # * `run` logs one INFO line when a box's published answer changes
-#   (RADIO_SELECTED / RADIO_UNKNOWN) -- what the Run tab should show;
+#   (RADIO_SELECTED / RADIO_UNKNOWN) -- what the Monitor tab should show;
 # * `run -v` logs one DEBUG line when one display's verdict changes, with each
 #   row's cyan fraction (RADIO_DETAIL);
 # * `dump-radios` prints a block per box (DUMP_REGION / DUMP_ROW /

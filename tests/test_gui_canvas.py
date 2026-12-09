@@ -20,12 +20,12 @@ from glasslinkxp.strip import cell_rects
 
 tk = pytest.importorskip("tkinter")
 
-FRAME_W, FRAME_H = 1280, 800
+FRAME_W, FRAME_H = 1280, 960
 
 
 @pytest.fixture
 def editor(tmp_path, monkeypatch):
-    """A mapped window on the Calibrate tab, with a picture loaded."""
+    """A mapped window on the Strip position tab, with a picture loaded."""
     from PIL import Image
 
     from glasslinkxp.gui.app import build
@@ -43,9 +43,9 @@ def editor(tmp_path, monkeypatch):
     except tk.TclError as exc:  # pragma: no cover - depends on the machine
         pytest.skip(f"no display available for Tk ({exc})")
     root.geometry("1200x900+0+0")
-    app = build(root, None)
-    calibrate = root.nametowidget(app.notebook.tabs()[tabs.tab_index("CalibrateTab")])
-    app.notebook.select(tabs.tab_index("CalibrateTab"))
+    app = build(root, None, monitor=False)
+    calibrate = tabs.tab_widget(app, "CalibrateTab")
+    app.select_tab(tabs.tab_index("CalibrateTab"))
     calibrate.out.set(str(out))
     calibrate.display.set("pfd")
     calibrate.refresh()
@@ -193,6 +193,10 @@ def test_the_green_boxes_are_the_ones_split_cells_slices(editor, geometry):
     _app, calibrate = editor
     calibrate.set_geometry(geometry)
     calibrate.app.root.update()
+    # Moving the strip can resize the canvas (the close-up beside it reflows),
+    # and a resize redraws after a debounce. Read what is on screen once that
+    # redraw has happened, not the frame before it.
+    calibrate.picture.redraw()
 
     real = sorted(
         (r.x, r.y, r.w, r.h) for r in cell_rects((FRAME_H, FRAME_W, 3), geometry)
@@ -258,7 +262,7 @@ def test_the_arrow_keys_nudge_whatever_the_step_is_about(editor):
     calibrate._arrow(event, 0, 1)          # Right: the left edge, on step 1
     after = geo.strip_pixels(calibrate._geometry, FRAME_W, FRAME_H)
     assert after[0] == before[0] + 1
-    assert app.notebook.select() == str(calibrate)
+    assert app.pages.current() is calibrate
 
 
 def test_the_arrow_keys_keep_out_of_entry_boxes(editor):
@@ -394,5 +398,5 @@ def test_the_check_is_debounced_rather_than_run_on_every_drag(editor):
 def test_the_editor_says_what_the_numbers_mean_in_pixels(editor):
     _app, calibrate = editor
     calibrate.set_geometry(replace(StripGeometry(), x=0.05, y=0.915, w=0.9, h=0.055))
-    assert "1280x800" in calibrate.pixels.cget("text")
-    assert "1152x44" in calibrate.pixels.cget("text")
+    assert "1280x960" in calibrate.pixels.cget("text")
+    assert "1152x53" in calibrate.pixels.cget("text")

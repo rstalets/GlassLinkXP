@@ -89,29 +89,29 @@ Where the labels are published. Leave empty for glasslinkxp/softkey/<name>. Chan
 
 ## Softkey strip position — `[display.<name>.geometry]`
 
-Where the strip sits inside the window, as fractions of the window (0-1) so it survives a resize. Set these from the Calibrate tab rather than by hand: the overlay picture shows you immediately whether each box sits around exactly one label.
+Where the strip sits inside the window, as fractions of the window (0-1) so it survives a resize. Set these on the Strip position page rather than by hand: the overlay picture shows you immediately whether each box sits around exactly one label.
 
 ### `x`
 
-*Left edge* — a number. Default: `0.05`.
+*Left edge* — a number. Default: `0.1413053`.
 
 Fraction across the window where the strip starts.
 
 ### `y`
 
-*Top edge* — a number. Default: `0.915`.
+*Top edge* — a number. Default: `0.8712807`.
 
 Fraction down the window where the strip starts.
 
 ### `w`
 
-*Width* — a number. Default: `0.9`.
+*Width* — a number. Default: `0.7195503`.
 
 Fraction of the window width the strip covers.
 
 ### `h`
 
-*Height* — a number. Default: `0.055`.
+*Height* — a number. Default: `0.0243881`.
 
 Fraction of the window height the strip covers.
 
@@ -123,13 +123,13 @@ How many softkeys the strip is split into. The G1000 has 12.
 
 ### `cell_pad_x`
 
-*Side trim* — a number. Default: `0.1`.
+*Side trim* — a number. Default: `0.05`.
 
 Fraction of each cell trimmed off the left and right before reading, to keep the neighbouring cell's label out of the crop.
 
 ### `cell_pad_y`
 
-*Top/bottom trim* — a number. Default: `0.12`.
+*Top/bottom trim* — a number. Default: `0.04`.
 
 Fraction of the strip height trimmed off the top and bottom.
 

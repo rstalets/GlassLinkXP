@@ -18,6 +18,10 @@ dependencies = [
     # a hand-written, commented file the GUI only adds a [radios] table to.
     # tomlkit edits a document in place and keeps everything it did not touch.
     "tomlkit>=0.12,<0.14",
+    # The window's dark theme (Sun Valley, Windows 11 style) over the ttk
+    # widgets the GUI already uses. Pure Python plus Tcl and images, no build
+    # step; works under the Tk 9 that uv's Python ships.
+    "sv-ttk>=2.6,<3",
     # The notification-area icon the window can close to, so monitoring
     # carries on with no window open. On Windows it is pure ctypes over
     # Shell_NotifyIcon and draws its icon with Pillow, which is already here.

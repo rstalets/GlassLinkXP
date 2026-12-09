@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import StripGeometry
+from .config import DEFAULT_WINDOW_SIZE, StripGeometry
 
 LOG = logging.getLogger(__name__)
 
@@ -211,7 +211,7 @@ def _fit_font(draw: ImageDraw.ImageDraw, text: str, max_w: int, start: int) -> I
 def render_frame(
     labels: list[str],
     geom: StripGeometry | None = None,
-    size: tuple[int, int] = (1280, 800),
+    size: tuple[int, int] = DEFAULT_WINDOW_SIZE,
     selected: int | None = None,
     cyan_indices: tuple[int, ...] = (),
     noise: float = 2.5,
@@ -271,8 +271,13 @@ def render_frame(
         x1 = sx + int(round((index + 1) * cell_w))
         fill_name = fills.get(index, "black")
         if fill_name != "black":
+            # The full height of the strip and nearly its width, as the G1000
+            # draws a highlighted key: inside the measured cell trims (5% of a
+            # ~77 px cell, 4% of a 23 px strip), so the crop never sees the
+            # highlight's edge. An inset of a few pixels each way left a dark
+            # border inside the crop, read as ink on all four edges.
             draw.rectangle(
-                [x0 + 4, sy + 3, x1 - 4, sy + sh - 3],
+                [x0 + 2, sy, x1 - 2, sy + sh],
                 fill=_scale(CELL_BACKGROUNDS[fill_name], dim),
             )
         if not label:

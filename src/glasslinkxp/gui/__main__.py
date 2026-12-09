@@ -15,8 +15,8 @@ import sys
 from . import launch
 
 
-TRAY_HELP = ("start hidden in the notification area and start monitoring with the Run tab's "
-             "saved settings -- what the Windows login entry runs")
+TRAY_HELP = ("start hidden in the notification area, monitoring with the saved settings "
+             "-- what the Windows login entry runs")
 
 
 def build_parser() -> argparse.ArgumentParser:

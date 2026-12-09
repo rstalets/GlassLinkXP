@@ -73,8 +73,9 @@ EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".bak")
 #: display of that aircraft and checked there. Any other profile in a
 #: developer's src/profiles/ is a profile for *their* aircraft, and a zip that
 #: carried it would apply their pages to a stranger's aircraft. A shipped
-#: profile carries pages only, never [radios]: a rectangle is a guess about
-#: somebody else's pop-out.
+#: profile's [radios] must be measured on live pop-outs at the default
+#: window_management size, as sr22.toml's are; test_packaging.py holds them
+#: to that size.
 PROFILES_DIR = "profiles"
 SHIPPED_PROFILES = frozenset({"example.toml", "sr22.toml"})
 

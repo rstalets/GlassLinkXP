@@ -211,6 +211,15 @@ def test_the_pointer_finds_the_handle_it_is_on():
     assert geo.handle_at(60, 40, rect) is None
 
 
+def test_the_middle_of_a_thin_box_moves_it_rather_than_grabbing_an_edge():
+    """The measured strip is ~10 px tall on screen: its centre is within the
+    default reach of both the top and bottom handles."""
+    rect = (100, 300, 700, 310)
+    assert geo.handle_at(400, 305, rect) is None
+    assert geo.handle_at(400, 299, rect) == "n"   # just outside the top edge
+    assert geo.handle_at(400, 312, rect) == "s"
+
+
 def test_dragging_a_corner_leaves_the_opposite_corner_alone():
     width, height = FRAME
     g = geo.geometry_from_pixels(StripGeometry(), 100, 100, 500, 300, width, height)

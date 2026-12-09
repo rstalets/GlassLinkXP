@@ -41,8 +41,8 @@ def aircraft(tmp_path, monkeypatch):
     except tk.TclError as exc:  # pragma: no cover - depends on the machine
         pytest.skip(f"no display available for Tk ({exc})")
     root.withdraw()
-    app = build(root, config)
-    tab = root.nametowidget(app.notebook.tabs()[tabs.tab_index("AircraftTab")])
+    app = build(root, config, monitor=False)
+    tab = tabs.tab_widget(app, "AircraftTab")
     yield app, tab, folder
     root.destroy()
 
@@ -159,7 +159,7 @@ def test_switching_a_profile_on_keeps_its_comments(aircraft):
 
 
 def test_the_profile_the_running_daemon_chose_is_marked(aircraft, tmp_path):
-    """Read from run's own log line, through the Run tab that owns the output."""
+    """Read from run's own log line, through the Monitor tab that owns the output."""
     from test_gui_logparse import _profile_log_lines
 
     from glasslinkxp.profiles import AircraftIdentity
@@ -168,7 +168,7 @@ def test_the_profile_the_running_daemon_chose_is_marked(aircraft, tmp_path):
     (tmp_path / "elsewhere").mkdir()
     (line,) = _profile_log_lines(tmp_path / "elsewhere", [AircraftIdentity("E55P", "x.acf")],
                                  profile_keys=("example",))
-    run = app.root.nametowidget(app.notebook.tabs()[tabs.tab_index("RunTab")])
+    run = tabs.tab_widget(app, "RunTab")
     run._set_running(True)
     run.on_event(Line(line))
     assert tab.live_text.get() == "E55P (x.acf): profile 'example'"
@@ -184,8 +184,8 @@ def test_draw_its_boxes_opens_the_nav_com_tab_on_that_profile(aircraft):
     tab.tree.selection_set("example")
     app.root.update()
     tab._to_radios()
-    radios = app.root.nametowidget(app.notebook.tabs()[tabs.tab_index("RadiosTab")])
-    assert app.notebook.index("current") == tabs.tab_index("RadiosTab")
+    radios = tabs.tab_widget(app, "RadiosTab")
+    assert app.pages.current_index() == tabs.tab_index("RadiosTab")
     assert radios.target_key() == "example"
 
 
@@ -201,7 +201,7 @@ def _edit(tab, key, note="# my note\n"):
 
 def _boxes_saved_from_the_nav_com_tab(app, key, monkeypatch, asked):
     """Record a page, draw its NAV/COM boxes, Save there -- as reported."""
-    radios = app.root.nametowidget(app.notebook.tabs()[tabs.tab_index("RadiosTab")])
+    radios = tabs.tab_widget(app, "RadiosTab")
     radios.check = lambda: None
     radios.select_target(key)
     radios._regions[("pfd", "com")] = (0.70, 0.01, 0.15, 0.09)
