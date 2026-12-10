@@ -1026,11 +1026,16 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
     """Print a [[screen]] block for whatever is on screen right now.
 
     Authoring a page by hand means typing twelve labels correctly; this reads
-    them off the display instead. Cells that read confidently become the match
-    set, everything else is listed for you to correct -- which is the right way
-    round, because the confident cells are exactly the ones that should
-    identify the page.
+    them off the display instead. Every cell that read becomes a label; the
+    few most confident become the match set (``screens.choose_match_cells``),
+    and anything read below the floor is listed for you to correct. Only a
+    few, because every match cell must read confidently on the same frame
+    for the page to be found -- a match set of the whole page makes the page
+    hardest to find exactly when a cell is reading badly, which is the only
+    time lookup is asked.
     """
+    from .screens import MATCH_CELLS, choose_match_cells, page_labels
+
     display = config.display(args.display)
     if display is None:
         LOG.error("no display %r in the config", args.display)
@@ -1047,19 +1052,20 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
             source.close()
 
     floor = config.ocr.screen_match_confidence
-    confident = {c.index + 1: c.text for c in result.cells
-                 if c.text and not c.blank and c.confidence >= floor}
+    match = choose_match_cells(result.cells, floor)
     shaky = {c.index + 1: (c.text, c.confidence) for c in result.cells
              if not c.blank and c.confidence < floor}
 
     print(f"\n[[screen]]")
     print(f'name = "{args.name}"')
     print(f'display = "{display.key}"')
-    if confident:
-        print("match = { " + ", ".join(f'{k} = "{v}"' for k, v in sorted(confident.items())) + " }")
+    if match:
+        print(f"# match: the {MATCH_CELLS} most confident keys at most, never a highlighted one.")
+        print("# Swap in another if one of these changes on this page (a mode key, DCLTR).")
+        print("match = { " + ", ".join(f'{k} = "{v}"' for k, v in sorted(match.items())) + " }")
     else:
         print("# nothing read confidently enough to identify this page")
-    labels = {c.index + 1: c.text for c in result.cells if c.text and not c.blank}
+    labels = page_labels(result.cells)
     print("labels = { " + ", ".join(f'{k} = "{v}"' for k, v in sorted(labels.items())) + " }")
 
     if shaky:
@@ -1067,7 +1073,7 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
               f"{floor:.0f}% and may be wrong:")
         for cell, (text, confidence) in sorted(shaky.items()):
             print(f"#   cell {cell}: {text!r} at {confidence:.0f}%")
-        print("# Correct them in `labels` above, and drop them from `match`.")
+        print("# Correct them in `labels` above; none of them is in `match`.")
     print()
     return 0
 

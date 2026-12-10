@@ -312,6 +312,18 @@ had never been measured and sat on the bezel. The synthetic frames are drawn
 at `DEFAULT_WINDOW_SIZE` with this geometry so the test suite exercises the
 numbers that ship. Do not change them from a screenshot.
 
+**A page's `match` is two or three keys, never the page.** `labels` is the
+whole page; `match` is the few keys that say which page it is. Every match key
+must read above `screen_match_confidence` on the same frame, and lookup only
+runs on frames where some cell read badly -- so a page matched on all its
+confident keys is lost the moment its weakest one dips, which is exactly when
+it was needed. The SR22 profile shipped that way, copied from what
+`screen-template` then printed (every confident cell). The command now
+proposes at most `screens.MATCH_CELLS`, and `test_packaging.py` holds every
+shipped page to it. Choose match keys from a live `-v` reading: clean, well
+above the floor, and constant while the page is up -- not a mode key whose
+highlight follows the aircraft, not DCLTR, which changes label in place.
+
 **A label missing from `labels.txt` costs more than a wrong reading.** It is
 reported raw, which is usually right, so it looks harmless -- but it can never
 score an exact match, so it never stops the ladder early and walks every

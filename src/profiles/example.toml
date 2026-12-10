@@ -60,8 +60,12 @@ enabled = false
 
 # The aircraft's softkey pages, in exactly the screens.toml format:
 #   match   cells that must all read exactly this, confidently, to identify
-#           the page
-#   labels  what the page shows; used only for cells OCR was unsure about
+#           the page. Two or three keys that read cleanly and never change
+#           while the page is up -- not the whole page: every one has to read
+#           confidently on the same frame, and lookup is only asked on frames
+#           where something read badly.
+#   labels  what the page shows, keys that read badly included -- those are
+#           the ones it is for; used only for cells OCR was unsure about
 # Cells are numbered from 1. The labels below illustrate the format; they are
 # not a real page of any aircraft.
 
