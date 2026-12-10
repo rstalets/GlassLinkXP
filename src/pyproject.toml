@@ -111,3 +111,4 @@ packages = ["glasslinkxp", "glasslinkxp.gui"]
 
 [tool.setuptools.package-data]
 glasslinkxp = ["labels.txt", "screens.toml", "VERSION"]
+"glasslinkxp.gui" = ["glasslinkxp.ico", "glasslinkxp.png"]

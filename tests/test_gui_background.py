@@ -26,7 +26,7 @@ class FakeBackend:
         self.started = dict(title=title, entries=entries)
         self.on_action, self.on_ready, self.on_failed = on_action, on_ready, on_failed
 
-    def update(self, *, title, image, entries):
+    def update(self, *, title, entries):
         self.updates.append(dict(title=title, entries=entries))
 
     def notify(self, message):
@@ -132,7 +132,6 @@ def test_the_icon_shows_what_the_run_tab_shows(window):
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: monitoring"
     run.on_event(Line("WARNING glasslinkxp: no frames from mfd after 4s. The window must"))
     assert window.backend.updates[-1]["title"] == f"GlassLinkXP: {run.state_text.get()}"
-    assert app.tray.state.level == "warning"
     run.on_event(Finished(0))
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: stopped"
 
@@ -167,7 +166,7 @@ def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window
 
     run.on_event(Line(_monitor_log_lines()[0]))         # X-Plane goes away
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: Waiting for X-Plane"
-    assert app.tray.state.level == "waiting"
+    assert app.tray.state.waiting
     assert run.state_text.get() == "Waiting for X-Plane"
     # Seen live: with X-Plane quit the Monitor tab still said "COM 1 (pfd), NAV 1
     # (mfd)" over the last frame's labels, as if both were current.

@@ -21,54 +21,40 @@ from glasslinkxp.gui import tray
 
 def test_stopped_says_so():
     assert tray.tooltip(tray.TrayState()) == "GlassLinkXP: stopped"
-    assert tray.TrayState().level == "stopped"
 
 
 def test_running_with_nothing_more_to_say_reads_as_monitoring():
     # The Monitor tab's own line is "Running"; "monitoring" is what the menu calls it.
     state = tray.TrayState(running=True, detail="Running")
     assert tray.tooltip(state) == "GlassLinkXP: monitoring"
-    assert state.level == "running"
 
 
 def test_the_run_tabs_line_is_what_the_tooltip_shows():
-    state = tray.TrayState(running=True, healthy=False, detail="No frames from mfd")
+    state = tray.TrayState(running=True, detail="No frames from mfd")
     assert tray.tooltip(state) == "GlassLinkXP: No frames from mfd"
-    assert state.level == "warning"
 
 
-def test_saved_frames_are_called_out_and_coloured_as_a_warning():
+def test_saved_frames_are_called_out():
     """Somebody who tried the test frames and then turned on start-at-login
     would otherwise be "monitoring" a folder of pictures every day."""
     state = tray.TrayState(running=True, offline=True)
     assert "saved frames" in tray.tooltip(state)
-    assert state.level == "warning"
 
 
 def test_the_tooltip_always_fits_the_windows_buffer():
     """szTip is WCHAR[128]: pystray hands the title to ctypes, which raises on
     a longer one -- on the icon's own thread, where nobody would see it."""
-    state = tray.TrayState(running=True, healthy=False, detail="No frames from " + "x" * 400,
+    state = tray.TrayState(running=True, detail="No frames from " + "x" * 400,
                            offline=True)
     text = tray.tooltip(state)
     assert len(text) <= tray.TOOLTIP_MAX < 128
     assert text.endswith("...")
 
 
-def test_every_level_has_its_own_colour():
-    levels = {"stopped", "waiting", "running", "warning"}
-    assert set(tray.ICON_COLORS) == levels
-    assert len(set(tray.ICON_COLORS.values())) == len(levels)
-    from glasslinkxp.gui import status
-
-    assert {status.STOPPED, status.WAITING, status.RUNNING, status.WARNING} == levels
-
-
 def test_the_tooltip_names_the_aircraft_and_the_radio_rows():
     state = tray.TrayState(running=True, detail="Running", aircraft="SR22 (sr22)",
                            radios="COM1 NAV2")
     assert tray.tooltip(state) == "GlassLinkXP: monitoring \u00b7 SR22 (sr22) \u00b7 COM1 NAV2"
-    assert state.level == "running"
 
 
 def test_waiting_for_x_plane_says_only_that():
@@ -76,12 +62,6 @@ def test_waiting_for_x_plane_says_only_that():
     state = tray.TrayState(running=True, detail="Waiting for X-Plane", waiting=True,
                            aircraft="SR22", radios="COM1")
     assert tray.tooltip(state) == "GlassLinkXP: Waiting for X-Plane"
-    assert state.level == "waiting"
-
-
-def test_waiting_is_not_a_warning_but_a_starved_display_is():
-    assert tray.TrayState(running=True, waiting=True).level == "waiting"
-    assert tray.TrayState(running=True, waiting=True, healthy=False).level == "warning"
 
 
 def test_a_tooltip_too_long_for_the_buffer_drops_the_extras_before_cutting_words():
@@ -94,25 +74,12 @@ def test_a_tooltip_too_long_for_the_buffer_drops_the_extras_before_cutting_words
     assert tray.tooltip(state) == "GlassLinkXP: monitoring"
 
 
-@pytest.mark.parametrize("level", sorted(tray.ICON_COLORS))
-def test_the_icon_is_drawn_in_its_levels_colour(level):
-    image = tray.draw_icon(level, size=64)
-    assert image.size == (64, 64)
+def test_the_icon_is_the_shipped_one_whatever_the_state():
+    """One icon: what the daemon is doing is the tooltip's job."""
+    image = tray.load_icon()
     assert image.mode == "RGBA"
-    expected = tray.ICON_COLORS[level].lstrip("#")
-    rgb = tuple(int(expected[i:i + 2], 16) for i in (0, 2, 4))
-    # Inside the rounded square, clear of the letter.
-    assert image.getpixel((32, 4))[:3] == rgb
-    # The letter is there: some pixel is (near) white.
-    pixels = image.load()
-    assert any(min(pixels[x, y][:3]) > 200 for x in range(64) for y in range(64))
-    # The corner is transparent, so the square's rounding shows.
-    assert image.getpixel((0, 0))[3] == 0
-
-
-def test_an_unknown_level_is_drawn_as_stopped_rather_than_failing():
-    image = tray.draw_icon("nonsense", size=32)
-    assert image.size == (32, 32)
+    assert image.size == (256, 256)
+    assert image.getpixel((0, 0))[3] == 0, "the rounded corner is transparent"
 
 
 # -- the menu ------------------------------------------------------------------
@@ -239,8 +206,8 @@ class FakeBackend:
         self.started = dict(title=title, image=image, entries=entries)
         self.on_action, self.on_ready, self.on_failed = on_action, on_ready, on_failed
 
-    def update(self, *, title, image, entries):
-        self.updates.append(dict(title=title, image=image, entries=entries))
+    def update(self, *, title, entries):
+        self.updates.append(dict(title=title, entries=entries))
 
     def notify(self, message):
         self.notes.append(message)
@@ -425,8 +392,8 @@ def test_the_adapter_runs_updates_notifies_and_stops_an_icon():
     icon = backend._icon
     assert _wait_for(posted) == [tray.READY]
     assert icon.visible is True
-    backend.update(title="t2", image="img2", entries=tray.menu(tray.TrayState(running=True)))
-    assert (icon.title, icon.icon) == ("t2", "img2")
+    backend.update(title="t2", entries=tray.menu(tray.TrayState(running=True)))
+    assert (icon.title, icon.icon) == ("t2", "img"), "the tooltip changes, the picture never"
     assert [i.text for i in icon.menu.items if hasattr(i, "text")][1] == "Stop monitoring"
     backend.notify("hello")
     assert icon.notes == [("GlassLinkXP", "hello")]
@@ -464,9 +431,9 @@ def test_an_unchanged_menu_is_not_rebuilt():
                   on_ready=lambda: None, on_failed=lambda _w: None)
     icon = backend._icon
     first = icon.menu
-    backend.update(title="t2", image="i2", entries=tray.menu(tray.TrayState(running=True)))
+    backend.update(title="t2", entries=tray.menu(tray.TrayState(running=True)))
     assert icon.menu is first and icon.title == "t2"
-    backend.update(title="t3", image="i3", entries=tray.menu(tray.TrayState()))
+    backend.update(title="t3", entries=tray.menu(tray.TrayState()))
     assert icon.menu is not first
     backend.stop()
 

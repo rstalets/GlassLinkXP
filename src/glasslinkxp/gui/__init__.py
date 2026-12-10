@@ -22,6 +22,13 @@ import os
 import sys
 from pathlib import Path
 
+#: The app's icon, shipped beside this file. The .ico (16 to 256 px, each size
+#: drawn for its size rather than scaled from the largest) is the window's on
+#: Windows and the desktop shortcut's; the 256 px PNG is the window's
+#: elsewhere, where Tk cannot read an .ico, and the notification-area icon's.
+ICON_ICO = Path(__file__).resolve().parent / "glasslinkxp.ico"
+ICON_PNG = Path(__file__).resolve().parent / "glasslinkxp.png"
+
 TK_MISSING = """\
 The graphical interface needs Python's Tk support, which this Python does not
 have.

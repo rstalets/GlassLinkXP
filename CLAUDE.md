@@ -98,7 +98,8 @@ src/glasslinkxp/
                 version has, on update (see migrate-config)
   gui/          the window (see docs/GUI.md): a dark theme (theme.py, sv-ttk),
                 a menu of sections down the left over the tabs (widgets.py's
-                NavMenu and PageBook), the daemon started on opening and
+                NavMenu and PageBook), Windows' own title bar asked to draw
+                dark (titlebar.py), the daemon started on opening and
                 restarted on every saved change (app.py), the calibration
                 editor where the strip is drawn on the frame with the mouse,
                 the Setup page's live checks (wizard.py: no Tk in it), and running
@@ -112,7 +113,7 @@ src/glasslinkxp/
                 status.py, the one place the daemon's state lines are kept
                 for the Monitor tab, Setup, those two tabs, the header and the
                 tray. Only app.py, tabs.py, widgets.py and theme.py import Tk;
-                the rest, geometry.py,
+                the rest, geometry.py, titlebar.py,
                 wizard.py, status.py, profileio.py and the four above
                 included, is tested without a display
 ```
@@ -348,8 +349,9 @@ resizing and placement, the installer scripts, anything touching a live
 X-Plane, and these in the GUI -- `pythonw.exe`, the daemon reading end of
 file on its stdin pipe when the GUI closes it or dies (and the
 `CTRL_BREAK_EVENT` fallback behind it), `os.startfile`, the pystray icon itself,
-the `winreg` Run entry, the named mutex, and the AppUserModelID `appid.py`
-sets. The tray's decisions, the
+the `winreg` Run entry, the named mutex, the AppUserModelID `appid.py`
+sets, and the DWM calls that colour the title bar (`titlebar.py`). The tray's
+decisions, the title bar's requests, the
 login command line and the single-instance hand-over are tested against
 fakes; the calls that reach Windows are not.
 

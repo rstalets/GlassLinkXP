@@ -18,6 +18,7 @@ file restarts it, because the daemon reads the file once, when it starts.
 
 from __future__ import annotations
 
+import logging
 import queue
 import sys
 import tkinter as tk
@@ -27,10 +28,12 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from ..config import ConfigError
-from . import autostart, commands, configio, prefs, status, theme, tray
+from . import ICON_ICO, ICON_PNG, autostart, commands, configio, prefs, status, theme, titlebar, tray
 from .logparse import classify
 from .runner import CommandRunner, Event, Failed, Finished, Line, Started
 from .widgets import NavMenu, OutputPane, PageBook, Pill, Section, StatusBar
+
+LOG = logging.getLogger("glasslinkxp.gui")
 
 #: How often the UI drains the child processes' output. 20 Hz: fast enough
 #: that the log reads as live next to a 28 Hz daemon, slow enough that the
@@ -152,6 +155,9 @@ class GuiApp:
 
     def _build(self, sections: tuple[Section, ...]) -> None:
         self.root.title(TITLE)
+        # Held on self: Tk drops an image Python no longer references, and
+        # the icon would go blank.
+        self.icon_image = set_window_icon(self.root)
         self.root.minsize(980, 660)
         geometry = str(self.prefs.get("window") or "")
         if geometry:
@@ -160,7 +166,11 @@ class GuiApp:
             except tk.TclError:
                 pass
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Map>", self._on_map, add="+")
 
+        # The window's own title bar carries the name (and, on Windows, is
+        # drawn in this same colour -- see titlebar.py), so the header below
+        # it holds only the menu button and the two pills.
         header = tk.Frame(self.root, background=theme.CHROME, height=48)
         header.pack(fill="x", side="top")
         self.menu_button = tk.Label(header, text="\u2630", font=theme.ICON_FONT,
@@ -168,8 +178,6 @@ class GuiApp:
                                     padx=14, pady=8, cursor="hand2")
         self.menu_button.pack(side="left")
         self.menu_button.bind("<Button-1>", lambda _e: self.toggle_menu())
-        tk.Label(header, text=TITLE, font=theme.HEADING_FONT, background=theme.CHROME,
-                 foreground=theme.TEXT).pack(side="left", padx=(2, 0))
         self.state_pill = Pill(header)
         self.state_pill.pack(side="right", padx=(6, 14), pady=8)
         self.aircraft_pill = Pill(header)
@@ -189,6 +197,16 @@ class GuiApp:
         self.pages.pack(side="left", fill="both", expand=True)
         self.menu.set_collapsed(bool(self.prefs.get("menu_collapsed")))
         self._show_header()
+
+    def _on_map(self, event: tk.Event) -> None:
+        """The window came on screen: have Windows draw its title bar dark."""
+        # A binding on the root is also run for every child's Map.
+        if event.widget is not self.root:
+            return
+        try:
+            titlebar.apply(self.root, theme.CHROME, theme.TEXT)
+        except Exception:  # noqa: BLE001 - a white title bar is no reason to fail
+            LOG.exception("could not set the title bar colour")
 
     def toggle_menu(self) -> None:
         """The hamburger: fold the menu to its icons, or open it out again."""
@@ -642,14 +660,14 @@ class GuiApp:
         for callback in list(self._status_listeners):
             callback()
 
-    def monitoring_changed(self, running: bool, healthy: bool = True, detail: str = "",
+    def monitoring_changed(self, running: bool, detail: str = "",
                            *, waiting: bool = False, aircraft: str = "",
                            radios: str = "") -> None:
         """The Monitor tab's view of the daemon changed; show it on the icon."""
         if self.tray is None:
             return
         self.tray.update(tray.TrayState(
-            running=running, healthy=healthy, detail=detail,
+            running=running, detail=detail,
             offline=running and self.daemon_offline,
             waiting=waiting, aircraft=aircraft, radios=radios,
         ))
@@ -735,6 +753,26 @@ class GuiApp:
             "menu_collapsed": bool(self.menu.collapsed),
         })
         prefs.save(self.prefs)
+
+
+def set_window_icon(root: tk.Tk, *, platform: str = sys.platform) -> tk.PhotoImage | None:
+    """Put the app's icon on every window, in place of Tk's feather.
+
+    On Windows the .ico, which carries a drawing for each size the title bar,
+    the taskbar and Alt-Tab ask for; elsewhere the PNG, as Tk reads no .ico
+    there. Returns the PNG's image, which the caller must keep a reference to.
+    A missing or unreadable file costs the icon, not the window.
+    """
+    try:
+        if platform == "win32":
+            root.iconbitmap(default=str(ICON_ICO))
+            return None
+        image = tk.PhotoImage(master=root, file=str(ICON_PNG))
+        root.iconphoto(True, image)
+        return image
+    except tk.TclError:
+        LOG.exception("could not set the window icon")
+        return None
 
 
 def build(root: tk.Tk, config_path: str | Path | None = None, *,

@@ -14,7 +14,8 @@
          prebuilt Windows tesserocr wheel -- from the hash-checked lockfile.
       3. Fetches eng.traineddata (Tesseract's language data) and points
          TESSDATA_PREFIX at it for your Windows account.
-      4. Adds a "GlassLinkXP" shortcut on the desktop, pointing at the window.
+      4. Adds a "GlassLinkXP" shortcut on the desktop, pointing at the window
+         and wearing the app's icon.
       5. Offers to install the X-Plane side: XPPython3, if that copy of
          X-Plane does not already have it, and then the dataref plugin.
 
@@ -348,6 +349,10 @@ $shortcut = $wsh.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $Target 'glasslinkxp-gui.cmd'
 $shortcut.WorkingDirectory = $Target
 $shortcut.Description = 'GlassLinkXP -- live G1000 softkey labels on a Stream Deck'
+# The window's own icon, so the desktop matches the window and the tray
+# rather than showing the .cmd launcher's.
+$iconPath = Join-Path $Target 'glasslinkxp\gui\glasslinkxp.ico'
+if (Test-Path $iconPath) { $shortcut.IconLocation = "$iconPath,0" }
 $shortcut.Save()
 Write-Ok "shortcut: $shortcutPath"
 

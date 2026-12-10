@@ -797,6 +797,20 @@ live X-Plane* above for the ones since run:
   not at all has not been checked -- the verdict sentence says the row either
   way. The tooltip's `·` separator is passed to `Shell_NotifyIconW` as a
   WCHAR string by pystray, which should show it; nobody has hovered over it.
+* **The dark title bar and the window icon.** `gui/titlebar.py`'s
+  `DwmSetWindowAttribute` and `SetWindowPos` calls have never run: the tests
+  check which attributes are asked for, with which values, on which handle,
+  and that a refusal is logged, all against a fake. The attribute numbers come
+  from Microsoft's `DWMWINDOWATTRIBUTE` reference and community reports, not
+  from a Windows anyone here has used -- in particular the fallback to 19 on
+  Windows 10 before 20H1, and whether the frame repaints without a resize. The
+  window icon was checked under Xvfb only, which takes the PNG; the Windows
+  path (`wm iconbitmap -default` with the `.ico`) has run only against a fake,
+  and which size Windows picks for the title bar, the taskbar and Alt-Tab under
+  `pythonw.exe` with the AppUserModelID `appid.py` sets has not been seen. The
+  desktop shortcut points at the shipped `glasslinkxp.ico`; how Explorer
+  shows it, and how pystray renders the PNG in the notification area, have
+  not been seen.
 * **Windows Graphics Capture** (`WgcCapture`). The `windows-capture` callback
   wiring, the BGRA frame layout, `draw_border=False` behaviour on Windows 10
   vs 11, and capture of an occluded X-Plane pop-out are all unexercised.

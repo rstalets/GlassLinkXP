@@ -461,7 +461,7 @@ class RunTab(Tab):
                 board.set_idle("...")
         self._boards_waiting = waiting
         self.app.monitoring_changed(
-            current.running, healthy=current.level != status.WARNING,
+            current.running,
             detail=current.state_line() if current.running else "",
             waiting=current.level == status.WAITING,
             aircraft=current.aircraft_short(), radios=current.radio_short(),
