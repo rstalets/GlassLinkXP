@@ -14,7 +14,9 @@
          prebuilt Windows tesserocr wheel -- from the hash-checked lockfile.
       3. Fetches eng.traineddata (Tesseract's language data) and points
          TESSDATA_PREFIX at it for your Windows account.
-      4. Adds a "GlassLinkXP" shortcut on the desktop, pointing at the window.
+      4. Adds a "GlassLinkXP" shortcut on the desktop, pointing at the window
+         and wearing the app's icon (glasslinkxp.ico, drawn by the app into
+         its own folder).
       5. Offers to install the X-Plane side: XPPython3, if that copy of
          X-Plane does not already have it, and then the dataref plugin.
 
@@ -334,6 +336,16 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         Write-Warn2 'this Python has no Tk support -- the window will not open. The command'
         Write-Warn2 'line still works: glasslinkxp.cmd --help'
     }
+
+    # The shortcut's icon, drawn by the app itself (gui/icon.py), so the
+    # desktop shows the same mark as the window and the tray rather than the
+    # .cmd launcher's. Written here, not shipped: the repository holds no
+    # binary art. Failing costs only the icon, so it warns and carries on.
+    $iconPath = Join-Path $Target 'glasslinkxp.ico'
+    & $venvPython -m glasslinkxp.gui.icon $iconPath
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn2 'could not draw the app icon; the shortcut keeps the default one.'
+    }
 }
 finally { Pop-Location }
 
@@ -348,6 +360,7 @@ $shortcut = $wsh.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $Target 'glasslinkxp-gui.cmd'
 $shortcut.WorkingDirectory = $Target
 $shortcut.Description = 'GlassLinkXP -- live G1000 softkey labels on a Stream Deck'
+if (Test-Path $iconPath) { $shortcut.IconLocation = "$iconPath,0" }
 $shortcut.Save()
 Write-Ok "shortcut: $shortcutPath"
 

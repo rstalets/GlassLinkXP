@@ -158,8 +158,7 @@ class GuiApp:
         # The app's mark in place of Tk's feather, for the title bar, the
         # taskbar and Alt-Tab. Held on self: Tk drops an image Python no
         # longer references, and the icon would go blank.
-        self.icons = [tk.PhotoImage(master=self.root,
-                                    data=icon.png(theme.ACCENT, size, ink=theme.CHROME))
+        self.icons = [tk.PhotoImage(master=self.root, data=icon.window_png(size))
                       for size in icon.WINDOW_SIZES]
         self.root.iconphoto(True, *self.icons)
         self.root.minsize(980, 660)

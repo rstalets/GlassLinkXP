@@ -798,7 +798,9 @@ live X-Plane* above for the ones since run:
   window icon was checked under Xvfb only (`wm iconphoto` takes every size);
   which size Windows picks for the title bar, the taskbar and Alt-Tab under
   `pythonw.exe` with the AppUserModelID `appid.py` sets has not been seen. The
-  desktop shortcut `install.ps1` makes still carries the launcher's icon.
+  desktop shortcut now points at a `glasslinkxp.ico` the installer has the app
+  draw (`python -m glasslinkxp.gui.icon`); neither that step nor how Explorer
+  shows the icon has run on Windows.
 * **Windows Graphics Capture** (`WgcCapture`). The `windows-capture` callback
   wiring, the BGRA frame layout, `draw_border=False` behaviour on Windows 10
   vs 11, and capture of an occluded X-Plane pop-out are all unexercised.
