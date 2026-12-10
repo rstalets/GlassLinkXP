@@ -216,6 +216,11 @@ On the **Aircraft** tab, with the aircraft loaded in X-Plane:
 2. Put each softkey page this aircraft shows on screen, name it, and press
    **Read it in**: the page is added to the profile in the editor. Check its
    labels -- it is what a shaky key will be corrected to -- then **Save**.
+   Its `match` line is the two or three keys that identify the page, picked
+   from the ones that read most confidently; swap one out if it changes while
+   the page is up (a mode key, a declutter level). Keep it short: every
+   `match` key must read confidently on the same frame for the page to be
+   found at all.
    **Validate** checks the file exactly as GlassLinkXP will read it.
 3. While monitoring, a saved profile is picked up within a few seconds -- no
    need to reload the aircraft or restart. *In use now* at the top of the tab,
@@ -224,8 +229,8 @@ On the **Aircraft** tab, with the aircraft loaded in X-Plane:
 **Draw its NAV/COM boxes** opens the NAV/COM boxes tab saving into that profile.
 
 A profile for the **TorqueSim Cirrus SR22** ships ready-made
-(`profiles\sr22.toml`): its PFD, transponder, transponder-keypad and MFD
-engine pages, recorded on a live display, and its NAV/COM boxes, measured at
+(`profiles\sr22.toml`): its PFD, transponder, transponder-keypad, MFD and
+MFD engine pages, recorded on a live display, and its NAV/COM boxes, measured at
 the default pop-out size. If you size your pop-outs differently, redraw the
 boxes into it. An update keeps your own copy of it if you have edited it.
 

@@ -535,6 +535,22 @@ exactly the ones a page can answer without recognising anything. The page is
 identified once per strip, from cells read at a *higher* bar than the one it
 fills, so an identification is never built on a guess.
 
+**A page is found by a few keys and fills the rest.** `match` is two or
+three keys; `labels` is the page. The asymmetry is the point: lookup only
+runs on a frame where some cell read badly, and every `match` key has to
+read above `screen_match_confidence` on that same frame, so each key added
+to `match` is one more way to miss the page exactly when it is wanted. The
+shipped SR22 profile once matched on all eight PFD keys, as
+`screen-template` then wrote them; XPDR reads 86% live against a floor of
+85, so a dip of two points lost the page and CDI (51%) with it. Raising the
+floor to 90 on a live display stood in for that dip: the old pages identified
+neither display, the new ones both. `screen-template` now proposes at most
+`screens.MATCH_CELLS` keys, a vocabulary hit first, then the most confident,
+and never one drawn highlighted (white, yellow or red), because a highlight is
+the aircraft's state rather than the page's -- the transponder's active mode
+key, an annunciation. It cannot tell a key whose *label* changes in place
+(the MFD's DCLTR, DCLTR-1, ...), which is why it says to swap such a one out.
+
 ## NAV/COM tuning box
 
 The G1000's NAV and COM boxes each have two rows -- NAV1 and NAV2, COM1 and

@@ -216,6 +216,30 @@ def test_the_shipped_sr22_profile_loads_applies_and_carries_its_measured_boxes()
     assert select([sr22], AircraftIdentity(icao="E55P", acf="phenom300.acf")).profile is None
 
 
+def test_every_shipped_page_is_found_by_a_few_keys_and_labels_the_rest():
+    """`match` is the two or three keys that say which page this is; `labels`
+    is the page. Every match cell has to read confidently on the same frame,
+    and lookup only runs on frames where something read badly, so a page
+    matched on all its keys is lost exactly when it is needed. The SR22
+    profile shipped that way once: matched on all eight PFD keys, it stopped
+    being found whenever XPDR -- 86% live, against a floor of 85 -- dipped.
+    And a page whose `labels` stop at its `match` cells corrects nothing."""
+    from glasslinkxp.profiles import load_profile
+    from glasslinkxp.screens import MATCH_CELLS, load_screens
+
+    pages = [(SHIPPED / "glasslinkxp" / "screens.toml", s)
+             for s in load_screens(SHIPPED / "glasslinkxp" / "screens.toml")]
+    for name in MUST_SHIP:
+        if name.startswith("profiles/"):
+            path = SHIPPED / name
+            pages += [(path, s) for s in load_profile(path).screens]
+    assert pages
+    for path, screen in pages:
+        where = f"{path.name}: page {screen.name!r}"
+        assert 2 <= len(screen.match) <= MATCH_CELLS, f"{where} matches on {sorted(screen.match)}"
+        assert set(screen.labels) - set(screen.match), f"{where} labels only its match cells"
+
+
 # ---------------------------------------------------------------------------
 # Updating over a running copy
 # ---------------------------------------------------------------------------

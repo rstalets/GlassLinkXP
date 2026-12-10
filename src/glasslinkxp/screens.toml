@@ -5,11 +5,16 @@
 # "0" is hard; noticing that IDENT / BKSP / BACK sit in cells 9-11 is easy, and
 # that only happens on the transponder keypad.
 #
-#   match   cells that must all read exactly this, and read confidently
+#   match   cells that must all read exactly this, and read confidently: two
+#           or three keys that read cleanly and never change while the page
+#           is up, not the whole page
 #   labels  what the page should show; applied only to low-confidence cells
 #
 # Cells are numbered from 1. A page is applied only when every match cell agrees
-# above ocr.screen_confidence, so a page is never identified from a guess.
+# above ocr.screen_match_confidence, so a page is never identified from a
+# guess -- and for the same reason a long `match` is a page that is seldom
+# found: lookup only runs on frames where some cell read badly, and every
+# match cell has to read well on that same frame.
 #
 # `g1000 screen-template --display pfd` prints a starting block from whatever is
 # on screen right now.

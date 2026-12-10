@@ -717,6 +717,15 @@ the Aerobask Phenom 300 (`phenom300.acf`), pop-outs at 1280x960. What was
   no page to correct it (it is not in the vocabulary, so it is published raw).
   ALERTS (Phenom) and WARNING (SR22) in cell 12 come and go with the alerts,
   so a shipped page must leave cell 12 out of both `match` and `labels`.
+* **The SR22's pages, matched on a few keys** (live, 1280x960): with
+  `screen_confidence` at 99 so lookup ran on every frame, all five pages --
+  `pfd-main` on INSET/PFD/IDENT (96/95/94%), `xpdr` on CODE/IDENT/BACK,
+  `xpdr-code` on IDENT/BKSP/BACK, `mfd-main` on ENGINE/MAP, `mfd-engine` on
+  ENGINE/ASSIST/FUEL -- were identified on the right display with no tie.
+  With `screen_match_confidence` raised to 90, the profile as first shipped
+  (every confident key in `match`) identified neither display and the new
+  one both. ADF/DME, ANTI-ICE and ASSIST were missing from `labels.txt`;
+  ADF/DME had been published as DME.
 * **The GUI on Windows**: `pythonw.exe` exists in uv's venv; Stop closed the
   pipe and the log ended `stopped: publisher, OCR and capture closed`, exit
   0; killing the GUI ended the daemon within a second; `gui --tray` started
