@@ -18,6 +18,7 @@ file restarts it, because the daemon reads the file once, when it starts.
 
 from __future__ import annotations
 
+import logging
 import queue
 import sys
 import tkinter as tk
@@ -27,10 +28,12 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from ..config import ConfigError
-from . import autostart, commands, configio, prefs, status, theme, tray
+from . import autostart, commands, configio, icon, prefs, status, theme, titlebar, tray
 from .logparse import classify
 from .runner import CommandRunner, Event, Failed, Finished, Line, Started
 from .widgets import NavMenu, OutputPane, PageBook, Pill, Section, StatusBar
+
+LOG = logging.getLogger("glasslinkxp.gui")
 
 #: How often the UI drains the child processes' output. 20 Hz: fast enough
 #: that the log reads as live next to a 28 Hz daemon, slow enough that the
@@ -152,6 +155,13 @@ class GuiApp:
 
     def _build(self, sections: tuple[Section, ...]) -> None:
         self.root.title(TITLE)
+        # The app's mark in place of Tk's feather, for the title bar, the
+        # taskbar and Alt-Tab. Held on self: Tk drops an image Python no
+        # longer references, and the icon would go blank.
+        self.icons = [tk.PhotoImage(master=self.root,
+                                    data=icon.png(theme.ACCENT, size, ink=theme.CHROME))
+                      for size in icon.WINDOW_SIZES]
+        self.root.iconphoto(True, *self.icons)
         self.root.minsize(980, 660)
         geometry = str(self.prefs.get("window") or "")
         if geometry:
@@ -160,7 +170,11 @@ class GuiApp:
             except tk.TclError:
                 pass
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Map>", self._on_map, add="+")
 
+        # The window's own title bar carries the name (and, on Windows, is
+        # drawn in this same colour -- see titlebar.py), so the header below
+        # it holds only the menu button and the two pills.
         header = tk.Frame(self.root, background=theme.CHROME, height=48)
         header.pack(fill="x", side="top")
         self.menu_button = tk.Label(header, text="\u2630", font=theme.ICON_FONT,
@@ -168,8 +182,6 @@ class GuiApp:
                                     padx=14, pady=8, cursor="hand2")
         self.menu_button.pack(side="left")
         self.menu_button.bind("<Button-1>", lambda _e: self.toggle_menu())
-        tk.Label(header, text=TITLE, font=theme.HEADING_FONT, background=theme.CHROME,
-                 foreground=theme.TEXT).pack(side="left", padx=(2, 0))
         self.state_pill = Pill(header)
         self.state_pill.pack(side="right", padx=(6, 14), pady=8)
         self.aircraft_pill = Pill(header)
@@ -189,6 +201,16 @@ class GuiApp:
         self.pages.pack(side="left", fill="both", expand=True)
         self.menu.set_collapsed(bool(self.prefs.get("menu_collapsed")))
         self._show_header()
+
+    def _on_map(self, event: tk.Event) -> None:
+        """The window came on screen: have Windows draw its title bar dark."""
+        # A binding on the root is also run for every child's Map.
+        if event.widget is not self.root:
+            return
+        try:
+            titlebar.apply(self.root, theme.CHROME, theme.TEXT)
+        except Exception:  # noqa: BLE001 - a white title bar is no reason to fail
+            LOG.exception("could not set the title bar colour")
 
     def toggle_menu(self) -> None:
         """The hamburger: fold the menu to its icons, or open it out again."""

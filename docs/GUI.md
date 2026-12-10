@@ -381,6 +381,24 @@ icons. A section with more than one tab shows a row of toggle buttons beside
 its title to move between them (`widgets.PageBook`). The header carries the
 aircraft the daemon reported and what the daemon is doing, as two pills.
 
+The title bar above it is Windows' own, coloured to match rather than
+replaced. Each time the window is mapped, `gui/titlebar.py` asks the Desktop
+Window Manager for a dark title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`, 20, or
+19 on Windows 10 before 20H1) and then for the header's own colour and text
+colour (`DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR`, 35 and 36, Windows 11
+only), on the outer frame Tk reports through `wm frame`, and repaints the
+frame. Windows 10 therefore gets Windows' dark grey rather than the header's
+`#202020`, and a Windows older than that keeps a light bar and logs why. A
+borderless window with a title bar drawn in Tk was the alternative, and was
+not taken: it loses snapping, the resize edges, and the taskbar and Alt-Tab
+entries, all of which would then have to be rebuilt by hand. Because the title
+bar now shows the name, the header does not repeat it.
+
+The window's icon is the app's mark -- the tray icon's rounded square and
+"G" (`gui/icon.py`), in the accent colour -- drawn by Pillow at the sizes in
+`icon.WINDOW_SIZES` and handed to `wm iconphoto` as PNGs, which Tk reads
+itself. The tray draws the same mark in the colour of the daemon's state.
+
 Each tab class names its section (`Tab.section`), and `TAB_CLASSES` is the
 order they are added in. Tabs are still addressed by class name through
 `tabs.tab_index` / `tab_widget`, so moving a tab between sections cannot leave
@@ -875,6 +893,10 @@ glasslinkxp/gui/
   widgets.py    output pane, image view, the softkey board, form helpers, the
                 menu (NavMenu), the pages (PageBook) and the header's pills
   theme.py      the dark theme: sv-ttk, the palette and the named fonts
+  titlebar.py   Windows' own title bar, asked through DWM to draw in the
+                header's colours (no Tk; the DWM calls are injected in tests)
+  icon.py       the app's mark, drawn with Pillow, for the window and the tray
+                (no Tk)
   wizard.py     the Setup page's checks (no Tk)
   commands.py   every subcommand the GUI can run, as data, and argv building
   geometry.py   fractions ↔ frame pixels ↔ canvas pixels, and the clamping; a

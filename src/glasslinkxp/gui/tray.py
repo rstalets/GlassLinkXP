@@ -35,6 +35,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from . import icon
+
 LOG = logging.getLogger(__name__)
 
 APP_NAME = "GlassLinkXP"
@@ -235,33 +237,11 @@ def launch_plan(
 
 
 def draw_icon(level: str, size: int = 64) -> Any:
-    """A rounded square with a "G" on it, in the level's colour.
+    """The app's mark (:func:`icon.draw`) in the level's colour.
 
-    Drawn at runtime rather than shipped as a file: three colours of one
-    shape is not worth three binary assets in the repository, and Pillow is
-    already a dependency. Returns a ``PIL.Image.Image``.
+    Returns a ``PIL.Image.Image``.
     """
-    from PIL import Image, ImageDraw, ImageFont  # noqa: PLC0415 - only when drawing
-
-    colour = ICON_COLORS.get(level, ICON_COLORS["stopped"])
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    radius = max(2, size // 6)
-    draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=colour)
-    try:
-        font = ImageFont.load_default(size=int(size * 0.72))
-    except TypeError:  # Pillow < 10.1 has no size; the bitmap font is small but legible
-        font = ImageFont.load_default()
-    try:
-        # Stroked: a tray icon is shown at 16 px, where the default font's
-        # one-pixel strokes all but vanish (checked by eye on a 16 px render).
-        draw.text((size / 2, size / 2), "G", fill="white", font=font, anchor="mm",
-                  stroke_width=max(1, size // 24), stroke_fill="white")
-    except ValueError:  # a bitmap font cannot anchor; centre it by measurement
-        left, top, right, bottom = draw.textbbox((0, 0), "G", font=font)
-        draw.text(((size - (right - left)) / 2 - left, (size - (bottom - top)) / 2 - top),
-                  "G", fill="white", font=font)
-    return image
+    return icon.draw(ICON_COLORS.get(level, ICON_COLORS["stopped"]), size)
 
 
 # -- the backend -------------------------------------------------------------
