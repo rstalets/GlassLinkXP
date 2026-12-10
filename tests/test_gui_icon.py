@@ -1,82 +1,95 @@
-"""The app's mark, as the window's icon and as the desktop shortcut's.
+"""The app's icon: two shipped files, and everything that points at them.
 
-The shortcut's ``.ico`` is written by the installer on a machine with no
-window, by running ``python -m glasslinkxp.gui.icon``; what Windows shows of
-it cannot be checked here, but what the installer asks for and what the
-module writes can.
+The window, the notification-area icon and the installer's desktop shortcut
+each find the files by a path of their own, so each is checked here against
+the files that actually ship.
 """
 
+import logging
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from glasslinkxp.gui import icon, theme
+from glasslinkxp import gui
 
-SHIPPED = Path(__file__).resolve().parent.parent / "src"
-
-
-def test_the_window_mark_is_the_themes_accent_and_header():
-    """Spelled out in icon.py because theme.py imports Tk; held equal here."""
-    assert icon.WINDOW_FILL == theme.ACCENT
-    assert icon.WINDOW_INK == theme.CHROME
+ROOT = Path(__file__).resolve().parent.parent
+SHIPPED = ROOT / "src"
+sys.path.insert(0, str(ROOT / "tools"))
+import make_zip  # noqa: E402
 
 
-def test_the_mark_is_drawn_at_every_size_the_window_and_shortcut_use():
-    for size in icon.WINDOW_SIZES:
-        image = icon.draw(icon.WINDOW_FILL, size, icon.WINDOW_INK)
-        assert image.size == (size, size)
-        assert image.getpixel((0, 0))[3] == 0, "transparent outside the rounding"
-    assert 16 in icon.WINDOW_SIZES, "the title bar's size at 100% scaling"
-    assert max(icon.WINDOW_SIZES) == 256, "the largest an .ico holds"
+def test_the_ico_carries_every_size_windows_asks_for():
+    """16 for the title bar at 100% scaling, 32 and 48 for Alt-Tab and the
+    taskbar, 256 for large desktop icons and high scaling."""
+    ico = Image.open(gui.ICON_ICO)
+    assert ico.format == "ICO"
+    sizes = set(ico.info["sizes"])
+    assert {(16, 16), (24, 24), (32, 32), (48, 48), (256, 256)} <= sizes
 
 
-def test_the_ico_holds_each_sizes_own_drawing(tmp_path):
-    """Not the 256 px one scaled down: the small sizes keep their stroke."""
-    path = icon.write_ico(tmp_path / "glasslinkxp.ico")
-    ico = Image.open(path)
-    assert sorted(ico.info["sizes"]) == [(size, size) for size in icon.WINDOW_SIZES]
-    for size in (16, 32, 48):
-        ico.size = (size, size)
-        ico.load()
-        drawn = icon.draw(icon.WINDOW_FILL, size, icon.WINDOW_INK)
-        assert ico.convert("RGBA").tobytes() == drawn.tobytes(), f"{size} px was resampled"
+def test_the_png_is_large_and_transparent_outside_its_corners():
+    png = Image.open(gui.ICON_PNG)
+    assert png.format == "PNG"
+    assert png.size == (256, 256)
+    assert png.convert("RGBA").getpixel((0, 0))[3] == 0
 
 
-def test_the_ico_is_written_by_the_module_with_no_tk_to_be_had(tmp_path):
-    """The installer runs this; Tk being absent must not cost the icon."""
-    out = tmp_path / "glasslinkxp.ico"
-    script = ("import runpy, sys; sys.modules['tkinter'] = None; "
-              f"sys.argv = ['icon', {str(out)!r}]; "
-              "runpy.run_module('glasslinkxp.gui.icon', run_name='__main__')")
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                            cwd=SHIPPED, check=False)
-    assert result.returncode == 0, result.stderr
-    assert out.exists()
+def test_both_files_ship_in_the_zip_and_the_package():
+    for path in (gui.ICON_ICO, gui.ICON_PNG):
+        relative = path.relative_to(SHIPPED)
+        assert make_zip.should_include(relative), f"{relative} is left out of the zip"
+    pyproject = (SHIPPED / "pyproject.toml").read_text(encoding="utf-8")
+    declared = re.search(r'^"glasslinkxp\.gui" = \[(.*)\]$', pyproject, re.MULTILINE)
+    assert declared, "glasslinkxp.gui declares no package data"
+    for path in (gui.ICON_ICO, gui.ICON_PNG):
+        assert f'"{path.name}"' in declared.group(1), f"{path.name} is not package data"
 
 
-def test_the_installer_writes_the_icon_and_puts_it_on_the_shortcut():
-    """install.ps1 and the module are separate processes, so a wrong argument
-    or a path that differs between writing and using shows up only as a
-    shortcut with the default icon on a real install."""
+def test_the_installer_points_the_shortcut_at_the_shipped_ico():
+    """A wrong path here is not an error anywhere: the shortcut just keeps
+    the launcher's icon, on a real install, with nobody told why."""
     text = (SHIPPED / "install.ps1").read_text(encoding="utf-8")
-    assigned = re.search(r"\$iconPath = Join-Path \$Target '([^']+)'", text)
-    assert assigned, "install.ps1 no longer names the icon file"
-    assert assigned.group(1).endswith(".ico")
-    run = re.search(r"& \$venvPython -m glasslinkxp\.gui\.icon (.+)", text)
-    assert run, "install.ps1 no longer draws the icon"
-    args = icon.build_parser().parse_args(run.group(1).split())
-    assert str(args.ico) == "$iconPath", "it writes the file the shortcut is given"
+    named = re.search(r"\$iconPath = Join-Path \$Target '([^']+)'", text)
+    assert named, "install.ps1 no longer names the shortcut's icon"
+    assert SHIPPED / named.group(1).replace("\\", "/") == gui.ICON_ICO
     assert '$shortcut.IconLocation = "$iconPath,0"' in text
-    assert text.index("glasslinkxp.gui.icon") < text.index("$shortcut.IconLocation"), \
-        "drawn before the shortcut is saved"
     assert text.index("$shortcut.IconLocation") < text.index("$shortcut.Save()")
 
 
-def test_the_window_carries_the_mark_rather_than_tks_feather(tmp_path, monkeypatch):
+class FakeRoot:
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    def iconbitmap(self, default=None):
+        if self.fail:
+            import tkinter
+            raise tkinter.TclError("bitmap not defined")
+        self.calls.append(("iconbitmap", default))
+
+
+def test_windows_gets_the_ico_for_every_window():
+    pytest.importorskip("tkinter")
+    from glasslinkxp.gui.app import set_window_icon
+
+    root = FakeRoot()
+    assert set_window_icon(root, platform="win32") is None
+    assert root.calls == [("iconbitmap", str(gui.ICON_ICO))]
+
+
+def test_an_icon_that_will_not_load_costs_the_icon_not_the_window(caplog):
+    pytest.importorskip("tkinter")
+    from glasslinkxp.gui.app import set_window_icon
+
+    with caplog.at_level(logging.ERROR, logger="glasslinkxp.gui"):
+        assert set_window_icon(FakeRoot(fail=True), platform="win32") is None
+    assert "window icon" in caplog.text
+
+
+def test_elsewhere_the_window_carries_the_png_rather_than_tks_feather(tmp_path, monkeypatch):
     tk = pytest.importorskip("tkinter")
     from glasslinkxp.gui import prefs
     from glasslinkxp.gui.app import build
@@ -96,10 +109,7 @@ def test_the_window_carries_the_mark_rather_than_tks_feather(tmp_path, monkeypat
         root.withdraw()
         app = build(root, None, monitor=False)
         root.update()
-        assert set_icon == [(True, tuple(app.icons))], "every size, and for any toplevel too"
-        assert [(image.width(), image.height()) for image in app.icons] == [
-            (size, size) for size in icon.WINDOW_SIZES]
-        r, g, b = app.icons[-1].get(128, 4)
-        assert "#%02x%02x%02x" % (r, g, b) == theme.ACCENT
+        assert set_icon == [(True, (app.icon_image,))], "for this and any later toplevel"
+        assert (app.icon_image.width(), app.icon_image.height()) == (256, 256)
     finally:
         root.destroy()

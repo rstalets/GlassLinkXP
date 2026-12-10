@@ -99,8 +99,7 @@ src/glasslinkxp/
   gui/          the window (see docs/GUI.md): a dark theme (theme.py, sv-ttk),
                 a menu of sections down the left over the tabs (widgets.py's
                 NavMenu and PageBook), Windows' own title bar asked to draw
-                dark (titlebar.py) and the app's mark as the window and tray
-                icon (icon.py), the daemon started on opening and
+                dark (titlebar.py), the daemon started on opening and
                 restarted on every saved change (app.py), the calibration
                 editor where the strip is drawn on the frame with the mouse,
                 the Setup page's live checks (wizard.py: no Tk in it), and running
@@ -114,7 +113,7 @@ src/glasslinkxp/
                 status.py, the one place the daemon's state lines are kept
                 for the Monitor tab, Setup, those two tabs, the header and the
                 tray. Only app.py, tabs.py, widgets.py and theme.py import Tk;
-                the rest, geometry.py, titlebar.py, icon.py,
+                the rest, geometry.py, titlebar.py,
                 wizard.py, status.py, profileio.py and the four above
                 included, is tested without a display
 ```

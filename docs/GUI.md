@@ -166,7 +166,7 @@ flowchart TB
     H -->|stop| STOP["app.stop_daemon()"]
     H -->|quit| QUIT["stop the daemon, save<br/>gui.json, remove the icon"]
     RUN["Monitor tab feeds every daemon line<br/>to app.daemon_status"] --> STATUS["status.DaemonStatus<br/>state line, aircraft, NAV/COM rows,<br/>last labels"]
-    STATUS -->|monitoring_changed| ICON["icon colour,<br/>tooltip, menu"]
+    STATUS -->|monitoring_changed| ICON["tray tooltip, menu"]
     STATUS -->|notify_daemon_status| TABS2["header pills, Setup,<br/>Aircraft and NAV/COM tabs"]
 ```
 
@@ -310,15 +310,15 @@ changed it repaints itself, updates the icon, and calls
 `app.notify_daemon_status()` for every tab listening. None of them parses the
 log a second time, so none of them can disagree with another.
 
-| What it says | From | State line | Icon |
+| What it says | From | State line | Its colour |
 | --- | --- | --- | --- |
 | stopped | the Monitor tab, not the daemon | Stopped | grey |
-| `waiting for X-Plane` | `monitor.WAITING_FOR_XPLANE` | Waiting for X-Plane | blue |
+| `waiting for X-Plane` | `monitor.WAITING_FOR_XPLANE` | Waiting for X-Plane | accent |
 | a window lost or not found | `monitor.WINDOW_LOST` / `WINDOW_MISSING` | Waiting for the mfd window | amber |
 | `no frames from mfd after ...` | `main.cmd_run` | No frames from mfd | amber |
 | `X-Plane found`, then `pfd capturing` | `monitor` | X-Plane found, then Running | green |
-| `aircraft E55P (Phenom300.acf): profile 'phenom300'` | `aircraft.AIRCRAFT_*` | -- (the *Aircraft* card, and the header pill) | in the tooltip |
-| `radio com: 1 (pfd)` | `radios.RADIO_SELECTED` / `RADIO_UNKNOWN` | -- (the *Radios being tuned* card) | in the tooltip |
+| `aircraft E55P (Phenom300.acf): profile 'phenom300'` | `aircraft.AIRCRAFT_*` | -- (the *Aircraft* card, the header pill and the tray tooltip) | -- |
+| `radio com: 1 (pfd)` | `radios.RADIO_SELECTED` / `RADIO_UNKNOWN` | -- (the *Radios being tuned* card and the tray tooltip) | -- |
 | `[pfd] 1:INSET \| ...` | `main._format_row` | -- (the board, and Setup's *Softkey strip*) | -- |
 
 Two rules:
@@ -394,10 +394,15 @@ not taken: it loses snapping, the resize edges, and the taskbar and Alt-Tab
 entries, all of which would then have to be rebuilt by hand. Because the title
 bar now shows the name, the header does not repeat it.
 
-The window's icon is the app's mark -- the tray icon's rounded square and
-"G" (`gui/icon.py`), in the accent colour -- drawn by Pillow at the sizes in
-`icon.WINDOW_SIZES` and handed to `wm iconphoto` as PNGs, which Tk reads
-itself. The tray draws the same mark in the colour of the daemon's state.
+The icon is two shipped files beside the package, `gui/glasslinkxp.ico` and
+`gui/glasslinkxp.png`, named by `gui.ICON_ICO` / `ICON_PNG`. On Windows the
+window takes the `.ico` (`wm iconbitmap -default`), which carries its own
+drawing at each size from 16 to 256 px for the title bar, the taskbar, Alt-Tab
+and the desktop; elsewhere Tk reads no `.ico`, so it takes the 256 px PNG
+(`wm iconphoto`). The tray shows the PNG, and the installer points the
+desktop shortcut at the `.ico`. The tray icon is the same whatever the daemon
+is doing -- the tooltip says that -- so there is one picture, not one per
+state, and nothing draws it at runtime.
 
 Each tab class names its section (`Tab.section`), and `TAB_CLASSES` is the
 order they are added in. Tabs are still addressed by class name through
@@ -887,6 +892,8 @@ disagreeing with the daemon. What the board shows is what the daemon said.
 glasslinkxp/gui/
   __init__.py   launch(); the message when Tk is missing
   __main__.py   python -m glasslinkxp.gui
+  glasslinkxp.ico, glasslinkxp.png
+                the app's icon: the window's, the tray's and the shortcut's
   app.py        the window: shared state, the two child processes, the header,
                 starting and restarting the daemon
   tabs.py       one class per tab, and the menu's sections
@@ -895,8 +902,6 @@ glasslinkxp/gui/
   theme.py      the dark theme: sv-ttk, the palette and the named fonts
   titlebar.py   Windows' own title bar, asked through DWM to draw in the
                 header's colours (no Tk; the DWM calls are injected in tests)
-  icon.py       the app's mark, drawn with Pillow, for the window and the tray
-                (no Tk)
   wizard.py     the Setup page's checks (no Tk)
   commands.py   every subcommand the GUI can run, as data, and argv building
   geometry.py   fractions ↔ frame pixels ↔ canvas pixels, and the clamping; a
@@ -921,7 +926,7 @@ glasslinkxp/gui/
   profileio.py  aircraft profiles for the window: the folder, listing and
                 checking with the daemon's own parser, a new one, and
                 comment-keeping edits (enabled, [radios]) with tomlkit
-  tray.py       the notification-area icon: state -> tooltip, colour and menu,
+  tray.py       the notification-area icon: state -> tooltip and menu,
                 close-or-hide, what a background launch does, and the thin
                 pystray adapter (no Tk; pystray imported only on Windows)
   autostart.py  the HKCU Run entry: the command line, its quoting, reading it

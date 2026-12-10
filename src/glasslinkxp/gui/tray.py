@@ -5,7 +5,7 @@ No Tk in here, and no pystray at import time. The icon is a *view* of two
 things the window already knows -- whether the daemon is running, and what
 the Monitor tab last made of its output -- and a *remote control* for three
 things the window already does: show itself, Start/Stop, and quit. So the
-decisions (which menu, which tooltip, which colour, whether closing hides or
+decisions (which menu, which tooltip, whether closing hides or
 quits, what a background launch does first) are plain functions here and are
 tested without a display or a tray, in the style of ``wizard.py``. The one
 class that touches pystray, :class:`PystrayBackend`, is a thin adapter and is
@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
-from . import icon
+from . import ICON_PNG
 
 LOG = logging.getLogger(__name__)
 
@@ -79,8 +79,6 @@ class TrayState:
 
     #: The daemon is running (as the Monitor tab believes it: see RunTab._running).
     running: bool = False
-    #: False when the Monitor tab has reported a display starved of frames.
-    healthy: bool = True
     #: The Monitor tab's own state line, e.g. "No frames from mfd". Optional: an
     #: empty string just means "nothing more to say than running/stopped".
     detail: str = ""
@@ -97,29 +95,6 @@ class TrayState:
     #: "" when there is nothing current to say.
     aircraft: str = ""
     radios: str = ""
-
-    @property
-    def level(self) -> str:
-        """``stopped``, ``waiting``, ``running`` or ``warning`` -- picks the
-        icon colour."""
-        if not self.running:
-            return "stopped"
-        if not self.healthy or self.offline:
-            return "warning"
-        if self.waiting:
-            return "waiting"
-        return "running"
-
-
-#: Icon colour per level. Grey for stopped so that it reads as "off" rather
-#: than as a fault; amber, not red, for a starved display, because the daemon
-#: is still running and will pick the window back up.
-ICON_COLORS = {
-    "stopped": "#6b6b6b",
-    "waiting": "#2f6db3",
-    "running": "#1f8a3a",
-    "warning": "#c27c00",
-}
 
 
 #: Between the parts of the tooltip. One character either side of a dot, so
@@ -236,12 +211,13 @@ def launch_plan(
 # -- the icon picture --------------------------------------------------------
 
 
-def draw_icon(level: str, size: int = 64) -> Any:
-    """The app's mark (:func:`icon.draw`) in the level's colour.
+def load_icon() -> Any:
+    """The app's icon (the shipped PNG) as a ``PIL.Image.Image``, which is
+    what pystray draws. One icon whatever the state: the tooltip says that."""
+    from PIL import Image  # noqa: PLC0415 - only when there is an icon to show
 
-    Returns a ``PIL.Image.Image``.
-    """
-    return icon.draw(ICON_COLORS.get(level, ICON_COLORS["stopped"]), size)
+    with Image.open(ICON_PNG) as image:
+        return image.convert("RGBA")
 
 
 # -- the backend -------------------------------------------------------------
@@ -259,7 +235,7 @@ class Backend(Protocol):
               on_action: Callable[[str], None], on_ready: Callable[[], None],
               on_failed: Callable[[str], None]) -> None: ...
 
-    def update(self, *, title: str, image: Any, entries: tuple[MenuEntry, ...]) -> None: ...
+    def update(self, *, title: str, entries: tuple[MenuEntry, ...]) -> None: ...
 
     def notify(self, message: str) -> None: ...
 
@@ -350,15 +326,14 @@ class PystrayBackend:
         self._thread = threading.Thread(target=loop, name="tray", daemon=True)
         self._thread.start()
 
-    def update(self, *, title, image, entries) -> None:
+    def update(self, *, title, entries) -> None:
         icon = self._icon
         if icon is None:
             return
-        icon.icon = image
         icon.title = title
         entries = tuple(entries)
         if entries == self._entries:
-            # Not rebuilt for a tooltip or colour change: the menu is set
+            # Not rebuilt for a tooltip change: the menu is set
             # from this (Tk) thread, and pystray's own thread updates it after
             # a click too -- a rebuild nobody needed is one more chance for
             # the two to cross.
@@ -443,7 +418,7 @@ class TrayController:
             self._backend = self._factory()
             self._backend.start(
                 title=tooltip(self.state),
-                image=draw_icon(self.state.level),
+                image=load_icon(),
                 entries=menu(self.state),
                 on_action=self._post,
                 on_ready=lambda: self._post(READY),
@@ -488,8 +463,7 @@ class TrayController:
         if backend is None:
             return
         try:
-            backend.update(title=tooltip(state), image=draw_icon(state.level),
-                           entries=menu(state))
+            backend.update(title=tooltip(state), entries=menu(state))
         except Exception:  # noqa: BLE001 - a stale tooltip is not worth a failure
             LOG.debug("tray update failed", exc_info=True)
 

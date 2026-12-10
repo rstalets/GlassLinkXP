@@ -101,10 +101,8 @@ Once the labels read correctly, GlassLinkXP can stay out of the way. Under
 Settings › General, *In the background*:
 
 * **Close to the tray** — closing the window leaves GlassLinkXP running as an
-  icon by the clock: green while monitoring, blue while it waits for X-Plane
-  to start, amber if a pop-out is not delivering frames, grey when stopped.
-  Hover over it for the state, the aircraft and the selected rows
-  (`GlassLinkXP: monitoring · SR22 · COM1 NAV2`). Click it to open the window;
+  icon by the clock. Hover over it for the state, the aircraft and the
+  selected rows (`GlassLinkXP: monitoring · SR22 · COM1 NAV2`). Click it to open the window;
   right-click for Start/Stop monitoring and **Quit**.
 * **Start with Windows, in the tray** — opens GlassLinkXP hidden in the tray
   at login, monitoring. Turn it off the same way, or from Task Manager's

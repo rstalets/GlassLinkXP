@@ -32,7 +32,8 @@ from ..config import RADIO_BOXES
 from . import logparse
 from .logparse import CaptureState, ProfileLine, RadioLine
 
-#: ``DaemonStatus.level`` values. The tray maps each to an icon colour.
+#: ``DaemonStatus.level`` values: the Monitor tab colours its state line by
+#: them, and the header pill and the tray tooltip read them.
 STOPPED = "stopped"
 WAITING = "waiting"
 WARNING = "warning"

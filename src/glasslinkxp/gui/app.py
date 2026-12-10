@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from ..config import ConfigError
-from . import autostart, commands, configio, icon, prefs, status, theme, titlebar, tray
+from . import ICON_ICO, ICON_PNG, autostart, commands, configio, prefs, status, theme, titlebar, tray
 from .logparse import classify
 from .runner import CommandRunner, Event, Failed, Finished, Line, Started
 from .widgets import NavMenu, OutputPane, PageBook, Pill, Section, StatusBar
@@ -155,12 +155,9 @@ class GuiApp:
 
     def _build(self, sections: tuple[Section, ...]) -> None:
         self.root.title(TITLE)
-        # The app's mark in place of Tk's feather, for the title bar, the
-        # taskbar and Alt-Tab. Held on self: Tk drops an image Python no
-        # longer references, and the icon would go blank.
-        self.icons = [tk.PhotoImage(master=self.root, data=icon.window_png(size))
-                      for size in icon.WINDOW_SIZES]
-        self.root.iconphoto(True, *self.icons)
+        # Held on self: Tk drops an image Python no longer references, and
+        # the icon would go blank.
+        self.icon_image = set_window_icon(self.root)
         self.root.minsize(980, 660)
         geometry = str(self.prefs.get("window") or "")
         if geometry:
@@ -663,14 +660,14 @@ class GuiApp:
         for callback in list(self._status_listeners):
             callback()
 
-    def monitoring_changed(self, running: bool, healthy: bool = True, detail: str = "",
+    def monitoring_changed(self, running: bool, detail: str = "",
                            *, waiting: bool = False, aircraft: str = "",
                            radios: str = "") -> None:
         """The Monitor tab's view of the daemon changed; show it on the icon."""
         if self.tray is None:
             return
         self.tray.update(tray.TrayState(
-            running=running, healthy=healthy, detail=detail,
+            running=running, detail=detail,
             offline=running and self.daemon_offline,
             waiting=waiting, aircraft=aircraft, radios=radios,
         ))
@@ -756,6 +753,26 @@ class GuiApp:
             "menu_collapsed": bool(self.menu.collapsed),
         })
         prefs.save(self.prefs)
+
+
+def set_window_icon(root: tk.Tk, *, platform: str = sys.platform) -> tk.PhotoImage | None:
+    """Put the app's icon on every window, in place of Tk's feather.
+
+    On Windows the .ico, which carries a drawing for each size the title bar,
+    the taskbar and Alt-Tab ask for; elsewhere the PNG, as Tk reads no .ico
+    there. Returns the PNG's image, which the caller must keep a reference to.
+    A missing or unreadable file costs the icon, not the window.
+    """
+    try:
+        if platform == "win32":
+            root.iconbitmap(default=str(ICON_ICO))
+            return None
+        image = tk.PhotoImage(master=root, file=str(ICON_PNG))
+        root.iconphoto(True, image)
+        return image
+    except tk.TclError:
+        LOG.exception("could not set the window icon")
+        return None
 
 
 def build(root: tk.Tk, config_path: str | Path | None = None, *,
