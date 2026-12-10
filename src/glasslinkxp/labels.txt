@@ -18,6 +18,9 @@ PFD
 OBS
 CDI
 DME
+# The Cirrus Perspective's cell 7. Without it here a clean read of ADF/DME
+# (92% on a live SR22) was snapped to DME and published as that.
+ADF/DME
 XPDR
 IDENT
 TMR/REF
@@ -85,6 +88,9 @@ BKSP
 
 # --- MFD -----------------------------------------------------------------
 ENGINE
+# The Cirrus Perspective's ENGINE page.
+ANTI-ICE
+ASSIST
 MAP
 FLIGHT PLAN
 PROCEDURE

@@ -102,6 +102,57 @@ def parse_screens(raw: Mapping[str, Any], where: str) -> list[Screen]:
     return screens
 
 
+#: How many cells a recorded page is identified by. Two or three, never the
+#: whole page: *every* match cell has to read above ``screen_match_confidence``
+#: on the same frame, and lookup only runs on frames where some cell read
+#: badly -- so each cell added to ``match`` is one more way for the page to go
+#: unrecognised on exactly the frame it was written to help. A page recorded
+#: with all eight of its confident cells as ``match`` (the SR22 profile once
+#: shipped that way) stopped matching whenever its weakest -- XPDR, live at 86
+#: against a floor of 85 -- dipped once.
+MATCH_CELLS = 3
+
+#: Background classes (``color.py``) a softkey is drawn on only while it is in
+#: some state -- selected (white), or an annunciation (yellow, red). Its label
+#: may be the page's, but whether it is drawn that way is not, so it never
+#: identifies the page.
+_STATEFUL_BACKGROUNDS = frozenset({1, 2, 3})
+#: Of those, the ones that are not part of the page at all: cell 12 reads
+#: CAUTION or WARNING only while one is active.
+_ANNUNCIATION_BACKGROUNDS = frozenset({2, 3})
+
+
+def choose_match_cells(cells, floor: float, count: int = MATCH_CELLS) -> dict[int, str]:
+    """The few cells of one reading best fit to identify its page.
+
+    ``cells`` are a display's ``CellResult`` s. Only cells read at or above
+    ``floor`` on a black background are candidates; of those, a label the
+    vocabulary knows exactly ranks first (a near-miss reading of it still
+    snaps to it), then the higher confidence, then the lower cell number.
+    Returns ``{cell: label}`` with at most ``count`` entries.
+    """
+    candidates = [
+        c for c in cells
+        if c.text and not c.blank and c.confidence >= floor
+        and c.background not in _STATEFUL_BACKGROUNDS
+    ]
+    candidates.sort(key=lambda c: (-(c.match_score >= 1.0), -c.confidence, c.index))
+    return {c.index + 1: c.text for c in sorted(candidates[:count], key=lambda c: c.index)}
+
+
+def page_labels(cells) -> dict[int, str]:
+    """``{cell: label}`` for everything on a page that belongs to it.
+
+    Every cell that read as something, except an annunciation: CAUTION or
+    WARNING in cell 12 is there only while one is active, and as a page label
+    it would turn a shaky reading of the other into it.
+    """
+    return {
+        c.index + 1: c.text for c in cells
+        if c.text and not c.blank and c.background not in _ANNUNCIATION_BACKGROUNDS
+    }
+
+
 def load_screens(path: str | Path | None) -> list[Screen]:
     if not path:
         return []

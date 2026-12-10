@@ -783,7 +783,9 @@ treats it as that:
   which is the bug profiles exist to fix.
 * **Record a page** spawns `screen-template` and appends its block to the
   *editor*, not the file. It was read off a display and may be wrong, and
-  Save is where somebody decides it is right.
+  Save is where somebody decides it is right. The block's `match` is at most
+  three keys (`screens.choose_match_cells`) and its `labels` the whole page;
+  see *A page is found by a few keys* in `docs/PIPELINE.md`.
 * **In use now** is the running daemon's own profile line, through
   `app.daemon_status` (*What the daemon says about itself*); the profile it
   names is marked in the list.

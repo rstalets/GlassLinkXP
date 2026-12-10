@@ -348,6 +348,13 @@ def test_the_screen_block_is_read_from_screen_template(frames, capsys):
     parsed = tomllib.loads("\n".join(block))
     assert parsed["screen"][0]["name"] == "xpdr-code"
     assert parsed["screen"][0]["display"] == "pfd"
+    # A few keys identify the page and the rest are labels: a recorded page
+    # matched on every confident key goes unfound whenever one of them dips.
+    from glasslinkxp.screens import MATCH_CELLS
+
+    match, labels = parsed["screen"][0]["match"], parsed["screen"][0]["labels"]
+    assert 1 <= len(match) <= MATCH_CELLS
+    assert set(labels) > set(match)
 
 
 def test_output_with_no_block_in_it_gives_nothing():

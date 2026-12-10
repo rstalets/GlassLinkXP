@@ -130,3 +130,73 @@ def test_the_shipped_definitions_load():
     library = ScreenLibrary.load(OcrConfig().screens_file)
     assert len(library) >= 1
     assert library.identify("pfd", LIVE_LABELS, LIVE_CONF, 85.0) is not None
+
+
+# -- recording a page: which cells identify it -----------------------------------
+#
+# The cells are the live SR22 readings these rules were written against.
+
+def _cell(index, text, confidence, background=0, match_score=1.0):
+    from glasslinkxp.ocr import CellResult
+
+    return CellResult(index=index - 1, text=text, raw=text, confidence=confidence,
+                      match_score=match_score, background=background, blank=not text)
+
+
+#: The SR22's main PFD page as it read live: CDI the shaky cell, XPDR just over
+#: the 85% floor, WARNING on red in cell 12.
+SR22_PFD = [
+    _cell(1, "", 0.0), _cell(2, "INSET", 96.0), _cell(3, "", 0.0), _cell(4, "PFD", 95.0),
+    _cell(5, "", 0.0), _cell(6, "CDI", 51.0), _cell(7, "ADF/DME", 86.0),
+    _cell(8, "XPDR", 86.0), _cell(9, "IDENT", 94.0), _cell(10, "TMR/REF", 88.0),
+    _cell(11, "NRST", 87.0), _cell(12, "WARNING", 96.0, background=3),
+]
+
+
+def test_a_recorded_page_is_matched_on_its_few_most_confident_cells():
+    """Not every confident cell: each one in `match` must read confidently on
+    the same frame, and with all eight the page was lost whenever XPDR (86%)
+    dipped under the floor -- on the frames lookup is there for."""
+    from glasslinkxp.screens import MATCH_CELLS, choose_match_cells
+
+    match = choose_match_cells(SR22_PFD, 85.0)
+    assert len(match) == MATCH_CELLS
+    assert match == {2: "INSET", 4: "PFD", 9: "IDENT"}
+
+
+def test_a_highlighted_or_annunciating_key_never_identifies_a_page():
+    """The transponder's active mode is drawn on white, WARNING on red: the
+    label is the page's but the highlight is the aircraft's state."""
+    from glasslinkxp.screens import choose_match_cells
+
+    xpdr = [_cell(3, "STBY", 91.0), _cell(4, "ON", 99.0, background=1),
+            _cell(5, "ALT", 98.0), _cell(12, "WARNING", 99.0, background=3)]
+    assert choose_match_cells(xpdr, 85.0) == {3: "STBY", 5: "ALT"}
+
+
+def test_a_known_label_outranks_a_more_confident_raw_reading():
+    """A label the vocabulary knows still identifies the page when it reads a
+    little off, because the reading snaps to it; a raw one has to be exact."""
+    from glasslinkxp.screens import choose_match_cells
+
+    cells = [_cell(1, "ENGINE", 90.0), _cell(2, "ANTI-ICE", 96.0, match_score=0.0),
+             _cell(6, "ASSIST", 95.0, match_score=0.0), _cell(11, "FUEL", 91.0)]
+    assert choose_match_cells(cells, 85.0, count=2) == {1: "ENGINE", 11: "FUEL"}
+
+
+def test_nothing_below_the_floor_or_blank_is_chosen():
+    from glasslinkxp.screens import choose_match_cells
+
+    assert choose_match_cells([_cell(6, "CDI", 51.0), _cell(1, "", 0.0)], 85.0) == {}
+
+
+def test_page_labels_keep_every_key_but_the_annunciation():
+    """`labels` is the whole page -- the cells that read badly most of all,
+    since those are the ones it corrects -- but not CAUTION/WARNING, which
+    are there only while one is active."""
+    from glasslinkxp.screens import page_labels
+
+    labels = page_labels(SR22_PFD)
+    assert labels[6] == "CDI"
+    assert 12 not in labels
+    assert set(labels) == {2, 4, 6, 7, 8, 9, 10, 11}
