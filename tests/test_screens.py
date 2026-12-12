@@ -173,6 +173,22 @@ def test_the_shipped_default_pages_load_and_find_the_live_keypad():
 #
 # The cells are the live SR22 readings these rules were written against.
 
+def test_the_shipped_options_page_puts_brg1_right():
+    """Live, in three aircraft, BRG1 reads as BRGL at 78% and snaps to BRG2, so
+    both bearing keys said BRG2. The page they are on says which is which."""
+    from pathlib import Path
+
+    from glasslinkxp.profiles import default_library
+
+    shipped = default_library(Path(__file__).resolve().parents[1] / "src" / "profiles")
+    read = {1: "SYN VIS", 2: "DFLTS", 3: "WIND", 4: "DME", 5: "BRG2", 7: "BRG2",
+            9: "ALT UNIT", 10: "STD BARO", 11: "BACK"}
+    sure = {1: 95, 2: 92, 3: 91, 4: 84, 5: 78, 7: 93, 9: 95, 10: 91, 11: 96}
+    page = shipped.identify("pfd", read, sure, floor=85)
+    assert page is not None and page.name == "pfd-options"
+    assert page.labels[5] == "BRG1" and page.labels[7] == "BRG2"
+
+
 def _cell(index, text, confidence, background=0, match_score=1.0):
     from glasslinkxp.ocr import CellResult
 

@@ -55,6 +55,15 @@ SYN TERR
 HRZN HDG
 APTSIGNS
 
+# --- Wind and sensor submenus --------------------------------------------
+OPTN 1
+OPTN 2
+OPTN 3
+ADC1
+ADC2
+AHRS1
+AHRS2
+
 # --- Inset map / MFD map submenus ---------------------------------------
 OFF
 ON
@@ -101,7 +110,25 @@ CHKLIST
 SHW CHRT
 SYSTEM
 FUEL
+# The fuel keys of the stock ENGINE page. Without them all three were snapped
+# to FUEL, so three buttons in a row said the same thing.
+DEC FUEL
+INC FUEL
+RST FUEL
 LEAN
+# The TorqueSim SR22's own pages: anti-ice, fuel on board and checklist. Each
+# read at 90% or better, and without an entry here AUTO was published as
+# CAUTION, FULL as FUEL, ENTER as METERS and DONE as ON.
+LEFT
+AUTO
+RIGHT
+FULL
+TABS
+UNDO
+ENTER
+DONE
+EXIT
+EMERGCY
 
 # --- Digits (transponder CODE entry) -------------------------------------
 0

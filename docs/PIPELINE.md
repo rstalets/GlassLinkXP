@@ -608,7 +608,8 @@ selected, so it is read off the screen, like the labels, and published as
 ### What is measured
 
 The selected row's **standby** frequency is drawn in cyan, the other row's in
-white. Active frequencies are green or white, whichever row is selected. So
+white. (X-Plane's own C172 draws a cyan frame round white digits instead, which
+counts the same as long as the rectangle holds the whole frame.) Active frequencies are green or white, whichever row is selected. So
 each box gets one rectangle, under `[radios.<display>]`, over its standby
 column and covering both rows; its top half is row 1, its bottom half row 2.
 In each half the pixels inside the cyan window (`color.radio_hue_min..max`,
@@ -647,9 +648,11 @@ The *answer* does not depend on the aircraft, so the datarefs do not carry its
 name or the display's: a Stream Deck button wired to `glasslinkxp/radio/com`
 works in every aircraft without being re-edited. Where a box is on two
 displays, the first display in configured order with an answer gives it
-(pfd before mfd), so a box covered on one display is read from the other; two
-that disagree are logged at DEBUG, because on one G1000 that means one
-rectangle is on the wrong pixels.
+(pfd before mfd), so a box covered on one display is read from the other. Each
+display has a tuning box of its own -- on the C172, `g1000n1_com12` moves the
+PFD's and leaves the MFD's where it was -- so two that disagree, logged at
+DEBUG, are either that or a rectangle on the wrong pixels. It is why the
+shipped C172 profile has boxes on the PFD only.
 
 **Always published, every cycle that reads a frame.** Both datarefs are
 handed to the publisher on every cycle that has a frame -- `0` for a box
@@ -662,27 +665,30 @@ what makes them reach a restarted X-Plane, the same way the labels do. No
 `config.toml` would be a guess about every aircraft's pop-out, and a wrong
 rectangle publishes a confident answer about the wrong pixels, so `[radios]`
 there is empty unless the user fills it; `config.example.toml` and
-`profiles/example.toml` show the shape, commented out. The shipped SR22
-profile is the exception, because its boxes were drawn on a live capture at
-the default 1280x960 pop-out size that window management sets: COM on the PFD
-at x 0.77965, y 0.078226, w 0.056804, h 0.064645 (73x62 px at 998,75), NAV on
+`profiles/example.toml` show the shape, commented out. The shipped aircraft
+profiles are the exception, because their boxes were measured on live captures
+at the default 1280x960 pop-out size that window management sets. The SR22's,
+the same in X-Plane's own and the TorqueSim's: COM on the PFD at x 0.77965, y 0.078226, w 0.056804, h 0.064645 (73x62 px at 998,75), NAV on
 the MFD at x 0.169827, y 0.085938, w 0.04233, h 0.060937 (54x59 px at 217,83),
-each over the standby column only. A profile is aircraft-specific, so a guess
+each over the standby column only. The C172's, around the frame of both rows and
+clear of the arrow beside it, both on the PFD: COM at x 0.764045, y 0.087097,
+w 0.063046, h 0.056452 (81x54 px at 978,84), NAV at x 0.16417, y 0.087097,
+w 0.054931, h 0.056452 (70x54 px at 210,84). A profile is aircraft-specific, so a guess
 there costs only that aircraft -- and these are not guesses.
 
 ### What is not verified
 
-The colour window and both thresholds come from **one JPEG screenshot**
+The colour window and both thresholds were set from **one JPEG screenshot**
 (`docs/images/pfd-mfd.jpg`), not from a capture: the selected standby digits
 measure H 89-91, S 179+, V 114+ there; the box background V ~32; the green
 active frequency H ~60; the PFD's sky H ~115; the MFD's map H ~68; a tight
 rectangle's selected half 0.19-0.23 cyan, a sloppy one's 0.05-0.07, the
 unselected half 0.000 (0.004 where a sloppy rectangle caught a cyan course
-line on the map). JPEG smears colour and a capture does not. One live
-measurement has since been reported: the SR22 boxes above read 0.236 (COM)
-and 0.234 (NAV) cyan on the selected row against 0.000 on the other, on a
-live capture -- comfortably inside both thresholds, but one aircraft on one
-machine. The synthetic frames the tests use draw the boxes in plausible
+line on the map). JPEG smears colour and a capture does not. Live captures
+have since landed comfortably inside both thresholds, rows 1 and 2 alike, with
+0.000 on the other row every time: 0.234 to 0.242 on the SR22s' digits, 0.177
+(COM) and 0.190 (NAV) on the C172's frame, 0.165 and 0.170 on the Phenom 300 --
+but all on one machine. The synthetic frames the tests use draw the boxes in plausible
 colours, not X-Plane's. `dump-radios` prints, for each
 configured box, each row's cyan fraction and the median HSV of its coloured
 pixels of any hue -- the measurement to check the defaults against -- and

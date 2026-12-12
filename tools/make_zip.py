@@ -74,10 +74,10 @@ EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".bak")
 #: developer's src/profiles/ is a profile for *their* aircraft, and a zip that
 #: carried it would apply their pages to a stranger's aircraft. A shipped
 #: profile's [radios] must be measured on live pop-outs at the default
-#: window_management size, as sr22.toml's are; test_packaging.py holds them
-#: to that size.
+#: window_management size, as c172.toml's and sr22.toml's are;
+#: test_packaging.py holds them to that size.
 PROFILES_DIR = "profiles"
-SHIPPED_PROFILES = frozenset({"default.toml", "example.toml", "sr22.toml"})
+SHIPPED_PROFILES = frozenset({"default.toml", "example.toml", "c172.toml", "sr22.toml"})
 
 #: A release number, PEP 440's common shapes only: 1.2.3, 1.2.3rc1,
 #: 1.2.3.post1, 1.2.3.dev1. Deliberately narrow -- a tag that is not one of

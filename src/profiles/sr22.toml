@@ -1,6 +1,11 @@
-# Aircraft profile for the TorqueSim Cirrus SR22 (Cirrus Perspective G1000),
-# shipped with GlassLinkXP. Both pages below were read off a live display
-# of that aircraft in X-Plane 12.4 and checked against the picture.
+# Aircraft profile for the Cirrus SR22, shipped with GlassLinkXP. It covers
+# three aircraft, each read off a live display in X-Plane 12.4 and checked
+# against the picture: the SR22 that comes with X-Plane ("Cirrus SR22.acf"),
+# and the TorqueSim SR22 ("SR22.acf") and SR22TN ("SR22TN.acf").
+#
+# One profile is enough because their radio boxes are in the same place, and
+# where their softkeys differ -- the ENGINE page -- the keys themselves say
+# which aircraft it is.
 #
 # A running daemon re-reads this folder within a few seconds of a file in it
 # changing, and reads it whenever it starts: saving is all it takes. An update
@@ -8,13 +13,16 @@
 # added, and everything else in this file, stays as you left it.
 
 [aircraft]
-name = "Cirrus SR22 (TorqueSim)"
+name = "Cirrus SR22"
 # The type code X-Plane reports (sim/aircraft/view/acf_ICAO): exact, any of
-# the list, ignoring case. Every variant of a type shares it.
-icao = ["SR22"]
+# the list, ignoring case. The TorqueSim SR22TN reports S22T.
+icao = ["SR22", "S22T"]
 # Part of the .acf file name, ignoring case. An acf match beats an icao
-# match, so this is what tells two variants of one type apart.
-acf = ["SR22.acf"]
+# match, so this is what tells two variants of one type apart. "SR22.acf" is
+# part of "Cirrus SR22.acf" too, so it finds X-Plane's own SR22 as well: a
+# separate profile for that one would tie with this one, and then neither
+# would be used.
+acf = ["SR22.acf", "SR22TN.acf"]
 
 # The NAV and COM tuning boxes. On this aircraft COM is on the PFD and NAV on
 # the MFD. Each rectangle covers only the STANDBY column (COM 120.950 /
@@ -40,18 +48,21 @@ nav = { x = 0.169827, y = 0.085938, w = 0.04233, h = 0.060937 }
 
 # -- MFD -------------------------------------------------------------------
 #
-# ENGINE (cell 1) switches between these two pages and reads ENGINE on both,
+# ENGINE (cell 1) switches between the top level and the ENGINE page and reads ENGINE on both,
 # so it never identifies one on its own.
 
-# The top level. ENGINE 96%, MAP 96%. Cell 10 is not in `labels`: it steps
-# through DCLTR, DCLTR-1, DCLTR-2 and DCLTR-3 as it is pressed.
+# The top level. ENGINE 96%, MAP 95%. Only the TorqueSim aircraft have CHKLIST;
+# a page never fills in a key that is blank, so it does no harm on the other.
+# Cell 10 is not in `labels`: it steps through DCLTR, DCLTR-1, DCLTR-2 and
+# DCLTR-3 as it is pressed.
 [[screen]]
 name = "mfd-main"
 display = "mfd"
 match = { 1 = "ENGINE", 3 = "MAP" }
 labels = { 1 = "ENGINE", 3 = "MAP", 12 = "CHKLIST" }
 
-# ENGINE pressed. ASSIST 96%, FUEL 96%, and the page above has neither.
+# ENGINE pressed, on the TorqueSim aircraft. ASSIST 96%, FUEL 96%, and no
+# other page has FUEL in that place.
 # ANTI-ICE reads 88% but its first letter touches the cell's left edge, so it
 # is a label only.
 [[screen]]
@@ -59,3 +70,10 @@ name = "mfd-engine"
 display = "mfd"
 match = { 6 = "ASSIST", 11 = "FUEL" }
 labels = { 1 = "ENGINE", 2 = "ANTI-ICE", 6 = "ASSIST", 11 = "FUEL" }
+
+# ENGINE pressed, on X-Plane's own SR22. ASSIST 96%, RST FUEL 96%.
+[[screen]]
+name = "mfd-engine-builtin"
+display = "mfd"
+match = { 6 = "ASSIST", 11 = "RST FUEL" }
+labels = { 1 = "ENGINE", 6 = "ASSIST", 9 = "DEC FUEL", 10 = "INC FUEL", 11 = "RST FUEL" }

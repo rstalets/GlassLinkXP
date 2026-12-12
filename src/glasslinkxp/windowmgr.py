@@ -30,7 +30,8 @@ a command client, both injectable, so the decision-making here -- which window
 counts as missing, which command that means firing, where the result should be
 put -- is covered by ``tests/test_windowmgr.py`` on any platform. What cannot
 be covered anywhere but a real Windows box with a real X-Plane is whether
-user32 and the sim do what they are asked; see README's *Not verified here*.
+user32 and the sim do what they are asked; see *Not verified here* in
+docs/DEVELOPER.md.
 """
 
 from __future__ import annotations

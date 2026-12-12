@@ -81,7 +81,7 @@ def test_a_profile_changed_by_hand_is_taken_up_by_itself(aircraft):
     app, page, folder = aircraft
     page.choose("sr22")
     path = folder / "sr22.toml"
-    path.write_text(path.read_text(encoding="utf-8").replace("Cirrus SR22 (TorqueSim)", "Mine"),
+    path.write_text(path.read_text(encoding="utf-8").replace("Cirrus SR22\"", "Mine\""),
                     encoding="utf-8")
     app.watch_files()
     assert _entries(page)["sr22"][0] == "Mine"
@@ -126,10 +126,10 @@ def test_each_field_applies_when_it_is_left(aircraft):
     before = path.read_text(encoding="utf-8")
     page.form.name.on_commit("My SR22")
     page.form.acf.on_commit("SR22.acf, Cirrus")
-    page.form.icao.on_commit("SR22, S22T")
+    page.form.icao.on_commit("SR22, SR20")
     profile = load_profile(path)
     assert (profile.name, profile.acf, profile.icao) == (
-        "My SR22", ("SR22.acf", "Cirrus"), ("SR22", "S22T"))
+        "My SR22", ("SR22.acf", "Cirrus"), ("SR22", "SR20"))
     after = path.read_text(encoding="utf-8")
     assert len([1 for a, b in zip(before.splitlines(), after.splitlines()) if a != b]) == 3
     assert _entries(page)["sr22"][0] == "My SR22"
@@ -149,8 +149,8 @@ def test_a_profile_cannot_be_left_matching_nothing(aircraft):
     page.choose("sr22")
     page.form._set_fits(icao="")
     page.form._set_fits(acf="")
-    assert load_profile(folder / "sr22.toml").acf == ("SR22.acf",)
-    assert page.form.acf.get() == "SR22.acf", "put back"
+    assert load_profile(folder / "sr22.toml").acf == ("SR22.acf", "SR22TN.acf")
+    assert page.form.acf.get() == "SR22.acf, SR22TN.acf", "put back"
     assert "needs" in said(app)
 
 
@@ -212,7 +212,7 @@ def test_what_is_typed_for_one_aircraft_never_reaches_another(two):
     _type(app, page.form.acf, "Phenom300E")
     page.list._rows["sr22"][1].event_generate("<Button-1>", x=3, y=3)
     app.root.update()
-    assert page.chosen == "sr22" and page.form.acf.get() == "SR22.acf"
+    assert page.chosen == "sr22" and page.form.acf.get() == "SR22.acf, SR22TN.acf"
     page.form.acf.event_generate("<Return>")
     app.root.update()
     assert (folder / "sr22.toml").read_bytes() == other

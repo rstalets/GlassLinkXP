@@ -438,6 +438,10 @@ labels = { 2 = "EXIT", 5 = "CHECK" }
 """
 
 
+#: Added to sr22.toml since: X-Plane's own SR22, whose ENGINE page differs.
+BUILTIN = "mfd-engine-builtin"
+
+
 def _shipped(name="sr22.toml") -> str:
     return (SRC / "profiles" / name).read_text(encoding="utf-8")
 
@@ -458,7 +462,7 @@ def _migrate(text: str, previous: str | None = None, shipped: str | None = None)
 def test_released_pages_are_moved_or_brought_up_to_date(pages):
     merged, changes = _migrate(HEAD + pages)
     assert changes.removed == ["pfd-main", "xpdr", "xpdr-code"]
-    assert changes.added == ([] if "mfd-main" in pages else ["mfd-main"])
+    assert changes.added == ([BUILTIN] if "mfd-main" in pages else ["mfd-main", BUILTIN])
     assert _pages(merged) == _pages(_shipped()), "nothing but this version's pages is left"
 
 
@@ -471,7 +475,7 @@ def test_a_kept_profile_with_boxes_of_its_own_keeps_them_exactly():
     assert changes.any
     assert merged.startswith(HEAD), "[aircraft] and its comments, untouched"
     assert merged.endswith(OWN_RADIOS), "and [radios], down to how it is written"
-    assert set(_pages(merged)) == {"mfd-main", "mfd-engine"}
+    assert set(_pages(merged)) == {"mfd-main", "mfd-engine", BUILTIN}
     before, after = tomllib.loads(text), tomllib.loads(merged)
     assert after["radios"] == before["radios"] and after["aircraft"] == before["aircraft"]
 
@@ -515,7 +519,7 @@ def test_a_shipped_page_that_would_tie_with_the_users_is_not_written():
     """Two pages with one match are a tie, and a tie applies neither."""
     own = OWN_PAGE.replace('{ 2 = "EXIT", 5 = "CHECK" }', '{ 1 = "ENGINE", 3 = "MAP" }')
     merged, changes = _migrate(HEAD + FIRST_PAGES + own)
-    assert changes.skipped == ["mfd-main"] and changes.added == []
+    assert changes.skipped == ["mfd-main", BUILTIN] and changes.added == []
     assert "mfd-main" not in _pages(merged)
 
 
@@ -577,9 +581,9 @@ def test_with_no_record_a_page_missing_from_its_own_release_was_deleted():
     """mfd-main came with the second release: missing from the first's pages it
     is new, and missing from the second's it was taken out."""
     _merged, changes = _migrate(HEAD + FIRST_PAGES)
-    assert changes.added == ["mfd-main"]
+    assert changes.added == ["mfd-main", BUILTIN]
     merged, changes = _migrate(HEAD + _without(SECOND_PAGES, "mfd-main"))
-    assert changes.added == [] and "mfd-main" not in _pages(merged)
+    assert changes.added == [BUILTIN] and "mfd-main" not in _pages(merged)
     renamed = HEAD + SECOND_PAGES.replace('name = "mfd-main"', 'name = "top"').replace(
         '{ 1 = "ENGINE", 3 = "MAP" }', '{ 3 = "MAP", 12 = "CHKLIST" }')
     merged, changes = _migrate(renamed)
@@ -671,7 +675,7 @@ def test_an_update_brings_a_kept_profile_up_to_date_and_says_so(install, capsys)
     assert not written.startswith(b"\xef\xbb\xbf")
     assert written.count(b"\n") == written.count(b"\r\n"), "line endings as they were"
     profile = load_profile(kept)
-    assert [s.name for s in profile.screens] == ["mfd-engine", "mfd-main"]
+    assert [s.name for s in profile.screens] == ["mfd-engine", "mfd-main", BUILTIN]
     assert len(profile.radios) == 2
     assert load_default(install / "profiles").screens
 

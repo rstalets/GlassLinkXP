@@ -225,6 +225,7 @@ def test_only_the_shipped_profiles_ship():
     """
     assert make_zip.should_include(Path("profiles/default.toml"))
     assert make_zip.should_include(Path("profiles/example.toml"))
+    assert make_zip.should_include(Path("profiles/c172.toml"))
     assert make_zip.should_include(Path("profiles/sr22.toml"))
     assert not make_zip.should_include(Path("profiles/phenom300.toml"))
     assert not make_zip.should_include(Path("profiles/sub/example.toml"))
@@ -235,6 +236,7 @@ def test_only_the_shipped_profiles_ship():
             names = zf.namelist()
         assert "profiles/default.toml" in names
         assert "profiles/example.toml" in names
+        assert "profiles/c172.toml" in names
         assert "profiles/sr22.toml" in names
         assert "profiles/my-own-aircraft.toml" not in names
     finally:
