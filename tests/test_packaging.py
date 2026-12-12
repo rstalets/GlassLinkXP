@@ -110,6 +110,14 @@ def test_the_installer_passes_the_plugin_script_only_switches_it_declares():
         assert switch in declared, f"install.ps1 passes -{switch}, which the plugin script does not accept"
 
 
+def test_a_single_x_plane_is_not_taken_for_its_first_letter():
+    """PowerShell returns a one-item list as the item itself, and [0] of a
+    path is "D": the plugin went into a folder called that, and it said it had
+    worked."""
+    calls = re.findall(r"=\s*(.*Find-XPlane.*)", _plugin_script())
+    assert calls == ["@(Find-XPlane)"]
+
+
 def test_xppython3_is_checked_for_before_our_plugin_is_copied_in():
     """Order, because a PI_ file with no XPPython3 to load it does nothing.
 

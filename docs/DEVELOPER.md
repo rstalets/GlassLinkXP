@@ -781,6 +781,19 @@ redesign):
 * **`install.ps1` over a running copy**, under Windows PowerShell 5.1: it
   found the GUI's two `pythonw.exe` processes; N left everything as it was;
   S stopped them, kept `profiles/`, reinstalled and migrated config.toml.
+* **A first install, start to finish** (2026-12-12, the built zip, no earlier
+  copy in place, `install.cmd` with its questions answered from a pipe, Windows
+  PowerShell 5.1): exit code 0. With the desktop shortcut and no config.toml
+  the window opened reading the SR22's two displays with every label right,
+  and *sent* them: X-Plane's datarefs followed three page changes, the keypad
+  included, with the window closed to the tray. A second click on the shortcut
+  brought that window back. uv, its package cache and XPPython3 were already
+  on the machine, so downloading those was not part of it.
+* **One X-Plane, found once**, broke `install-xplane-plugin.ps1`: PowerShell
+  returns a one-item list as the item, and `[0]` of a path is its first letter,
+  so XPPython3 and the plugin went into a folder called `D` and it reported
+  success. Hidden here because the same install was counted twice, with and
+  without a trailing slash. Both are fixed, and the script was run again.
 
 Still not seen: the tray icon's colours, tooltip and right-click menu (a
 full-screen X-Plane covers the taskbar), and the Start-with-Windows entry
@@ -834,9 +847,9 @@ live X-Plane* above for the ones since run:
   would read as unknown. No rectangle has been measured on a real pop-out,
   which is why none ships. `dump-radios` against a live capture is the check.
 * **Parts of the window against a live sim.** The pages were driven live (see
-  *The redesigned window* above), but not with sending switched on, not from
-  an installed copy, and not the real tray icon, the login entry, *Open file*
-  or monitors at different scalings.
+  *The redesigned window* above), and an installed copy sent labels, but not the
+  tray icon's own menu, the login entry at a real login, *Open file*, or
+  monitors at different scalings.
 * **The dark title bar and the window icon.** `gui/titlebar.py`'s
   `DwmSetWindowAttribute` and `SetWindowPos` calls are made by every window the
   suite opens on Windows, but nothing reads the result back: the tests check
@@ -943,15 +956,9 @@ live X-Plane* above for the ones since run:
   boxes were read off a live display at 1280x960 by the user and are what
   ships; this container only checked that the synthetic frames, now drawn at
   1280x960 with that geometry, still read.
-* **`install.ps1` / `install.cmd`, and `src/scripts/install-xplane-plugin.ps1`,
-  on Windows.** Both scripts now parse clean and the plugin script has been
-  *run*, but under PowerShell 7 on Linux (see *Verified offline*), which is
-  not the Windows PowerShell 5.1 a user's `install.cmd` starts. Untested
-  either way: everything Windows-only in them -- the `WScript.Shell` desktop
-  shortcut, `SendMessageTimeout` broadcasting the new `TESSDATA_PREFIX`,
-  `winget`, `%APPDATA%` layout, the `uv` bootstrap, and `install.cmd` itself.
-  `install.ps1` has never been run at all: it copies into `%APPDATA%` and
-  runs `uv sync` on the machine it is on.
+* **The installers on a machine with nothing on it**: the `uv` bootstrap and
+  `winget`, downloading the packages, and putting XPPython3 into a real
+  X-Plane. A whole update over an older install has not been run either.
 * **The `Type_Int` datarefs.** The plugin registers them with `readInt` /
   `writeInt` per the XPPython3 documentation and the round trip is tested
   against the stubbed SDK, but no X-Plane has created one.
@@ -1007,7 +1014,3 @@ live X-Plane* above for the ones since run:
   * **Focus.** Bringing the window forward from the tray or from a second
     launch uses `deiconify`/`lift`/`focus_force`; Windows' foreground-lock
     rules may leave it behind other windows, flashing on the taskbar.
-* **That Tk is present in the venv the installer builds.** uv's
-  python-build-standalone Windows builds do ship the tcl/tk files; this has
-  not been confirmed on Windows here, so both the installer and
-  `glasslinkxp-gui.cmd` check for Tk and warn rather than assuming.

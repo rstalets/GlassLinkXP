@@ -89,7 +89,9 @@ function Find-XPlane {
     if (Test-Path $record) {
         foreach ($line in (Get-Content $record -ErrorAction SilentlyContinue)) {
             $p = $line.Trim()
-            if ($p -and (Test-XPlaneRoot $p)) { $found.Add((Resolve-Path $p).Path) }
+            # X-Plane writes its own with a slash on the end; the list below
+            # has none, and the same folder would be found twice.
+            if ($p -and (Test-XPlaneRoot $p)) { $found.Add((Resolve-Path $p).Path.TrimEnd('\')) }
         }
     }
     foreach ($c in @(
@@ -114,7 +116,8 @@ if ($XPlanePath) {
     }
     $XPlanePath = (Resolve-Path $XPlanePath).Path
 } else {
-    $hits = Find-XPlane
+    # @(): one install comes back as a plain string, whose [0] is its first letter.
+    $hits = @(Find-XPlane)
     if ($hits.Count -eq 0) {
         Fail @'
 Could not find X-Plane 12. Pass it explicitly:
@@ -313,12 +316,14 @@ if (Test-Path $pyPluginDir) {
 # The plugin itself
 # --------------------------------------------------------------------------
 Write-Step 'Installing PI_GlassLinkXP.py'
+# Whether a running X-Plane has to be restarted to pick any of this up.
+$changed = $true
 if (-not (Test-Path $sourcePlug)) { Fail "plugin source not found: $sourcePlug" }
 $dest = Join-Path $pyPluginDir 'PI_GlassLinkXP.py'
 if ((Test-Path $dest) -and -not $Force) {
     $a = (Get-FileHash $sourcePlug -Algorithm SHA256).Hash
     $b = (Get-FileHash $dest       -Algorithm SHA256).Hash
-    if ($a -eq $b) { Write-Ok 'already installed and identical' }
+    if ($a -eq $b) { $changed = $installXp3; Write-Ok 'already installed and identical' }
     else { Copy-Item $sourcePlug $dest -Force; Write-Ok "updated: $dest" }
 } else {
     Copy-Item $sourcePlug $dest -Force
@@ -336,6 +341,7 @@ $legacyPlug = Join-Path $pyPluginDir 'PI_G1000SoftkeyLabels.py'
 if (Test-Path $legacyPlug) {
     Write-Step 'Removing the plugin this replaces'
     Remove-Item $legacyPlug -Force
+    $changed = $true
     Write-Ok "removed: $legacyPlug (it registered the old g1000/softkey/* datarefs)"
     Write-Warn2 'any Stream Deck buttons still addressing g1000/softkey/... need'
     Write-Warn2 'changing to glasslinkxp/softkey/... -- see README.md.'
@@ -354,14 +360,12 @@ Write-Host @"
    Plugin    : $dest
 
  Next:
-   1. $(if (-not $xp3Xpl) { 'Install XPPython3: https://xppython3.readthedocs.io/en/latest/usage/installation_plugin.html' } elseif ($running) { 'RESTART X-Plane (it is running now -- plugins load at startup)' } else { 'Start X-Plane 12 and load an aircraft with a G1000' })
-   2. Confirm the 48 datarefs registered:
-        src\scripts\install-xplane-plugin.ps1 -VerifyOnly
-   3. Pop out the PFD and MFD into their own windows, then:
-        .\glasslinkxp list-windows
-        .\glasslinkxp calibrate
+   1. $(if (-not $xp3Xpl) { 'Install XPPython3: https://xppython3.readthedocs.io/en/latest/usage/installation_plugin.html' } elseif ($running -and $changed) { 'RESTART X-Plane (it is running now -- plugins load at startup)' } elseif ($running) { 'Load an aircraft with a G1000 (X-Plane is running, and already has this plugin)' } else { 'Start X-Plane 12 and load an aircraft with a G1000' })
+   2. Open GlassLinkXP. It opens the pop-outs and starts reading by itself.
 
- If the plugin does not load, look in the X-Plane root at:
+ To check that the plugin loaded, with X-Plane running:
+   powershell -ExecutionPolicy Bypass -File "$PSCommandPath" -VerifyOnly
+ If it did not, look in the X-Plane root at:
    Log.txt  and  XPPython3.log
 ============================================================
 "@ -ForegroundColor Green
