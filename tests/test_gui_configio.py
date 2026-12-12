@@ -1,9 +1,11 @@
-"""Reading and writing config.toml on the GUI's behalf.
+"""Reading and writing config.toml, and the vocabulary, on the GUI's behalf.
 
-The writer is only trustworthy if what it writes loads back as what it was
-given, so that is what most of this checks -- through the daemon's own
-``load_config``, not through a second reader written to agree with it.
+Two things matter: that what is written loads back, through the daemon's own
+``load_config``, as what was asked for; and that nothing else in the file is
+different, to the byte, because most of it is only ever edited by hand.
 """
+
+from pathlib import Path
 
 import pytest
 
@@ -22,10 +24,16 @@ from glasslinkxp.config import (
 )
 from glasslinkxp.gui import configio, schema
 
+EXAMPLE = Path(__file__).resolve().parents[1] / "src" / "config.example.toml"
+
+
+def _save(path, document):
+    configio.write_text(path, configio.dumps(document), backup=False)
+
 
 def test_the_defaults_round_trip_through_the_writer(tmp_path):
     path = tmp_path / "config.toml"
-    configio.save(path, configio.default_document(), backup=False)
+    _save(path, configio.default_document())
     assert load_config(path) == default_config()
 
 
@@ -67,166 +75,166 @@ def test_a_thoroughly_non_default_config_round_trips(tmp_path):
                               retry_interval=9.0),
     )
     path = tmp_path / "config.toml"
-    configio.save(path, configio.document_from_config(config), backup=False)
+    _save(path, configio.document_from_config(config))
     assert load_config(path) == config
 
 
 def test_the_packages_own_files_are_not_written_into_the_config(tmp_path):
-    """They are absolute paths into this checkout. Writing them out of the
-    form -- which is what the first Save did -- pins the config to one
-    install, so moving or reinstalling the project stops the daemon starting.
-    config.example.toml leaves them out for the same reason."""
+    """They are absolute paths into this checkout, so writing one out would
+    pin the config to one install."""
     document = configio.default_document()
-    for key in ("screens_file", "labels_file"):
-        assert key not in document["ocr"]
+    assert "labels_file" not in document["ocr"]
 
     path = tmp_path / "config.toml"
-    configio.save(path, document, backup=False)
-    text = path.read_text(encoding="utf-8")
-    assert "screens_file" not in text
-    assert "labels_file" not in text
-
-    # and the daemon still finds them, because absent means "the package's"
-    loaded = load_config(path)
-    assert loaded.ocr.screens_file == OcrConfig().screens_file
-    assert loaded.ocr.labels_file == OcrConfig().labels_file
-
-
-def test_a_file_the_user_chose_is_kept(tmp_path):
-    """Only the default is left out. A path somebody typed is theirs."""
-    mine = tmp_path / "my_screens.toml"
-    document = configio.default_document()
-    document["ocr"]["screens_file"] = str(mine)
-    path = tmp_path / "config.toml"
-    configio.save(path, document, backup=False)
-    assert str(mine) in path.read_text(encoding="utf-8")
-
-
-def test_an_empty_box_is_a_way_back_to_the_packages_own_file():
-    """The form says "unset" with None, and these have to be able to say it."""
-    for key in ("screens_file", "labels_file"):
-        setting = schema.setting("ocr", key)
-        assert setting.optional, f"{key} cannot be cleared"
-        assert configio.parse_field(setting, "") is None
-
-
-def test_a_package_default_that_is_not_optional_is_refused():
-    with pytest.raises(ValueError):
-        schema.Setting("screens_file", "path", "Pages file", package_default=True)
+    _save(path, document)
+    # and the daemon still finds it, because absent means "the package's"
+    assert load_config(path).ocr.labels_file == OcrConfig().labels_file
 
 
 def test_an_unset_optional_setting_is_left_out(tmp_path):
     """TOML has no null; an absent key is the unset state, and is what the
     daemon reads back as None."""
     path = tmp_path / "config.toml"
-    configio.save(path, configio.default_document(), backup=False)
+    _save(path, configio.default_document())
     assert "tessdata_path" not in path.read_text(encoding="utf-8")
     assert load_config(path).ocr.tessdata_path is None
 
 
-def test_dropping_unset_keys_does_not_disturb_the_document():
-    """The form still needs somewhere to put an empty box."""
-    document = configio.default_document()
-    configio.strip_unset(document)
-    assert document["ocr"]["tessdata_path"] is None
+# -- changing a setting leaves the rest of the file alone ------------------------
 
 
-def test_the_written_file_points_at_the_reference(tmp_path):
+def _differing(before, after):
+    """Lines that differ, pairwise -- for files of equal length."""
+    assert len(before.splitlines()) == len(after.splitlines())
+    return [b for a, b in zip(before.splitlines(), after.splitlines()) if a != b]
+
+
+def test_changing_one_setting_changes_one_line_of_the_shipped_file():
+    before = EXAMPLE.read_text(encoding="utf-8")
+    after = configio.change(before, {("app", "loop_hz"): 20.0})
+    assert _differing(before, after) == ["loop_hz = 20.0"]
+
+
+#: A file of somebody's own: tuned [ocr] and [color], boxes, notes, and a table
+#: this version does not know.
+OWN = """\
+# my notes
+[app]
+loop_hz = 20.0   # plenty
+
+[window_management]
+enabled = true
+size = [1280, 960]
+
+[display.pfd]
+window_title = "pilot-1000"
+
+[display.mfd]
+window_title = "center-1000"
+
+[ocr]
+psm = 8                         # reads better on this screen
+upscale = 6.0
+sharpen_ladder = [
+    [1.2, 1.4],  # this one
+    [0.0, 0.0],
+]
+
+[color]
+value_max = 72
+
+[radios.pfd]
+com = { x = 0.77, y = 0.012, w = 0.11, h = 0.088 }  # measured
+
+[something_new]
+a = 1
+"""
+
+#: Every change the Settings and Strip position pages make.
+CHANGES = {
+    "rate": {("app", "loop_hz"): 12.0},
+    "popouts off": {("window_management", "enabled"): False},
+    "popout size": {("window_management", "size"): [1024, 768]},
+    "window": {("display", "pfd", "enabled"): True,
+               ("display", "pfd", "window_title"): 'Bob\'s "PFD"'},
+    "window not used": {("display", "mfd", "enabled"): False},
+    "address": {("publish", "base_url"): "http://127.0.0.1:8087"},
+    "strip": configio.geometry_changes("mfd", StripGeometry(x=0.2, w=0.5)),
+    "vocabulary": {("ocr", "labels_file"): "labels.txt"},
+}
+
+
+@pytest.mark.parametrize("name", CHANGES)
+def test_a_save_from_the_window_keeps_every_other_line(name, tmp_path):
+    """[ocr], [color], [radios], the unknown table and the notes: none of it is
+    in the window, and none of it may change."""
+    changes = CHANGES[name]
+    after = configio.change(OWN, changes)
+    changed = {path[-1] for path in changes}
+    kept = [line for line in OWN.splitlines() if line.split("=")[0].strip() not in changed]
+    lines = after.splitlines()
+    assert [line for line in lines if line in kept and line] == [line for line in kept if line]
+
+    wanted = configio.loads(OWN)
+    for path, value in changes.items():
+        configio.set_in(wanted, path, value)
+    assert configio.loads(after) == wanted
     path = tmp_path / "config.toml"
-    configio.save(path, configio.default_document(), backup=False)
-    assert "docs/CONFIGURATION.md" in path.read_text(encoding="utf-8")
+    path.write_text(after, encoding="utf-8")
+    loaded = load_config(path)
+    assert (loaded.ocr.psm, loaded.ocr.sharpen_ladder) == (8, ((1.2, 1.4), (0.0, 0.0)))
+    assert loaded.color.value_max == 72 and len(loaded.radios) == 1
 
 
-def test_saving_keeps_the_previous_file(tmp_path):
-    path = tmp_path / "config.toml"
-    path.write_text("# my own notes\n[app]\nloop_hz = 3.0\n", encoding="utf-8")
-    backup = configio.save(path, configio.default_document())
-    assert backup is not None and backup.read_text().startswith("# my own notes")
+def test_a_box_is_written_on_one_line_like_the_example(tmp_path):
+    box = RadioRegion("mfd", "nav", 0.06, 0.012, 0.11, 0.088)
+    after = configio.change(OWN, {("radios", "mfd", "nav"): box.as_dict(),
+                                  ("radios", "pfd", "com"): None})
+    assert "nav = {x = 0.06" in after or "nav = { x = 0.06" in after
+    assert configio.radios_in(configio.loads(after)) == (box,)
 
 
-def test_the_raw_editor_writes_text_through_unchanged(tmp_path):
-    path = tmp_path / "config.toml"
-    path.write_text("[app]\nloop_hz = 1.0\n", encoding="utf-8")
-    text = "# a comment the form would have eaten\n[app]\nloop_hz = 9.0\n"
-    configio.save_text(path, text)
-    assert path.read_text(encoding="utf-8") == text
-    assert load_config(path).loop_hz == 9.0
+@pytest.mark.parametrize("text", [
+    "",
+    "app = { loop_hz = 3.0 }\n",
+    "app.loop_hz = 3.0\n",
+    "[display.pfd]\nenabled = true\n[ocr]\npsm = 8\n[display.mfd]\nenabled = true\n",
+    '[display."G1000 PFD"]\nwindow_title = "x"\n[[screen]]\nname = "x"\n',
+    "title = \"mine\"\n[extra]\nwhen = 1979-05-27T07:32:00Z\n[extra.deeper]\nb = 2\n",
+])
+def test_any_legal_layout_is_changed_correctly(text):
+    changes = {("app", "loop_hz"): 9.0, ("display", "mfd", "geometry", "x"): 0.2,
+               ("publish", "base_url"): None}
+    wanted = configio.loads(text)
+    for path, value in changes.items():
+        configio.set_in(wanted, path, value)
+    assert configio.loads(configio.change(text, changes)) == wanted
 
 
-def test_the_raw_editor_refuses_to_write_broken_toml(tmp_path):
-    path = tmp_path / "config.toml"
-    path.write_text("[app]\nloop_hz = 1.0\n", encoding="utf-8")
+def test_the_displays_there_are_by_default_are_written_with_the_first_change():
+    both = {("display", d.key, "window_title"): d.window_title for d in default_config().displays}
+    change = {("display", "mfd", "window_title"): "mine"}
+    assert configio.with_every_display({}, change) == {**both, **change}
+    assert configio.with_every_display({"display": {}}, change) == {**both, **change}
+    assert configio.with_every_display({"display": {"pfd": {}}}, change) == change
+    assert configio.with_every_display({}, {("app", "loop_hz"): 1.0}) == {("app", "loop_hz"): 1.0}
+
+
+def test_a_broken_file_is_not_changed():
     with pytest.raises(configio.ConfigIoError):
-        configio.save_text(path, "[app\nloop_hz =")
-    assert load_config(path).loop_hz == 1.0  # the old file is still intact
+        configio.change("[app\n", {("app", "loop_hz"): 1.0})
 
 
-# -- what the writer can express --------------------------------------------
-#
-# Writing is tomli-w's job now. These are kept because they are the cases a
-# hand-written writer got wrong, and a test suite that only exercised the
-# happy path is what let it ship that way.
-
-
-def _round_trips(text: str) -> bool:
-    document = configio.loads(text)
-    return configio.loads(configio.dumps(document)) == document
-
-
-@pytest.mark.parametrize("name,text", [
-    ("plain tables", '[app]\nloop_hz = 12.0\n'),
-    ("a quoted display key", '[app]\nloop_hz = 1.0\n["display"."G1000 PFD"]\nwindow_title = "x"\n'),
-    ("a key with a dot in it", '[app]\nloop_hz = 1.0\n["display"."pfd.2"]\nenabled = true\n'),
-    ("non-ascii text", '[display.pfd]\nwindow_title = "G1000 PFD \u2014 C172"\n'),
-    ("nested arrays", '[ocr]\nsharpen_ladder = [[0.0, 0.0], [0.5, 1.0]]\n'),
-    ("an empty array", '[ocr]\nsharpen_ladder = []\n'),
-    ("an unknown table", '[something_new]\na = 1\nb = "two"\n'),
-])
-def test_these_round_trip_exactly(name, text):
-    assert _round_trips(text), name
-
-
-def test_a_display_whose_name_needs_quoting_survives(tmp_path):
-    """It produced `[display.G1000 PFD]`, which does not parse -- so the file
-    the GUI had just saved could not be opened again."""
-    from glasslinkxp.config import load_config
-
-    text = '[app]\nloop_hz = 1.0\n["display"."G1000 PFD"]\nwindow_title = "left"\n'
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_writing_keeps_the_files_line_ends_and_the_previous_version(tmp_path, newline):
     path = tmp_path / "config.toml"
-    configio.save(path, configio.loads(text), backup=False)
-    assert [d.key for d in load_config(path).displays] == ["G1000 PFD"]
+    path.write_bytes(f"# notes{newline}[app]{newline}".encode())
+    kept = configio.write_text(path, configio.read_text(path) + "loop_hz = 1.0\n")
+    assert path.read_bytes() == f"# notes{newline}[app]{newline}loop_hz = 1.0{newline}".encode()
+    assert kept.read_bytes() == f"# notes{newline}[app]{newline}".encode()
 
 
-@pytest.mark.parametrize("name,text", [
-    # Every one of these was mangled or silently dropped by the writer this
-    # module used to carry. They are here as a record of why it is a
-    # dependency now, and to catch a future attempt to hand-roll it again.
-    ("an array of tables", '[app]\nloop_hz = 1.0\n[[screen]]\nname = "x"\n'),
-    ("a value at the top level", 'title = "mine"\n[app]\nloop_hz = 1.0\n'),
-    ("a table inside a table", '[extra]\na = 1\n[extra.deeper]\nb = 2\n'),
-    ("a datetime", '[extra]\nwhen = 1979-05-27T07:32:00Z\n'),
-    ("a deeply nested table", '[a.b.c.d]\ne = 1\n'),
-])
-def test_the_shapes_that_used_to_break_now_survive(name, text):
-    assert _round_trips(text), name
-
-
-def test_something_that_is_not_toml_at_all_is_reported(tmp_path):
-    path = tmp_path / "config.toml"
-    original = "[app]\nloop_hz = 3.0\n"
-    path.write_text(original, encoding="utf-8")
-    with pytest.raises(configio.ConfigIoError) as exc:
-        configio.save(path, {"app": {"loop_hz": {1, 2}}}, backup=False)
-    assert "cannot be written as TOML" in str(exc.value)
-    assert path.read_text(encoding="utf-8") == original
-
-
-def test_a_table_the_gui_does_not_know_about_is_kept(tmp_path):
-    document = configio.default_document()
-    document["something_new"] = {"a": 1}
-    path = tmp_path / "config.toml"
-    configio.save(path, document, backup=False)
-    assert "[something_new]" in path.read_text(encoding="utf-8")
+# -- checking --------------------------------------------------------------------
 
 
 def test_validation_rejects_what_the_daemon_would_reject():
@@ -275,95 +283,6 @@ def test_a_config_full_of_bytes_that_are_not_text_is_reported(tmp_path):
         configio.read_document(path)
 
 
-# -- form fields -----------------------------------------------------------
-
-
-@pytest.mark.parametrize("section,key,text,expected", [
-    ("app", "loop_hz", "12.5", 12.5),
-    ("app", "change_gating", "true", True),
-    ("app", "change_gating", "false", False),
-    ("app", "change_tolerance", "6", 6),
-    ("ocr", "whitelist", " ABC ", "ABC"),
-    ("ocr", "sharpen_ladder", "[[0.0, 0.0], [0.5, 1.0]]", [[0.0, 0.0], [0.5, 1.0]]),
-    ("window_management", "size", "[1600, 1200]", [1600, 1200]),
-    ("ocr", "tessdata_path", "", None),
-])
-def test_form_values_parse(section, key, text, expected):
-    assert configio.parse_field(schema.setting(section, key), text) == expected
-
-
-def test_a_required_field_left_empty_is_refused():
-    with pytest.raises(configio.ConfigIoError):
-        configio.parse_field(schema.setting("app", "loop_hz"), "")
-
-
-def test_a_number_field_given_words_is_refused():
-    with pytest.raises(configio.ConfigIoError) as exc:
-        configio.parse_field(schema.setting("app", "change_tolerance"), "quite a lot")
-    assert "whole number" in str(exc.value)
-
-
-def test_a_malformed_composite_field_is_refused():
-    with pytest.raises(configio.ConfigIoError):
-        configio.parse_field(schema.setting("ocr", "sharpen_ladder"), "[[0.0, ")
-
-
-@pytest.mark.parametrize("value", [
-    [[0.0, 0.0], [0.5, 1.0]], [1400, 1000], [], [1.5], ["a", "b"], True, 3, 2.5, "text",
-])
-def test_a_form_field_holds_one_line_of_real_toml(value):
-    """The field text is written as JSON and read back with tomllib.
-
-    That only works because the two notations overlap for these values, so it
-    is asserted rather than assumed -- and asserted through the TOML parser,
-    not through json.
-    """
-    import tomllib
-
-    setting = schema.setting("ocr", "sharpen_ladder")
-    text = configio.format_field(setting, value)
-    assert "\n" not in text
-    assert tomllib.loads(f"v = {text}")["v"] == value
-
-
-def test_composite_fields_survive_a_form_round_trip():
-    setting = schema.setting("ocr", "sharpen_ladder")
-    ladder = ((0.0, 0.0), (0.5, 1.0))
-    assert configio.parse_field(setting, configio.format_field(setting, ladder)) == \
-        [[0.0, 0.0], [0.5, 1.0]]
-
-
-def test_floats_keep_their_decimal_point():
-    assert configio.format_field(schema.setting("app", "loop_hz"), 12) == "12.0"
-
-
-def test_a_whole_number_written_as_a_float_still_fills_its_box():
-    """`change_tolerance = 6.0` is legal TOML and the daemon loads it. Without
-    an int branch the form showed "6.0", parse_field refused it as "not a
-    whole number", and one untouched setting made the whole form unsaveable."""
-    setting = schema.setting("app", "change_tolerance")
-    assert configio.format_field(setting, 6.0) == "6"
-    assert configio.parse_field(setting, configio.format_field(setting, 6.0)) == 6
-
-
-@pytest.mark.parametrize("section,key", [
-    ("app", "change_tolerance"), ("ocr", "psm"), ("ocr", "blank_contrast"),
-    ("color", "value_max"), ("publish", "field_width"), ("geometry", "cells"),
-])
-def test_every_whole_number_setting_survives_a_float_in_the_file(section, key):
-    setting = schema.setting(section, key)
-    assert configio.parse_field(setting, configio.format_field(setting, 8.0)) == 8
-
-
-def test_a_number_that_is_not_whole_is_still_shown_and_still_refused():
-    """It is not an integer, and pretending it is by truncating would change
-    the user's setting behind their back."""
-    setting = schema.setting("app", "change_tolerance")
-    assert configio.format_field(setting, 6.5) == "6.5"
-    with pytest.raises(configio.ConfigIoError):
-        configio.parse_field(setting, "6.5")
-
-
 # -- geometry shared between displays --------------------------------------
 
 
@@ -383,9 +302,14 @@ def test_a_fresh_configuration_has_both_displays_in_the_same_place():
     assert configio.same_geometry(configio.default_document(), "pfd", "mfd")
 
 
+def _put(document, display, geometry):
+    for path, value in configio.geometry_changes(display, geometry).items():
+        configio.set_in(document, path, value)
+
+
 def test_displays_calibrated_apart_are_seen_to_differ():
     document = configio.default_document()
-    configio.set_geometry(document, "mfd", StripGeometry(x=0.2, w=0.5))
+    _put(document, "mfd", StripGeometry(x=0.2, w=0.5))
     assert not configio.same_geometry(document, "pfd", "mfd")
 
 
@@ -395,17 +319,10 @@ def test_writing_a_geometry_writes_every_field(tmp_path):
     document = configio.default_document()
     source = StripGeometry(x=0.0273, y=0.915, w=0.9461, h=0.0675,
                            cells=6, cell_pad_x=0.2, cell_pad_y=0.3)
-    configio.set_geometry(document, "mfd", source)
+    _put(document, "mfd", source)
     path = tmp_path / "config.toml"
-    configio.save(path, document, backup=False)
+    _save(path, document)
     assert load_config(path).display("mfd").geometry == source
-
-
-def test_copying_one_display_onto_another_makes_them_match():
-    document = configio.default_document()
-    configio.set_geometry(document, "pfd", StripGeometry(x=0.0273, w=0.9461))
-    configio.set_geometry(document, "mfd", configio.geometry_of(document, "pfd"))
-    assert configio.same_geometry(document, "pfd", "mfd")
 
 
 def test_setting_a_nested_key_creates_the_tables():
@@ -428,21 +345,14 @@ def test_a_string_with_quotes_and_backslashes_survives(tmp_path):
     document = configio.default_document()
     document["display"]["pfd"]["window_title"] = 'C:\\X-Plane "12"\ta\nb'
     path = tmp_path / "config.toml"
-    configio.save(path, document, backup=False)
+    _save(path, document)
     assert load_config(path).display("pfd").window_title == 'C:\\X-Plane "12"\ta\nb'
 
 
-# -- a section the writer forgets ------------------------------------------
+# -- a section the document forgets ----------------------------------------
 #
-# `document_from_config` builds the document a section at a time, and a
-# section left out of it does not fail anything on its own: the daemon's own
-# loader fills the absent table in from the dataclass defaults, so the
-# round-trip test above still passes. What breaks is the form. It fills each
-# box from the document, an absent key reads as None, and None as a bool is
-# False -- so a defaulted-on setting is drawn switched off, and the next Save
-# writes that back as `false`. [window_management] shipped that way for the
-# length of one screenshot: the box said off, and saving would have turned the
-# feature off for a user who never touched it.
+# The daemon's loader fills an absent table in from its defaults, so leaving
+# one out of document_from_config fails nothing on its own.
 
 
 def _whole_config_sections():
@@ -454,31 +364,16 @@ def _whole_config_sections():
 def test_every_whole_config_section_reaches_the_document(section):
     document = configio.default_document()
     assert section in document, (
-        f"[{section}] is in the form but not in document_from_config, so its boxes "
-        "will show as empty or off and Save will write those values back"
+        f"[{section}] is described but not in document_from_config"
     )
     described = {
         setting.key for setting in schema.BY_SECTION[section].settings
         # Deliberately absent: an empty key means "the file the package ships".
-        if not setting.package_default
+        if not setting.package_default and schema.default_value(section, setting) is not None
     }
     assert described <= set(document[section]), (
         f"{sorted(described - set(document[section]))} missing from [{section}]"
     )
-
-
-@pytest.mark.parametrize("section", _whole_config_sections())
-def test_no_default_in_the_document_reads_as_off_when_it_is_not(section):
-    """The specific symptom, stated as the property it violates."""
-    document = configio.default_document()
-    for setting in schema.BY_SECTION[section].settings:
-        if setting.kind != "bool":
-            continue
-        expected = schema.default_value(section, setting)
-        assert document[section][setting.key] == expected, (
-            f"{section}.{setting.key} defaults to {expected} but the form would show "
-            f"{document[section].get(setting.key)!r}"
-        )
 
 
 def test_window_management_round_trips_off_its_defaults(tmp_path):
@@ -489,16 +384,12 @@ def test_window_management_round_trips_off_its_defaults(tmp_path):
         window_management=WindowManagementConfig(enabled=False, size=(1600, 1200)),
     )
     path = tmp_path / "config.toml"
-    configio.save(path, configio.document_from_config(config), backup=False)
+    _save(path, configio.document_from_config(config))
 
     loaded = load_config(path).window_management
     assert loaded.enabled is False
     assert loaded.size == (1600, 1200)
 
-
-# ---------------------------------------------------------------------------
-# [radios]: not in the form, and never lost by it
-# ---------------------------------------------------------------------------
 
 RADIOS_TEXT = """\
 [app]
@@ -513,29 +404,6 @@ nav = { x = 0.06, y = 0.012, w = 0.11, h = 0.088 }
 """
 
 
-def test_a_radios_table_the_user_wrote_survives_a_save_from_the_form(tmp_path):
-    """The Settings form does not show [radios] -- schema.NOT_IN_THE_FORM says
-    why -- so what it must do is carry it through untouched when the user
-    saves some other setting. Done the way the form does it: read the file,
-    change a field with set_in, validate, save, and load the result with the
-    daemon's own loader."""
-    from glasslinkxp.config import load_config
-
-    path = tmp_path / "config.toml"
-    path.write_text(RADIOS_TEXT, encoding="utf-8")
-    before = load_config(path).radios
-    assert len(before) == 3
-
-    document = configio.read_document(path)
-    configio.set_in(document, ("app", "loop_hz"), 25.0)
-    configio.validate(document, base_dir=tmp_path)
-    configio.save(path, document)
-
-    after = load_config(path)
-    assert after.loop_hz == 25.0
-    assert after.radios == before
-
-
 def test_a_document_made_from_a_config_carries_its_radios(tmp_path):
     from glasslinkxp.config import from_mapping, load_config
 
@@ -543,7 +411,7 @@ def test_a_document_made_from_a_config_carries_its_radios(tmp_path):
     document = configio.document_from_config(config)
     assert document["radios"]["pfd"]["com"] == {"x": 0.77, "y": 0.012, "w": 0.11, "h": 0.088}
     path = tmp_path / "config.toml"
-    configio.save(path, document, backup=False)
+    _save(path, document)
     assert load_config(path).radios == config.radios
 
 
@@ -558,3 +426,47 @@ def test_validation_rejects_a_radio_box_the_daemon_would_reject():
     with pytest.raises(ConfigError):
         configio.validate(document)
 
+
+
+# -- the vocabulary ----------------------------------------------------------------
+
+
+def test_a_label_is_added_to_the_vocabulary_once(tmp_path):
+    path = tmp_path / "labels.txt"
+    path.write_text("# mine\nINSET\nPFD  # the display\n", encoding="utf-8")
+    assert configio.add_labels(path, ["inset", "ANTI-ICE", "ANTI-ICE", "", "PFD"]) == ["ANTI-ICE"]
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# mine\nINSET\nPFD  # the display\n")
+    from glasslinkxp.ocr import parse_labels
+
+    assert parse_labels(text) == ["INSET", "PFD", "ANTI-ICE"]
+    assert configio.add_labels(path, ["ANTI-ICE"]) == []
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_the_vocabulary_is_the_one_the_daemon_reads(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('[ocr]\nlabels_file = "mine/labels.txt"\n', encoding="utf-8")
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine" / "labels.txt").write_text("X\n", encoding="utf-8")
+    where = configio.labels_path(configio.read_document(config), config)
+    assert where.samefile(load_config(config).ocr.labels_file)
+    assert str(configio.labels_path({}, config)) == OcrConfig().labels_file
+
+
+def test_a_vocabulary_of_ones_own_is_where_an_update_looks_for_it(tmp_path):
+    """Made the way ``migrate-config`` would: beside config.toml, named in it by
+    a relative path, with the shipped list kept for the next update to compare
+    with -- so that running it next finds nothing to do."""
+    from glasslinkxp.main import main
+
+    config = tmp_path / "config.toml"
+    config.write_text(EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
+    own, change = configio.own_labels_file(config)
+    config.write_text(configio.change(config.read_text(encoding="utf-8"), change),
+                      encoding="utf-8")
+    configio.add_labels(own, ["MY LABEL"])
+    assert load_config(config).ocr.labels_file == str(own)
+    before = own.read_text(encoding="utf-8")
+    assert main(["-c", str(config), "migrate-config", "--example", str(EXAMPLE)]) == 0
+    assert own.read_text(encoding="utf-8") == before

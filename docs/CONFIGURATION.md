@@ -1,17 +1,15 @@
 # Configuration reference
 
 Every setting in `config.toml`, what it does, and why its default is what it
-is. The GUI's Settings tab shows the same text beside each field.
+is. The window shows the few most people change, and each of those says where;
+the rest are only in the file. Settings › Advanced › Open file opens it, and a
+saved change is picked up by itself. The window changes only the setting you
+change: your comments and everything else in the file stay as they are.
 
-`config.toml` itself carries no comments: the GUI rewrites the whole file when
-you save from the form, so anything written in there would be lost the first
-time somebody pressed a button. This file is where the reasoning lives
-instead. `config.example.toml` is a starting point to copy; a missing config
-file is not an error, and every setting below has a working default.
+`config.example.toml` is a starting point to copy; a missing config file is
+not an error, and every setting below has a working default.
 
-> Generated from `src/glasslinkxp/gui/schema.py`, which is also what the
-> Settings form is built from -- so the form and this document cannot say
-> different things. Regenerate with:
+> Generated from `src/glasslinkxp/gui/schema.py`. Regenerate with:
 >
 > ```
 > python -m glasslinkxp.gui.schema > docs/CONFIGURATION.md
@@ -24,7 +22,7 @@ How often the softkey strip is read. Softkeys only change when you press one, so
 
 ### `loop_hz`
 
-*Rate (Hz)* — a number. Default: `28.0`.
+*Rate (Hz)* — a number. Default: `28.0`. In the window: Settings.
 
 Captures per second. 28 Hz keeps the worst case under about 36 ms. With change gating on, an unchanged cycle costs a fraction of a millisecond, so a high rate is nearly free.
 
@@ -44,7 +42,7 @@ How much a pixel has to move (0-255) to count as changed. Too low and anti-alias
 
 *Aircraft profiles folder* — text (a path or a name). Default: `'profiles'`.
 
-The folder of aircraft profiles: one TOML file per aircraft, holding the softkey pages that are right for that aircraft and no other. While X-Plane is running the loaded aircraft is read every few seconds, and the profile naming it -- by ICAO code, or by part of its .acf file name -- replaces the default pages from the Pages file. With no profile matching, the default pages apply exactly as before. A relative path is relative to config.toml. While monitoring, a saved edit takes effect within a few seconds. The profiles command (glasslinkxp profiles) lists them and says which one an aircraft would get.
+The folder of aircraft profiles: one TOML file per aircraft, holding the softkey pages that are right for that aircraft and no other. While X-Plane is running the loaded aircraft is read every few seconds, and the profile naming it -- by ICAO code, or by part of its .acf file name -- is looked in for the page on screen; default.toml, in the same folder, holds the pages every aircraft falls back to. A relative path is relative to config.toml. A saved edit takes effect within a few seconds. The profiles command (glasslinkxp profiles) lists them and says which pages an aircraft would be read with.
 
 
 ## Pop-out windows — `[window_management]`
@@ -53,13 +51,13 @@ Whether GlassLinkXP opens, sizes and positions the PFD and MFD pop-outs itself, 
 
 ### `enabled`
 
-*Manage the pop-out windows* — true or false. Default: `true`.
+*Manage the pop-out windows* — true or false. Default: `true`. In the window: Settings.
 
 Pops out the PFD and MFD if they are not already open, sizes them, and puts them in the top-left corner of the monitor X-Plane is on -- as soon as X-Plane appears, if GlassLinkXP was started first. Also reopens a pop-out you close while running. Turn off to place the windows yourself -- the right call if a pop-out feeds avionics hardware whose size and position must not change.
 
 ### `size`
 
-*Pop-out size* — a TOML value. Default: `[1280, 960]`.
+*Pop-out size* — a TOML value. Default: `[1280, 960]`. In the window: Settings.
 
 The client size the pop-outs are set to, as [width, height]. Must be 4:3, since the strip position is stored as fractions of the window. Anything else falls back to 1280x960.
 
@@ -70,15 +68,15 @@ Which window this display is captured from.
 
 ### `enabled`
 
-*Use this display* — true or false. Default: `true`.
+*Use this display* — true or false. Default: `true`. In the window: Settings.
 
 Turn off to ignore this display entirely -- for instance if you only fly with the PFD popped out.
 
 ### `window_title`
 
-*Window title contains* — text. Default: `''`.
+*Window title contains* — text. Default: `''`. In the window: Settings.
 
-A distinctive part of the pop-out window's title, matched case insensitively; when several windows contain it, one titled exactly this wins. Use the Find windows tab to see the real titles.
+A distinctive part of the pop-out window's title, matched case insensitively; when several windows contain it, one titled exactly this wins. The Settings page lists the windows that are open.
 
 ### `dataref_prefix`
 
@@ -89,29 +87,29 @@ Where the labels are published. Leave empty for glasslinkxp/softkey/<name>. Chan
 
 ## Softkey strip position — `[display.<name>.geometry]`
 
-Where the strip sits inside the window, as fractions of the window (0-1) so it survives a resize. Set these on the Strip position page rather than by hand: the overlay picture shows you immediately whether each box sits around exactly one label.
+Where the strip sits inside the window, as fractions of the window (0-1) so it survives a resize. Draw it on the Strip position page rather than working these out by hand.
 
 ### `x`
 
-*Left edge* — a number. Default: `0.1413053`.
+*Left edge* — a number. Default: `0.1413053`. In the window: Strip position.
 
 Fraction across the window where the strip starts.
 
 ### `y`
 
-*Top edge* — a number. Default: `0.8712807`.
+*Top edge* — a number. Default: `0.8712807`. In the window: Strip position.
 
 Fraction down the window where the strip starts.
 
 ### `w`
 
-*Width* — a number. Default: `0.7195503`.
+*Width* — a number. Default: `0.7195503`. In the window: Strip position.
 
 Fraction of the window width the strip covers.
 
 ### `h`
 
-*Height* — a number. Default: `0.0243881`.
+*Height* — a number. Default: `0.0243881`. In the window: Strip position.
 
 Fraction of the window height the strip covers.
 
@@ -172,7 +170,7 @@ How much each cell is enlarged before reading. Tesseract wants roughly a 30 pixe
 
 *Sharpening ladder* — a TOML value. Default: `[[0.0, 0.0], [0.5, 1.0], [1.0, 1.4]]`.
 
-Unsharp mask settings tried in order, as [amount, radius] pairs, until one reads a known label. The first rung is no sharpening, so this can never do worse than not trying. Use the Cells tab's tuner rather than editing this by hand.
+Unsharp mask settings tried in order, as [amount, radius] pairs, until one reads a known label. The first rung is no sharpening, so this can never do worse than not trying. `glasslinkxp tune` searches for one that reads better.
 
 ### `threshold`
 
@@ -204,17 +202,11 @@ Below this confidence, a cell may be filled in from a known softkey page instead
 
 A page is only recognised when its identifying cells all read at least this confidently.
 
-### `screens_file`
-
-*Pages file* — text (a path or a name). Default: the `screens.toml` that ships inside the package. Leave it out to use that copy. Setting it writes an absolute path into your config file, which ties the file to one install.
-
-The known softkey pages. Set this only to point at a file of your own.
-
 ### `labels_file`
 
 *Vocabulary file* — text (a path or a name). Default: the `labels.txt` that ships inside the package. Leave it out to use that copy. Setting it writes an absolute path into your config file, which ties the file to one install.
 
-The list of labels a reading is snapped to. Edit it in the Vocabulary tab; it is aircraft and version dependent.
+The list of labels a reading is snapped to, one to a line; it is aircraft and version dependent. Saving a page on the Aircraft page adds the labels it is missing.
 
 ### `fuzzy_cutoff`
 
@@ -237,7 +229,7 @@ How far a pixel has to sit from the cell's dominant tone to count as ink. Lower 
 
 ## Background colour — `[color]`
 
-Each cell's background is classified black / white / yellow / red and published next to the label, so a button can show that a softkey is selected or that the sim is warning about something. Check these against your own display with the Colours tab and move them to fit what it prints -- the shipped defaults have not been checked against a real G1000 frame. The radio_ settings below are the same kind of question asked of the NAV and COM frequency boxes: which row's standby frequency is drawn in cyan, which is the row the tuning box is on.
+Each cell's background is classified black / white / yellow / red and published next to the label, so a button can show that a softkey is selected or that the sim is warning about something. `glasslinkxp dump-colors` prints what your own display measures. The radio_ settings below are the same kind of question asked of the NAV and COM frequency boxes: which row's standby frequency is drawn in cyan, which is the row the tuning box is on.
 
 ### `enabled`
 
@@ -336,7 +328,7 @@ websocket is the normal path: one message per cycle. webapi sends an HTTP reques
 
 ### `base_url`
 
-*X-Plane web address* — text. Default: `'http://localhost:8086'`.
+*X-Plane web address* — text. Default: `'http://localhost:8086'`. In the window: Settings.
 
 Where X-Plane serves its web API. Enable it in Settings -> Network if it does not answer.
 

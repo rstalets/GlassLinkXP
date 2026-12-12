@@ -11,8 +11,7 @@ from pathlib import Path
 
 from glasslinkxp.config import load_config
 from glasslinkxp.ocr import LabelVocabulary
-from glasslinkxp.profiles import load_profile
-from glasslinkxp.screens import load_screens
+from glasslinkxp.profiles import load_default, load_profile
 
 BOM = "﻿"
 
@@ -35,10 +34,10 @@ def test_a_profile_with_a_bom_loads(tmp_path):
     assert load_profile(marked).screens == load_profile(plain).screens
 
 
-def test_screens_toml_with_a_bom_loads(tmp_path):
-    text = (SRC / "glasslinkxp" / "screens.toml").read_text(encoding="utf-8")
-    plain, marked = with_and_without(tmp_path, "screens.toml", text)
-    assert load_screens(marked) == load_screens(plain)
+def test_the_default_profile_with_a_bom_loads(tmp_path):
+    text = (SRC / "profiles" / "default.toml").read_text(encoding="utf-8")
+    plain, marked = with_and_without(tmp_path, "default.toml", text)
+    assert load_default(marked.parent).screens == load_default(plain.parent).screens != ()
 
 
 def test_config_toml_with_a_bom_loads(tmp_path):

@@ -16,9 +16,17 @@ import pytest
 from glasslinkxp import synth
 from glasslinkxp.config import ConfigError, RadioRegion, load_config, profiles_directory
 from glasslinkxp.gui import configio, profileio
-from glasslinkxp.profiles import AircraftIdentity, ProfileError, load_profile, select
+from glasslinkxp.profiles import (
+    AircraftIdentity,
+    ProfileError,
+    load_default,
+    load_profile,
+    select,
+)
+from glasslinkxp.screens import MATCH_CELLS, Screen
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "src" / "profiles" / "example.toml"
+SHIPPED = Path(__file__).resolve().parents[1] / "src" / "profiles"
+EXAMPLE, DEFAULT, SR22 = (SHIPPED / f"{name}.toml" for name in ("example", "default", "sr22"))
 
 SR22_BOXES = (
     RadioRegion("pfd", "com", 0.77, 0.012, 0.11, 0.088),
@@ -54,35 +62,32 @@ def test_with_no_config_file_the_folder_is_the_daemons_default():
 
 
 def test_the_shipped_example_checks_as_the_daemon_reads_it():
-    result = profileio.check_text(EXAMPLE.read_text(encoding="utf-8"), EXAMPLE, ["pfd", "mfd"])
-    assert result.ok and result.error == "" and result.warnings == ()
-    assert result.profile.key == "example" and result.profile.enabled is False
+    profile = load_profile_text(EXAMPLE.read_text(encoding="utf-8"))
+    assert profile.enabled is False
 
 
 def test_a_profile_the_daemon_would_skip_says_why():
-    result = profileio.check_text('[aircraft]\nname = "x"\n', Path("x.toml"))
-    assert not result.ok
-    assert "no icao and no acf" in result.error
+    with pytest.raises(ProfileError, match="no icao and no acf"):
+        profileio.check_text('[aircraft]\nname = "x"\n', Path("x.toml"))
 
 
-def test_text_that_is_not_toml_says_so_rather_than_raising():
-    result = profileio.check_text("[aircraft\n", Path("x.toml"))
-    assert not result.ok and result.error.startswith("x.toml:")
+def test_text_that_is_not_toml_says_so():
+    with pytest.raises(ProfileError, match="^x.toml:"):
+        profileio.check_text("[aircraft\n", Path("x.toml"))
 
 
-def test_what_the_daemon_would_ignore_is_handed_back():
-    """parse_profile logs these and carries on; Validate has to say them."""
-    result = profileio.check_text(
-        '[aircraft]\nicao = ["SR22"]\nicoa = ["typo"]\n[radio]\n', Path("sr22.toml"))
-    assert result.ok
-    assert any("[radio]" in w for w in result.warnings)
-    assert any("icoa" in w for w in result.warnings)
+def test_the_default_profile_is_checked_as_the_default_profile():
+    text = DEFAULT.read_text(encoding="utf-8")
+    assert profileio.check_text(text, DEFAULT).screens == load_default(DEFAULT.parent).screens
+    with pytest.raises(ProfileError):
+        profileio.check_text(text, Path("sr22.toml"))
 
 
 def test_boxes_on_a_display_that_is_not_configured_are_refused():
     text = '[aircraft]\nicao = ["SR22"]\n[radios.copilot]\ncom = {x=0,y=0,w=0.1,h=0.1}\n'
-    assert not profileio.check_text(text, Path("sr22.toml"), ["pfd", "mfd"]).ok
-    assert profileio.check_text(text, Path("sr22.toml"), None).ok
+    with pytest.raises(ProfileError):
+        profileio.check_text(text, Path("sr22.toml"), ["pfd", "mfd"])
+    assert profileio.check_text(text, Path("sr22.toml"), None)
 
 
 # -- making one -------------------------------------------------------------------------
@@ -100,7 +105,6 @@ def test_a_new_profile_loads_and_selects_the_aircraft_it_was_made_for(tmp_path, 
     path.write_text(profileio.new_profile_text(icao, acf), encoding="utf-8")
     profile = load_profile(path, ["pfd", "mfd"])
     assert profile.enabled and profile.screens == () and profile.radios is None
-    assert profile.include_default_screens is False
     identity = AircraftIdentity(icao=icao, acf=acf)
     assert select([profile], identity).profile is profile
 
@@ -115,32 +119,45 @@ def test_a_profile_naming_no_aircraft_is_not_made():
     ("E55P", "", [], "e55p"),
     ("SR22", "Cirrus SR22.acf", ["cirrus-sr22", "Cirrus-SR22-2"], "cirrus-sr22-3"),
     ("", "!!!.acf", [], "aircraft"),
+    ("", "Default.acf", [], "default-2"),      # default.toml is not an aircraft's
 ])
 def test_a_suggested_name_is_tidy_and_free(icao, acf, existing, expected):
     assert profileio.suggest_key(icao, acf, existing) == expected
 
 
-# -- switching one on and off ---------------------------------------------------------
+# -- the [aircraft] table ---------------------------------------------------------
 
 
 def test_switching_on_changes_one_line_and_keeps_every_comment():
     before = EXAMPLE.read_text(encoding="utf-8")
-    after = profileio.set_enabled(before, True)
+    after = profileio.set_aircraft(before, enabled=True)
     assert _changed_lines(before, after) == [("enabled = false", "enabled = true")]
     assert len(after.splitlines()) == len(before.splitlines())
     assert load_profile_text(after).enabled is True
-    assert profileio.set_enabled(after, False) == before
+    assert profileio.set_aircraft(after, enabled=False) == before
 
 
 def test_a_file_with_no_aircraft_table_cannot_be_switched():
     with pytest.raises(ProfileError):
-        profileio.set_enabled("[[screen]]\nname = 'x'\n", True)
+        profileio.set_aircraft("[[screen]]\nname = 'x'\n", enabled=True)
+
+
+def test_naming_the_aircraft_again_changes_only_those_lines():
+    before = EXAMPLE.read_text(encoding="utf-8")
+    after = profileio.set_aircraft(before, name='Bob\'s "SR22"', icao=["SR22", "S22T"], acf=[])
+    profile = load_profile_text(after)
+    assert (profile.name, profile.icao, profile.acf) == ('Bob\'s "SR22"', ("SR22", "S22T"), ())
+    assert len(_changed_lines(before, after)) == 3
+    assert profileio.set_aircraft(after, name=profile.name) == after, "no change, same text"
+
+
+def test_an_applies_to_box_is_a_list_with_commas():
+    assert profileio.names(" SR22.acf, Cirrus ,, ") == ["SR22.acf", "Cirrus"]
+    assert profileio.names("  ") == []
 
 
 def load_profile_text(text, displays=("pfd", "mfd")):
-    result = profileio.check_text(text, Path("p.toml"), list(displays))
-    assert result.ok, result.error
-    return result.profile
+    return profileio.check_text(text, Path("p.toml"), list(displays))
 
 
 # -- the [radios] table -------------------------------------------------------------------
@@ -158,7 +175,6 @@ def test_boxes_round_trip_through_the_daemons_reader(tmp_path):
     path.write_text(profileio.set_radios(profileio.new_profile_text("SR22", ""), SR22_BOXES),
                     encoding="utf-8")
     assert load_profile(path, ["pfd", "mfd"]).radios == SR22_BOXES
-    assert profileio.radios_of(path.read_text(encoding="utf-8")) == SR22_BOXES
 
 
 def test_moving_one_box_leaves_the_other_and_its_note_alone():
@@ -169,6 +185,34 @@ def test_moving_one_box_leaves_the_other_and_its_note_alone():
     assert "# measured on the 1280x960 pop-out\nnav = " in after
     assert len(_changed_lines(noted, after)) == 1
     assert load_profile_text(after).radios == moved
+
+
+def _without_boxes(text):
+    """Every line that is neither a NAV/COM box nor its table's header."""
+    return [line for line in text.splitlines()
+            if line and not line.startswith(("[radios", "com = ", "nav = "))]
+
+
+@pytest.mark.parametrize("keep", [None, (), ("com",), ("nav",), ("com", "nav", "new")],
+                         ids=["same as default", "none", "com", "nav", "one more"])
+def test_changing_the_boxes_keeps_every_note_after_them(keep):
+    """The shipped SR22's boxes are followed by what its pages are about."""
+    before = SR22.read_text(encoding="utf-8")
+    boxes = load_profile_text(before).radios
+    assert boxes and before.index("[radios.mfd]") < before.index("# -- MFD")
+    new = (RadioRegion("mfd", "com", 0.3, 0.1, 0.1, 0.1),) if keep and "new" in keep else ()
+    wanted = None if keep is None else (*(b for b in boxes if b.box in keep), *new)
+    after = profileio.set_radios(before, wanted)
+    assert _without_boxes(after) == _without_boxes(before)
+    got = load_profile_text(after).radios
+    assert got is None if wanted is None else set(got) == set(wanted)
+    assert load_profile_text(after).screens == load_profile_text(before).screens
+
+
+def test_the_note_beside_a_box_stays_when_the_box_moves():
+    text = '[aircraft]\nicao = ["X"]\n[radios.pfd]\ncom = { x=0, y=0, w=0.1, h=0.1 }  # mine\n'
+    after = profileio.set_radios(text, [RadioRegion("pfd", "com", 0.5, 0.0, 0.1, 0.1)])
+    assert "# mine" in after and len(_changed_lines(text, after)) == 1
 
 
 def test_unchanged_boxes_give_back_the_same_text():
@@ -183,7 +227,6 @@ def test_clearing_every_box_leaves_an_empty_table_which_means_none():
     cleared = profileio.set_radios(with_boxes, [])
     assert tomllib.loads(cleared)["radios"] == {}
     assert load_profile_text(cleared).radios == ()
-    assert profileio.radios_of(cleared) == ()
 
 
 def test_removing_the_table_hands_the_aircraft_back_to_config_toml():
@@ -202,6 +245,8 @@ def test_removing_the_table_hands_the_aircraft_back_to_config_toml():
     "[radios]\npfd = { com = { x = 0.1, y = 0.1, w = 0.1, h = 0.1 } }\n",
     "[radios.pfd.com]\nx = 0.1\ny = 0.1\nw = 0.1\nh = 0.1\n",
     "radios.pfd.com = { x = 0.1, y = 0.1, w = 0.1, h = 0.1 }\n[aircraft]\nicao = ['X']\n",
+    "[radios]\n[radios.pfd]\n# a note\ncom.x = 0.1\ncom.y = 0.1\ncom.w = 0.1\ncom.h = 0.1\n",
+    '[radios."pfd"]\ncom = { x = 0.1, y = 0.1, w = 0.1, h = 0.1 }\n# about what follows\n',
 ])
 def test_any_legal_way_of_writing_the_table_is_edited_correctly(shape):
     text = shape if "[aircraft]" in shape else '[aircraft]\nicao = ["X"]\n' + shape
@@ -222,8 +267,6 @@ def test_a_rectangle_is_written_to_a_millionth_of_the_window():
 def test_a_broken_file_is_a_profile_error_not_a_crash():
     with pytest.raises(ProfileError):
         profileio.set_radios("[aircraft\n", SR22_BOXES)
-    with pytest.raises(ProfileError):
-        profileio.radios_of("[radios.pfd]\ncom = 3\n")
 
 
 def test_dump_radios_measures_the_boxes_the_window_wrote_into_a_profile(tmp_path, capsys):
@@ -251,23 +294,171 @@ def test_dump_radios_measures_the_boxes_the_window_wrote_into_a_profile(tmp_path
 # -- config.toml's [radios] ----------------------------------------------------------------
 
 
-def test_config_toml_boxes_are_written_where_the_daemon_reads_them(tmp_path):
-    document = configio.default_document()
-    configio.set_radios(document, SR22_BOXES)
-    path = tmp_path / "config.toml"
-    configio.save(path, document)
-    assert load_config(path).radios == SR22_BOXES
-    assert configio.radios_in(configio.read_document(path)) == SR22_BOXES
-
-
-def test_no_boxes_in_config_toml_removes_the_table():
-    document = configio.default_document()
-    configio.set_radios(document, SR22_BOXES)
-    configio.set_radios(document, [])
-    assert "radios" not in document
-    assert configio.radios_in(document) == ()
-
-
 def test_a_broken_radios_table_in_config_toml_is_a_config_error():
     with pytest.raises(ConfigError):
         configio.radios_in({"radios": {"pfd": {"com": {"x": 1}}}})
+
+
+# -- softkey pages ---------------------------------------------------------------------------
+
+
+def _screens(text, path=SR22):
+    return profileio.check_text(text, path).screens
+
+
+PAGE = Screen("mfd-map", "mfd", {3: "MAP", 12: "BACK"},
+              {3: "MAP", 5: 'SAY "A"', 7: "A\\B", 12: "BACK"})
+
+
+@pytest.mark.parametrize("path", [EXAMPLE, DEFAULT, SR22], ids=lambda p: p.stem)
+def test_a_page_is_added_without_touching_a_byte_of_the_rest(path):
+    before = path.read_text(encoding="utf-8")
+    after = profileio.put_page(before, PAGE)
+    assert _screens(after, path) == (*_screens(before, path), PAGE)
+    # What was there is all still there, in order, around one new block.
+    kept, added = before.splitlines(), after.splitlines()
+    start = added.index(f'name = "{PAGE.name}"') - 1
+    assert added[start] == "[[screen]]" and added[start - 1] == ""
+    without = added[:start - 1] + added[start + 5:]
+    assert [line for line in without if line] == [line for line in kept if line]
+
+
+def test_pages_are_kept_together_when_a_table_follows_them():
+    text = ('[aircraft]\nicao = ["X"]\n\n[[screen]]\nname = "a"\ndisplay = "pfd"\n'
+            'match = {1 = "A"}\n\n[radios.pfd]\ncom = {x=0,y=0,w=0.1,h=0.1}\n')
+    after = profileio.put_page(text, PAGE)
+    assert after.index("mfd-map") < after.index("[radios.pfd]")
+    assert load_profile_text(after).radios is not None
+
+
+def test_the_first_page_of_a_new_file_goes_in():
+    for text, path in ((profileio.new_default_text(), DEFAULT),
+                       (profileio.new_profile_text("SR22", ""), SR22)):
+        after = profileio.put_page(text, PAGE)
+        assert after.startswith(text.rstrip("\n"))
+        assert _screens(after, path) == (PAGE,)
+
+
+@pytest.mark.parametrize("path", [EXAMPLE, DEFAULT, SR22], ids=lambda p: p.stem)
+def test_an_edited_page_changes_only_its_own_lines(path):
+    before = path.read_text(encoding="utf-8")
+    pages = _screens(before, path)
+    for index, page in enumerate(pages):
+        changed = Screen(page.name, page.display, page.match, {**page.labels, 12: "NEW"})
+        after = profileio.put_page(before, changed, page.name)
+        assert _screens(after, path) == (*pages[:index], changed, *pages[index + 1:])
+        (line,) = [new for _old, new in _changed_lines(before, after)]
+        assert line.startswith("labels = ")
+        assert profileio.put_page(before, page, page.name) == before, "no change, same text"
+
+
+def test_a_page_can_be_renamed_and_moved_to_the_other_display():
+    before = SR22.read_text(encoding="utf-8")
+    page = _screens(before)[0]
+    moved = Screen("new-name", "pfd", page.match, page.labels)
+    after = profileio.put_page(before, moved, page.name)
+    assert _screens(after)[0] == moved
+    assert len(_changed_lines(before, after)) == 2
+
+
+def test_notes_and_unknown_keys_inside_an_edited_page_stay():
+    text = ('[aircraft]\nicao = ["X"]\n[[screen]]\n# the top level\nname = "a"\n'
+            'display = "pfd"\nmatch = { 1 = "A" }  # 96%\nmine = 3\nlabels = { 1 = "A" }\n')
+    after = profileio.put_page(text, Screen("a", "pfd", {2: "B"}, {2: "B"}), "a")
+    assert "# the top level\n" in after and "# 96%" in after and "mine = 3\n" in after
+    assert _screens(after)[0].match == {2: "B"}
+
+
+@pytest.mark.parametrize("path", [EXAMPLE, DEFAULT, SR22], ids=lambda p: p.stem)
+def test_a_deleted_page_goes_with_its_own_note_and_nothing_else(path):
+    before = path.read_text(encoding="utf-8")
+    pages = _screens(before, path)
+    for page in pages:
+        after = profileio.remove_page(before, page.name)
+        assert _screens(after, path) == tuple(p for p in pages if p is not page)
+        lines = before.splitlines()
+        start = lines.index(f'name = "{page.name}"') - 1
+        note = start
+        while lines[note - 1].startswith("#"):
+            note -= 1
+        kept = after.splitlines()
+        assert kept[:note - 1] == lines[:note - 1]
+        assert not set(lines[note:start]) & set(kept) - {"#"}, "its own note went with it"
+
+
+def test_a_page_written_as_tables_is_edited_too():
+    text = ('[aircraft]\nicao = ["X"]\n[[screen]]\nname = "a"\ndisplay = "pfd"\n'
+            '[screen.match]\n1 = "A"\n[screen.labels]\n1 = "A"\n[radios.pfd]\n')
+    changed = Screen("a", "pfd", {1: "B"}, {1: "B", 2: "C"})
+    after = profileio.put_page(text, changed, "a")
+    assert _screens(after) == (changed,)
+    assert _screens(profileio.remove_page(after, "a")) == ()
+
+
+def test_pages_laid_out_in_a_way_that_cannot_be_edited_say_so():
+    text = ('screen = [{ name = "a", display = "pfd", match = { 1 = "A" } }]\n'
+            '[aircraft]\nicao = ["X"]\n')
+    for change in (lambda: profileio.put_page(text, PAGE),
+                   lambda: profileio.remove_page(text, "a")):
+        with pytest.raises(ProfileError, match="cannot edit"):
+            change()
+
+
+def test_a_page_that_has_gone_from_the_file_is_not_written_elsewhere():
+    with pytest.raises(ProfileError, match="no longer in the file"):
+        profileio.put_page(SR22.read_text(encoding="utf-8"), PAGE, "no-such-page")
+
+
+# -- judging a page ----------------------------------------------------------------------------
+
+
+def test_what_stops_a_page_being_saved():
+    other = Screen("other", "mfd", {3: "MAP", 12: "BACK"}, {})
+    labels = {n: f"K{n}" for n in range(1, 13)}
+
+    def problem(name="p", match=(1, 2), others=(), **kwargs):
+        return profileio.page_problem(
+            Screen(name, "mfd", {n: labels[n] for n in match}, labels), others, **kwargs)
+
+    assert problem() == ""
+    assert "name" in problem(name="")
+    assert "already" in problem(name="other", others=[other])
+    assert "identify" in problem(match=())
+    assert str(MATCH_CELLS) in problem(match=range(1, MATCH_CELLS + 2))
+    assert problem(match=range(1, MATCH_CELLS + 1)) == ""
+    assert "same keys" in profileio.page_problem(PAGE, [other])
+    assert profileio.page_problem(PAGE, [Screen("o", "pfd", other.match, {})]) == ""
+    assert "at least one key" in profileio.page_problem(Screen("p", "mfd"))
+
+
+def test_the_longest_label_allowed_is_the_longest_the_dataref_holds():
+    """Against the encoder itself: a label that passes arrives whole."""
+    from glasslinkxp.publish import encode_field
+
+    for width in (8, 16):
+        for size in range(1, 20):
+            label = "X" * size
+            page = Screen("p", "mfd", {1: label}, {1: label})
+            whole = encode_field(label, width).rstrip(b"\0").decode() == label
+            assert (profileio.page_problem(page, field_width=width) == "") == whole
+
+
+def test_a_page_that_could_be_taken_for_another_says_which():
+    pages = load_default(DEFAULT.parent).screens
+    for page in pages:
+        assert profileio.lookalikes(page, pages) == [], "the shipped ones are told apart"
+    keypad = next(p for p in pages if p.labels.get(10) == "BKSP")
+    vague = Screen("new", keypad.display, {11: keypad.labels[11]}, {11: keypad.labels[11]})
+    assert keypad.name in profileio.lookalikes(vague, pages)
+
+
+def test_a_deleted_profile_is_renamed_and_never_over_an_earlier_one(tmp_path):
+    for number in range(3):
+        path = tmp_path / "sr22.toml"
+        path.write_text(str(number), encoding="utf-8")
+        profileio.put_away(path)
+        assert not path.exists()
+    kept = sorted(tmp_path.iterdir())
+    assert sorted(p.read_text(encoding="utf-8") for p in kept) == ["0", "1", "2"]
+    assert not list(tmp_path.glob("*.toml")), "none of them is loaded as a profile"
+    assert not list(tmp_path.glob("*.bak")), "nor where a save keeps the previous version"

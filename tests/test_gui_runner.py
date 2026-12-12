@@ -79,6 +79,8 @@ def test_a_long_running_child_is_stopped():
     assert not runner.is_running
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a console signal does not reach a child "
+                    "with no window (measured), which is why the daemon's stdin is closed first")
 def test_stopping_lets_the_child_clean_up_first():
     """The daemon closes its publisher and Tesseract in a `finally`, and only
     gets to do that if the stop arrives as a signal it handles."""
@@ -217,6 +219,8 @@ def test_without_the_flag_closing_stdin_does_not_stop_the_daemon(frame, tmp_path
         child.stdin.close()
         time.sleep(1.5)
         assert child.poll() is None, log.read_text(encoding="utf-8", errors="replace")
+        if sys.platform == "win32":
+            return  # there is no SIGINT to send it
         child.send_signal(signal.SIGINT)
         assert child.wait(timeout=20) == 0
     finally:

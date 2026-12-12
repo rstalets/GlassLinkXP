@@ -1,0 +1,67 @@
+# The DEFAULT profile: softkey pages that are the same in every aircraft.
+#
+# GlassLinkXP looks a page up in order: first in the profile of the loaded
+# aircraft, and here only when no page there matched the keys on screen (or the
+# aircraft has no profile). So a page in this file applies to EVERY aircraft,
+# and corrects keys it was unsure of to the labels below. Put a page here only
+# if it reads the same everywhere; one that belongs to one aircraft goes in
+# that aircraft's own file (see example.toml).
+#
+# This file holds [[screen]] pages and nothing else: no [aircraft], and no
+# [radios] -- NAV/COM boxes for every aircraft go in config.toml.
+#
+# A running daemon re-reads this folder within a few seconds of a file in it
+# changing. An update changes only the pages it wrote itself: one you have
+# edited or added stays as you left it, and one you deleted stays deleted.
+
+# How a page works: `match` names the two or three keys that identify the
+# page. Every one of them must read exactly that, at 85% or better
+# (screen_match_confidence), on the same frame -- so each key added is one more
+# way for the page not to be found, and a key that other pages also have adds
+# nothing. `labels` is the whole page: what a key OCR was unsure of is
+# corrected to. A key that reads badly, changes, or is highlighted with a mode
+# belongs only in `labels`.
+#
+# Every page below was read off live 1280x960 pop-outs in X-Plane 12.4, in both
+# the stock Cessna 172 G1000 and the TorqueSim SR22. The confidences quoted are
+# the lowest seen across the two.
+#
+# Cell 12 is left out of every page: it reads WARNING or CAUTION only while
+# one is active.
+
+# -- PFD -------------------------------------------------------------------
+
+# The top level. INSET 95%, PFD 95%, and no other page has either. IDENT reads
+# as well but is on both transponder pages too. CDI (as low as 31%) and XPDR
+# (32%) are what this page is for.
+#
+# Cell 7 is left out because it depends on the aircraft: DME on the stock
+# panel, ADF/DME on the SR22.
+[[screen]]
+name = "pfd-main"
+display = "pfd"
+match = { 2 = "INSET", 4 = "PFD" }
+labels = { 2 = "INSET", 4 = "PFD", 6 = "CDI", 8 = "XPDR", 9 = "IDENT", 10 = "TMR/REF", 11 = "NRST" }
+
+# XPDR: the transponder. VFR 96%, CODE 91%, and no other page has either.
+# STBY, ON, ALT and GND are drawn highlighted when active, and GND then reads
+# as low as 84%. IDENT and BACK are on the keypad page too.
+[[screen]]
+name = "xpdr"
+display = "pfd"
+match = { 7 = "VFR", 8 = "CODE" }
+labels = { 3 = "STBY", 4 = "ON", 5 = "ALT", 6 = "GND", 7 = "VFR", 8 = "CODE", 9 = "IDENT", 11 = "BACK" }
+
+# XPDR > CODE: the keypad. Its digits are what OCR is worst at ("0" read as 4,
+# "5" as 3, "7" at 73%). BKSP 92% is on no other page; BACK 96%.
+[[screen]]
+name = "xpdr-code"
+display = "pfd"
+match = { 10 = "BKSP", 11 = "BACK" }
+labels = { 1 = "0", 2 = "1", 3 = "2", 4 = "3", 5 = "4", 6 = "5", 7 = "6", 8 = "7", 9 = "IDENT", 10 = "BKSP", 11 = "BACK" }
+
+# -- MFD -------------------------------------------------------------------
+#
+# None yet. The MFD's keys differ between aircraft (the SR22 has ENGINE where
+# the Phenom 300 has SYSTEM), and the stock X-Plane G1000's have not been
+# recorded on a live display.

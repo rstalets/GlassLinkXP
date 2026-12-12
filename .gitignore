@@ -239,5 +239,6 @@ src/glasslinkxp/VERSION
 # not the project's. Only the shipped profiles are tracked (and only they are
 # zipped -- see SHIPPED_PROFILES in tools/make_zip.py).
 src/profiles/*
+!src/profiles/default.toml
 !src/profiles/example.toml
 !src/profiles/sr22.toml

@@ -1,4 +1,4 @@
-"""Per-aircraft profiles: settings that depend on which aircraft is loaded.
+"""Profiles: the pages every aircraft shares, and what differs per aircraft.
 
 Page lookup (``screens.py``) replaces a shaky cell with the label its page
 says belongs there. That is only right for the aircraft the page was written
@@ -7,17 +7,16 @@ same place, on a page whose other keys read the same -- so a page written for
 the SR22 identifies the Phenom's page confidently and then "corrects" SYSTEM
 to ENGINE. A page is a fact about one aircraft, not about the G1000.
 
-So pages can live in a **profile**: one TOML file per aircraft, in a folder
-(``app.profiles_dir``, ``profiles/`` beside config.toml by default)::
+So pages live in **profiles**: TOML files in one folder (``app.profiles_dir``,
+``profiles/`` beside config.toml by default), one per aircraft::
 
     [aircraft]
     name = "Embraer Phenom 300"      # for logs and the GUI
     icao = ["E55P"]                  # exact, case-insensitive, any of
     acf  = ["Phenom"]                # substring of the .acf file name, any of
-    include_default_screens = false  # optional
     enabled = true                   # optional
 
-    [[screen]]                       # exactly the screens.toml format
+    [[screen]]                       # a softkey page: see screens.py
     name = "mfd-main"
     display = "mfd"
     match  = { 2 = "MAP", 3 = "DCLTR" }
@@ -26,15 +25,22 @@ So pages can live in a **profile**: one TOML file per aircraft, in a folder
     [radios.pfd]                     # optional: exactly config.toml's [radios]
     com = { x = 0.80, y = 0.02, w = 0.10, h = 0.07 }
 
+and :data:`DEFAULT_PROFILE`, ``default.toml``, which holds the pages that are
+the same in every aircraft: ``[[screen]]`` blocks and nothing else.
+
 The rules, each of which has a test:
 
-* ``ocr.screens_file`` is the **default** profile. No profile matching -- no
-  profiles at all, an aircraft nobody wrote one for, X-Plane not running, the
-  identity unreadable -- means the default pages, exactly as before profiles
-  existed.
-* A matching profile's pages **replace** the default pages. With
-  ``include_default_screens = true`` the default pages are kept as well, and
-  a profile page of the same name wins.
+* Pages are searched in order: the loaded aircraft's profile first, and the
+  default profile only when no page there matched the strip
+  (``ScreenLibrary.identify``). No profile matching -- an aircraft nobody
+  wrote one for, X-Plane not running, the identity unreadable -- leaves the
+  default profile alone in the search.
+* So a default page applies to *every* aircraft, wherever that aircraft's own
+  pages do not match. Only what is the same everywhere belongs in it.
+* Nothing is compared by page name between the two. A profile page that should
+  win over a default one wins by matching the strip.
+* ``default.toml`` is never a candidate for an aircraft. Missing, it is no
+  default pages, said once; broken, it is reported like any other file.
 * An ``acf`` match outranks an ``icao`` match. The ICAO code is set by the
   aircraft's author and is shared by every variant of a type; the file name
   is the one thing that tells two SR22s apart.
@@ -44,13 +50,14 @@ The rules, each of which has a test:
   aircraft's pages to another, which is the bug profiles exist to fix.
 * A profile that does not parse is reported and skipped; the rest still load.
 * ``[radios]`` -- where the NAV and COM frequency boxes are (``radios.py``) --
-  follows the pages' rule: config.toml's ``[radios]`` is the default, and a
-  matching profile that has a ``[radios]`` of its own **replaces** it
-  entirely, even an empty one (which says "this aircraft has no boxes to
-  watch"). A matching profile without one, no match, or a tie: the default.
+  has no search order, because a box is never "not matched": config.toml's
+  ``[radios]`` is the default, and a matching profile that has a ``[radios]``
+  of its own **replaces** it entirely, even an empty one (which says "this
+  aircraft has no boxes to watch"). A matching profile without one, no match,
+  or a tie: the default.
   The boxes are in different places in different aircraft -- the SR22 has
   COM on the PFD and NAV on the MFD, a C172 has both on each -- so they are
-  only right for the aircraft they were measured in, exactly like a page.
+  only right for the aircraft they were measured in.
 
 The file is a container for whatever is aircraft-specific, and pages are only
 the first thing in it. Top-level sections this version does not read are
@@ -71,15 +78,27 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .config import ConfigError, RadioRegion, parse_radios
-from .screens import Screen, ScreenError, parse_screens
+from .screens import Screen, ScreenError, ScreenLibrary, Tier, parse_screens
 
 LOG = logging.getLogger(__name__)
+
+#: The file in the profile folder holding the pages every aircraft falls back
+#: to. Not an aircraft profile: it has no ``[aircraft]`` and never matches one.
+DEFAULT_PROFILE = "default.toml"
+
+#: What each tier of the search is called in the ``-v`` page-lookup line.
+DEFAULT_TIER = "default profile"
+PROFILE_TIER = "profile '%s'"
 
 #: The top-level tables a profile may have. Anything else is warned about.
 SECTIONS = frozenset({"aircraft", "screen", "radios"})
 
 #: The keys ``[aircraft]`` may have. Anything else is warned about.
-AIRCRAFT_KEYS = frozenset({"name", "icao", "acf", "include_default_screens", "enabled"})
+AIRCRAFT_KEYS = frozenset({"name", "icao", "acf", "enabled"})
+#: Keys that did something once and are in files people have. Read past without
+#: a word whatever they hold: the default pages are always searched now, and
+#: there is nothing for the user to fix.
+RETIRED_AIRCRAFT_KEYS = frozenset({"include_default_screens"})
 
 #: How strongly a profile matches an aircraft. Higher wins.
 NO_MATCH = 0
@@ -120,7 +139,6 @@ class Profile:
     icao: tuple[str, ...] = ()
     acf: tuple[str, ...] = ()
     enabled: bool = True
-    include_default_screens: bool = False
     screens: tuple[Screen, ...] = ()
     #: The radio boxes from the profile's ``[radios]``; None when it has no
     #: such section, which is different from an empty one -- None means "use
@@ -167,6 +185,26 @@ def _bool(value: Any, where: str) -> bool:
     return value
 
 
+def _pages(raw: Mapping[str, Any], where: str) -> tuple[Screen, ...]:
+    """A file's ``[[screen]]`` blocks, no two with the same name."""
+    try:
+        screens = parse_screens(raw, where)
+    except ScreenError as exc:
+        raise ProfileError(f"{where}: {exc}") from exc
+    names = [screen.name for screen in screens]
+    duplicated = sorted({n for n in names if names.count(n) > 1})
+    if duplicated:
+        raise ProfileError(f"{where} defines the page {duplicated[0]!r} more than once")
+    return tuple(screens)
+
+
+def _read(file: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(file.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ProfileError(f"{file.name}: {exc}") from exc
+
+
 def parse_profile(
     raw: Mapping[str, Any], path: Path, displays: Iterable[str] | None = None
 ) -> Profile:
@@ -186,7 +224,7 @@ def parse_profile(
     aircraft = raw.get("aircraft")
     if not isinstance(aircraft, Mapping):
         raise ProfileError(f"{where} has no [aircraft] table saying which aircraft it is for")
-    stray = sorted(set(aircraft) - AIRCRAFT_KEYS)
+    stray = sorted(set(aircraft) - AIRCRAFT_KEYS - RETIRED_AIRCRAFT_KEYS)
     if stray:
         LOG.warning("profile %s: ignoring unknown [aircraft] keys: %s", where, ", ".join(stray))
 
@@ -195,14 +233,7 @@ def parse_profile(
     if not icao and not acf:
         raise ProfileError(f"{where} names no icao and no acf, so it can never match an aircraft")
 
-    try:
-        screens = parse_screens(raw, where)
-    except ScreenError as exc:
-        raise ProfileError(f"{where}: {exc}") from exc
-    names = [screen.name for screen in screens]
-    duplicated = sorted({n for n in names if names.count(n) > 1})
-    if duplicated:
-        raise ProfileError(f"{where} defines the page {duplicated[0]!r} more than once")
+    screens = _pages(raw, where)
 
     radios: tuple[RadioRegion, ...] | None = None
     if "radios" in raw:
@@ -218,22 +249,69 @@ def parse_profile(
         icao=icao,
         acf=acf,
         enabled=_bool(aircraft.get("enabled", True), f"{where}: aircraft.enabled"),
-        include_default_screens=_bool(
-            aircraft.get("include_default_screens", False),
-            f"{where}: aircraft.include_default_screens",
-        ),
-        screens=tuple(screens),
+        screens=screens,
         radios=radios,
     )
 
 
 def load_profile(path: str | Path, displays: Iterable[str] | None = None) -> Profile:
     file = Path(path)
+    return parse_profile(_read(file), file, displays)
+
+
+@dataclass(frozen=True, eq=False)
+class DefaultProfile:
+    """The default pages, as read from :data:`DEFAULT_PROFILE`."""
+
+    path: Path
+    screens: tuple[Screen, ...] = ()
+    #: False when there is no such file, which means no default pages.
+    exists: bool = True
+    #: Why the file that is there would not load; "" when it did.
+    error: str = ""
+
+
+def is_default_profile(path: str | Path) -> bool:
+    """Whether a file is the default profile, going by its name."""
+    return Path(path).name.casefold() == DEFAULT_PROFILE
+
+
+def parse_default(raw: Mapping[str, Any], path: Path) -> DefaultProfile:
+    """A parsed TOML document as the default profile. Raises ProfileError."""
+    where = path.name
+    ignored = sorted(set(raw) - {"screen"})
+    if ignored:
+        LOG.warning(
+            "profile %s: ignoring [%s] -- the default profile holds [[screen]] pages only "
+            "(radio boxes for every aircraft go in config.toml)",
+            where, "], [".join(ignored),
+        )
+    return DefaultProfile(path=path, screens=_pages(raw, where))
+
+
+def load_default(directory: str | Path) -> DefaultProfile:
+    """``default.toml`` out of a profile folder. Never raises.
+
+    Missing and broken are both answers -- ``exists`` and ``error`` -- because
+    neither is a reason for the aircraft profiles beside it not to apply.
+    """
+    path = Path(directory) / DEFAULT_PROFILE
+    if not path.is_file():
+        return DefaultProfile(path=path, exists=False)
     try:
-        raw = tomllib.loads(file.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ProfileError(f"{file.name}: {exc}") from exc
-    return parse_profile(raw, file, displays)
+        return parse_default(_read(path), path)
+    except ProfileError as exc:
+        return DefaultProfile(path=path, error=str(exc))
+
+
+def default_problem(default: DefaultProfile) -> str:
+    """Why there are no default pages, as a line for the log; "" if all is well."""
+    if not default.exists:
+        return (f"no default pages: {default.path} does not exist, so only an aircraft "
+                "profile's own pages are used")
+    if default.error:
+        return f"the default pages do not load: {default.error}"
+    return ""
 
 
 @dataclass
@@ -241,25 +319,34 @@ class ProfileSet:
     """Every profile in a folder, and every file that would not load."""
 
     directory: Path
+    #: The aircraft profiles. The default one is in ``default``, never here.
     profiles: list[Profile] = field(default_factory=list)
     #: (file, reason) for each file skipped.
     errors: list[tuple[Path, str]] = field(default_factory=list)
+    #: The default pages; a broken file is reported here, not in ``errors``.
+    default: DefaultProfile | None = None
+
+    def __post_init__(self) -> None:
+        if self.default is None:
+            self.default = DefaultProfile(self.directory / DEFAULT_PROFILE, exists=False)
 
 
 def load_profiles(directory: str | Path, displays: Iterable[str] | None = None) -> ProfileSet:
-    """Every ``*.toml`` in ``directory``, in name order.
+    """Every ``*.toml`` in ``directory``, in name order, and the default pages.
 
-    A missing folder is not an error -- it is an install with no profiles,
-    which behaves exactly as one from before profiles existed. A file that
+    A missing folder is not an error -- it is an install with no profiles and
+    no default pages. A file that
     does not load is recorded in ``errors`` and the others still load: one
     typo in one aircraft's file must not take every other aircraft's pages,
     or the daemon, down with it.
     """
     folder = Path(directory)
-    result = ProfileSet(directory=folder)
+    result = ProfileSet(directory=folder, default=load_default(folder))
     if not folder.is_dir():
         return result
     for path in sorted(folder.glob("*.toml"), key=lambda p: p.name.casefold()):
+        if is_default_profile(path):
+            continue
         try:
             result.profiles.append(load_profile(path, displays))
         except ProfileError as exc:
@@ -302,16 +389,28 @@ def select(profiles: Iterable[Profile], identity: AircraftIdentity | None) -> Se
     return Selection(identity, profile=top[0])
 
 
-def screens_for(selection: Selection, default: Iterable[Screen]) -> list[Screen]:
-    """The pages to look up in, given what was selected."""
+def library_for(selection: Selection, default: DefaultProfile) -> ScreenLibrary:
+    """The pages to look up in, in order, given what was selected.
+
+    The selected profile's pages are one tier and the default's the next; with
+    no profile selected, or a tie, the default's are the only one.
+    """
+    tiers = [Tier(DEFAULT_TIER, default.screens)]
+    source = str(default.path)
     profile = selection.profile
-    if profile is None:
-        return list(default)
-    own = list(profile.screens)
-    if not profile.include_default_screens:
-        return own
-    names = {screen.name for screen in own}
-    return own + [screen for screen in default if screen.name not in names]
+    if profile is not None:
+        tiers.insert(0, Tier(PROFILE_TIER % profile.key, profile.screens))
+        source = f"{profile.path} or {source}"
+    return ScreenLibrary.from_tiers(tiers, source=source)
+
+
+def default_library(directory: str | Path) -> ScreenLibrary:
+    """The default pages alone: what applies while no aircraft is known."""
+    default = load_default(directory)
+    problem = default_problem(default)
+    if problem:
+        LOG.warning("%s", problem)
+    return library_for(Selection(None), default)
 
 
 def radios_for(
@@ -319,10 +418,10 @@ def radios_for(
 ) -> tuple[RadioRegion, ...]:
     """The radio boxes to watch, given what was selected.
 
-    A selected profile's ``[radios]`` replaces the default whole -- the same
-    rule as its pages, and with no ``include_default`` option, because a box
-    is in one place in one aircraft and a default rectangle kept alongside
-    would measure whatever the aircraft draws there instead. A profile with no
+    A selected profile's ``[radios]`` replaces the default whole. Unlike its
+    pages there is nothing to fall through to: a box is in one place in one
+    aircraft, and a default rectangle kept alongside would measure whatever
+    the aircraft draws there instead. A profile with no
     ``[radios]``, no profile, or a tie: the default.
     """
     profile = selection.profile

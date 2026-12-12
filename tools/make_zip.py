@@ -11,8 +11,8 @@ outside ``src/`` and so cannot end up in it by accident.
 Excluded from the zip are the things a *developer's* src/ picks up but a fresh
 download must not have: the venv, build leftovers, and any config, vocabulary
 or captured frames from actually running the app here. A zip carrying a
-config.toml would hand the next user this machine's calibration, and the
-window would not offer them setup at all.
+config.toml would hand the next user this machine's calibration, where a
+first run otherwise starts from the shipped example.
 
 The version is stamped in at build time, not held in the tree: the checked-in
 files say ``0.0.0`` and the release workflow passes the tag it is building.
@@ -68,16 +68,16 @@ EXCLUDED_FILES = frozenset({
 
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".bak")
 
-#: The aircraft profiles folder ships with exactly these files in it: the
-#: commented example, and profiles whose pages were recorded off a live
-#: display of that aircraft and checked there. Any other profile in a
+#: The profiles folder ships with exactly these files in it: the default
+#: pages, the commented example, and profiles whose pages were recorded off a
+#: live display of that aircraft and checked there. Any other profile in a
 #: developer's src/profiles/ is a profile for *their* aircraft, and a zip that
 #: carried it would apply their pages to a stranger's aircraft. A shipped
 #: profile's [radios] must be measured on live pop-outs at the default
 #: window_management size, as sr22.toml's are; test_packaging.py holds them
 #: to that size.
 PROFILES_DIR = "profiles"
-SHIPPED_PROFILES = frozenset({"example.toml", "sr22.toml"})
+SHIPPED_PROFILES = frozenset({"default.toml", "example.toml", "sr22.toml"})
 
 #: A release number, PEP 440's common shapes only: 1.2.3, 1.2.3rc1,
 #: 1.2.3.post1, 1.2.3.dev1. Deliberately narrow -- a tag that is not one of

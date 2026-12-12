@@ -20,11 +20,13 @@
          X-Plane does not already have it, and then the dataref plugin.
 
     Re-run it to update. It asks before replacing the installed app, keeps
-    your config.toml, labels.txt and profiles folder, and reconciles the first
-    two with the settings and vocabulary this version ships. Your aircraft
-    profiles are put back exactly as they were. Nothing outside
-    %APPDATA%\GlassLinkXP is touched other than the desktop shortcut and the
-    TESSDATA_PREFIX environment variable.
+    your config.toml, labels.txt and profiles folder, and reconciles them with
+    the settings, vocabulary and softkey pages this version ships. In the
+    profiles only pages this app wrote and you never edited are changed, and
+    what you deleted stays deleted; the previous version of every file it
+    changes is kept beside it as .bak. Nothing outside %APPDATA%\GlassLinkXP
+    is touched other than the desktop shortcut and the TESSDATA_PREFIX
+    environment variable.
 
     If GlassLinkXP is running from the installed copy -- the window, the
     notification-area icon or the daemon, as it normally is with start at
@@ -106,7 +108,7 @@ function Get-InstalledProcesses {
 # 0. Sanity
 # --------------------------------------------------------------------------
 Write-Step 'Checking the installer folder'
-foreach ($item in 'pyproject.toml', 'uv.lock', '.python-version', 'glasslinkxp') {
+foreach ($item in 'pyproject.toml', 'uv.lock', '.python-version', 'glasslinkxp', 'profiles') {
     if (-not (Test-Path (Join-Path $SourceRoot $item))) {
         Fail "$item is missing next to install.ps1. Re-extract the zip and run it from there."
     }
@@ -124,11 +126,13 @@ Write-Ok "installing from: $SourceRoot"
 #: which land in this folder on Windows because %APPDATA%\glasslinkxp and
 #: %APPDATA%\GlassLinkXP are the same directory. profiles is a folder: one
 #: file per aircraft, written by you, so it is kept whole -- the shipped
-#: profiles (example.toml, sr22.toml) are copied in first and your copy of the
-#: folder over them, so a profile you edited wins over the shipped one.
+#: profiles of this version go beside it, in profiles.new, and migrate-config
+#: (step 3a) brings the pages this app wrote in yours up to date from them.
+#: profiles.shipped is the profiles as this app last shipped them, which is how
+#: it tells one you deleted from one that is new.
 $Keep = 'config.toml', 'config.toml.bak',
         'labels.txt', 'labels.txt.bak', 'labels.shipped.txt',
-        'gui.json', 'profiles'
+        'gui.json', 'profiles', 'profiles.shipped'
 $kept = $null
 
 if (Test-Path $Target) {
@@ -227,10 +231,17 @@ Write-Step "Copying GlassLinkXP to $Target"
 # Everything, because everything here is the app: this folder is the zip that
 # was downloaded, and nothing that is not needed at install time is in it.
 Copy-Item (Join-Path $SourceRoot '*') $Target -Recurse -Force
+# This version's profiles on their own, for step 3a to compare yours with.
+Copy-Item (Join-Path $SourceRoot 'profiles') (Join-Path $Target 'profiles.new') -Recurse -Force
 Write-Ok 'copied'
 
 if ($kept) {
     Write-Step 'Putting your configuration back'
+    # Your profiles folder goes back as it was, not mixed with this version's:
+    # a profile you deleted would be back.
+    if (Test-Path (Join-Path $kept 'profiles')) {
+        Remove-Item -Recurse -Force (Join-Path $Target 'profiles')
+    }
     Copy-Item (Join-Path $kept '*') $Target -Recurse -Force
     Remove-Item -Recurse -Force $kept -ErrorAction SilentlyContinue
     Write-Ok 'restored'
@@ -272,8 +283,10 @@ try {
     # 3a. Bring a config kept from an older install up to date
     # ----------------------------------------------------------------------
     # Settings this version has get added at their documented value, ones it
-    # no longer has get dropped, and anything already set is left alone. A
-    # first install has nothing to migrate and says so.
+    # no longer has get dropped, and anything already set is left alone. Pages
+    # this app shipped in your profiles are updated, or removed if they have
+    # moved to default.toml; yours are not touched. A first install has nothing
+    # to migrate and says so.
     Write-Step 'Checking your configuration against this version'
     & $venvPython -m glasslinkxp.main migrate-config -c (Join-Path $Target 'config.toml')
     if ($LASTEXITCODE -ne 0) {
@@ -389,6 +402,6 @@ Write-Host @"
    $Target
 
  Open it from the "GlassLinkXP" shortcut on your desktop.
- The window will walk you through setup on first launch.
+ It starts reading by itself once X-Plane has a G1000 aircraft loaded.
 ============================================================
 "@ -ForegroundColor Green

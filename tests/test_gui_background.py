@@ -81,12 +81,13 @@ def window(tmp_path, monkeypatch):
         kwargs = {"registry": registry, "monitor": daemon_starts is not None}
         if with_tray:
             kwargs["tray_backend"] = lambda: backend
-        if daemon_starts is not None:
-            # Patched before build, so a start scheduled by build is seen too.
-            from glasslinkxp.gui import runner
+        # Patched before build, so a start scheduled by build is seen too; and
+        # always, because X-Plane may be running on this machine.
+        from glasslinkxp.gui import runner
 
-            monkeypatch.setattr(runner.CommandRunner, "start",
-                                lambda self, command, cwd=None: daemon_starts.append(command))
+        seen = daemon_starts if daemon_starts is not None else []
+        monkeypatch.setattr(runner.CommandRunner, "start",
+                            lambda self, command, cwd=None: seen.append(command))
         return build(root, config_path, background=background, **kwargs)
 
     yield make
@@ -95,12 +96,6 @@ def window(tmp_path, monkeypatch):
             root.destroy()
         except tk.TclError:
             pass  # closed by the test
-
-
-def _tab(app, class_name):
-    from glasslinkxp.gui import tabs
-
-    return tabs.tab_widget(app, class_name)
 
 
 def _ready(app):
@@ -117,7 +112,7 @@ def _alive(root):
     return True
 
 
-# -- the icon follows the Monitor tab ----------------------------------------------
+# -- the icon follows the Monitor page ----------------------------------------------
 
 
 def test_the_icon_comes_up_stopped(window):
@@ -125,20 +120,20 @@ def test_the_icon_comes_up_stopped(window):
     assert window.backend.started["title"] == "GlassLinkXP: stopped"
 
 
-def test_the_icon_shows_what_the_run_tab_shows(window):
+def test_the_icon_shows_what_the_monitor_page_shows(window):
     app = window()
-    run = _tab(app, "RunTab")
+    run = app.page("monitor")
     run._set_running(True)
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: monitoring"
     run.on_event(Line("WARNING glasslinkxp: no frames from mfd after 4s. The window must"))
-    assert window.backend.updates[-1]["title"] == f"GlassLinkXP: {run.state_text.get()}"
+    assert window.backend.updates[-1]["title"] == f"GlassLinkXP: {run.status.state_line()}"
     run.on_event(Finished(0))
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: stopped"
 
 
 def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window, tmp_path):
     """From the daemon's own lines -- a real ProfileTracker's and RadioBoard's
-    -- through the Monitor tab, to the tooltip."""
+    -- through the Monitor page, to the tooltip."""
     import logging
 
     from test_gui_logparse import _logged, _monitor_log_lines, _profile_log_lines, _reading
@@ -147,7 +142,7 @@ def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window
     from glasslinkxp.profiles import AircraftIdentity
 
     app = window()
-    run = _tab(app, "RunTab")
+    run = app.page("monitor")
     run._set_running(True)
     (tmp_path / "p").mkdir()
     (profile,) = _profile_log_lines(tmp_path / "p", [AircraftIdentity("E55P", "Phenom.acf")])
@@ -158,39 +153,50 @@ def test_the_icon_names_the_aircraft_and_the_radio_rows_the_daemon_logged(window
         run.on_event(Line(line))
     title = window.backend.updates[-1]["title"]
     assert title == "GlassLinkXP: monitoring \u00b7 E55P (phenom300) \u00b7 COM1 NAV2"
-    assert run.aircraft_text.get() == "E55P (Phenom.acf): profile 'phenom300'"
-    assert run.radio_text.get() == "COM 1 (pfd), NAV 2 (mfd)"
+    assert run.radio_label.cget("text") == "COM 1 \u00b7 NAV 2"
 
     run.on_event(Line("12:00:02 INFO    glasslinkxp: [pfd] 1:INSET | 2:PFD"))
-    assert run._boards["pfd"]._boxes[0].cget("text") == "INSET"
+    assert run.boards["pfd"].shown()[0][0] == "INSET"
 
     run.on_event(Line(_monitor_log_lines()[0]))         # X-Plane goes away
     assert window.backend.updates[-1]["title"] == "GlassLinkXP: Waiting for X-Plane"
     assert app.tray.state.waiting
-    assert run.state_text.get() == "Waiting for X-Plane"
-    # Seen live: with X-Plane quit the Monitor tab still said "COM 1 (pfd), NAV 1
-    # (mfd)" over the last frame's labels, as if both were current.
-    assert run.radio_text.get() == "-"
-    assert all(box.cget("text") == "..." for box in run._boards["pfd"]._boxes)
+    assert run.state_label.cget("text") == "Waiting for X-Plane"
+    # Seen live: with X-Plane quit it still showed the rows over the last
+    # frame's labels, as if both were current.
+    assert run.radio_label.cget("text") == "–"
+    assert set(run.boards["pfd"].shown()) == {("", None)}
 
     run.on_event(Line("12:00:09 INFO    glasslinkxp: [pfd] 1:XPDR"))  # and back
-    assert run._boards["pfd"]._boxes[0].cget("text") == "XPDR"
+    assert run.boards["pfd"].shown()[0][0] == "XPDR"
 
 
 def test_a_daemon_that_dies_while_the_window_is_hidden_is_said_on_the_icon(window):
     app = window()
     _ready(app)
-    run = _tab(app, "RunTab")
+    run = app.page("monitor")
     run._set_running(True)
     app.hide_window()
     run.on_event(Finished(2))
     assert any("exit" in note and "2" in note for note in window.backend.notes)
 
 
+def test_the_icon_gives_the_daemons_own_reason(window):
+    app = window()
+    _ready(app)
+    run = app.page("monitor")
+    run._set_running(True)
+    app.hide_window()
+    run.on_event(Line("12:00:00 ERROR   glasslinkxp: no display is enabled"))
+    run.on_event(Finished(2))
+    assert window.backend.notes == ["GlassLinkXP stopped: no display is enabled. "
+                                    "Open it to see more."]
+
+
 def test_a_clean_stop_or_a_visible_window_needs_no_notification(window):
     app = window()
     _ready(app)
-    run = _tab(app, "RunTab")
+    run = app.page("monitor")
     run._set_running(True)
     run.on_event(Finished(3))  # window not hidden: the tab says it
     app.hide_window()
@@ -198,19 +204,19 @@ def test_a_clean_stop_or_a_visible_window_needs_no_notification(window):
     run.on_event(Finished(0))
     run._set_running(True)
     run.on_event(Failed("could not start daemon"))
-    assert window.backend.notes == ["Monitoring stopped: could not start daemon. "
-                                    "Open GlassLinkXP to see why."]
+    assert window.backend.notes == ["GlassLinkXP stopped: could not start daemon. "
+                                    "Open it to see more."]
 
 
 # -- the menu drives the window -----------------------------------------------
 
 
-def test_start_from_the_icon_is_the_monitor_tabs_start(window):
+def test_start_from_the_icon_is_the_monitor_pages_start(window):
     """Same method, so the same command line, to the character -- including
     the remembered choices, which a start from the icon must not forget."""
     by_tab, by_icon = [], []
     app = window(daemon_starts=by_tab, publish=False, verbose=True)
-    _tab(app, "RunTab").start()
+    app.page("monitor").start()
     app = window(daemon_starts=by_icon, publish=False, verbose=True)
     app.post_action(tray.START)
     app.drain_children()
@@ -242,8 +248,6 @@ def test_quit_from_the_icon_stops_everything_without_asking(window, monkeypatch,
     stopped = []
     monkeypatch.setattr(type(app.daemon), "is_running", property(lambda self: True))
     monkeypatch.setattr(app.daemon, "stop", lambda *a, **k: stopped.append(True))
-    monkeypatch.setattr("tkinter.messagebox.askokcancel",
-                        lambda *a, **k: pytest.fail("Quit on the icon must not ask"))
     root = app.root
     app.post_action(tray.QUIT)
     app.drain_children()
@@ -251,6 +255,20 @@ def test_quit_from_the_icon_stops_everything_without_asking(window, monkeypatch,
     assert window.backend.stopped == 1
     assert not _alive(root) or not root.winfo_exists()
     assert (tmp_path / "gui.json").exists(), "the preferences were written on the way out"
+
+
+def test_quit_from_the_icon_asks_about_a_draft_in_a_window_that_is_there(window, monkeypatch):
+    app = window(close_to_tray=True)
+    _ready(app)
+    app.page("aircraft").unsaved_work = lambda: "the softkey page"
+    asks = []
+    monkeypatch.setattr("tkinter.messagebox.askokcancel",
+                        lambda *a, **k: asks.append(app.window_hidden) and False)
+    app.on_close()
+    assert app.window_hidden and asks == [], "hidden, the draft is still there"
+    app.post_action(tray.QUIT)
+    app.drain_children()
+    assert asks == [False] and not app.quitting
 
 
 def test_nothing_after_quit_touches_the_destroyed_window(window, monkeypatch):
@@ -275,19 +293,19 @@ def test_the_icon_says_saved_frames_by_what_the_daemon_was_started_with(window, 
     runs does not change what the daemon is reading."""
     starts = []
     app = window(daemon_starts=starts)
-    run = _tab(app, "RunTab")
+    run = app.page("monitor")
     app.image_source.set(str(tmp_path / "frames"))
     run.start()
     assert starts and "--image" in starts[-1]
     app.image_source.set("")
     run.on_event(Line("12:00:00 INFO    glasslinkxp: something"))
-    run._show_status()
+    run._changed()
     assert app.tray.state.offline, "still reading saved frames"
     run.on_event(Finished(0))
 
     run.start()  # live this time
     app.image_source.set(str(tmp_path / "frames"))
-    run._show_status()
+    run._changed()
     assert not app.tray.state.offline
 
 
@@ -325,19 +343,18 @@ def test_closing_quits_with_the_preference_off(window):
 
 def test_without_a_tray_the_choice_is_not_offered(window):
     app = window(with_tray=False)
-    general = _tab(app, "GeneralTab")
-    assert str(general.close_to_tray_box.cget("state")) == "disabled"
-    assert "only used on Windows" in general.autostart_note.cget("text")
+    settings = app.page("settings")
+    assert settings.close_to_tray_box.instate(["disabled"])
 
 
 def test_the_background_choices_are_saved_when_they_change(window):
     """Not only on close: a window hidden in the tray and ended by a Windows
     logoff never gets to on_close."""
     app = window()
-    general = _tab(app, "GeneralTab")
-    general.close_to_tray_box.invoke()
+    settings = app.page("settings")
+    settings.close_to_tray_box.invoke()
     assert prefs.load()["close_to_tray"] is True
-    general.publish_box.invoke()
+    settings.publish_box.invoke()
     assert prefs.load()["publish"] is False
 
 
@@ -350,9 +367,9 @@ def test_turning_publishing_off_restarts_the_daemon_without_a_publisher(window, 
     assert len(starts) == 1 and "--publisher" not in starts[0]
     monkeypatch.setattr(type(app.daemon), "is_running", property(lambda self: True))
     monkeypatch.setattr(app.daemon, "stop", lambda *a, **k: None)
-    _tab(app, "GeneralTab").publish_box.invoke()
+    app.page("settings").publish_box.invoke()
     monkeypatch.setattr(type(app.daemon), "is_running", property(lambda self: False))
-    _tab(app, "RunTab").on_event(Finished(0))
+    app.page("monitor").on_event(Finished(0))
     app.root.update()
     assert len(starts) == 2
     assert starts[1][starts[1].index("--publisher") + 1] == "console"
@@ -373,23 +390,16 @@ def test_a_background_launch_opens_hidden_and_starts_monitoring(window):
     assert app.window_hidden and app.root.state() == "withdrawn"
     app.root.update()  # the start is scheduled for idle
     assert len(starts) == 1 and "run" in starts[0]
-    from glasslinkxp.gui import tabs
-
-    assert app.pages.current_index() == tabs.tab_index("RunTab"), \
-        "whenever the window is next seen, it is on the tab that is doing something"
 
 
-def test_a_first_run_makes_a_config_opens_on_setup_and_monitors(window, tmp_path):
-    """The built-in strip position is measured, so a first run has nothing
-    to set before it can read: it needs a file to save into, and a page that
-    shows whether it is working."""
-    from glasslinkxp.gui import tabs
-
+def test_a_first_run_makes_a_config_and_monitors(window, tmp_path):
+    """The built-in strip position is measured, so a first run has nothing to
+    set before it can read: it needs a file to save into."""
     starts = []
     app = window(config_path=None, daemon_starts=starts)
     app.root.update()
     assert app.config_path == tmp_path / "config.toml" and app.config_path.is_file()
-    assert app.pages.current_index() == tabs.tab_index("SetupTab")
+    assert app.pages.current == "monitor"
     assert len(starts) == 1
 
 
@@ -408,7 +418,7 @@ def test_a_background_launch_whose_config_is_unreadable_shows_why(window, tmp_pa
     app = window(config_path=bad, background=True, daemon_starts=starts)
     app.root.update()
     assert not app.window_hidden and starts == []
-    assert "could not be read" in app.status._text.get()
+    assert "could not read" in app.status.label.cget("text")
 
 
 def test_an_icon_that_fails_brings_a_hidden_window_back(window):
@@ -417,7 +427,7 @@ def test_an_icon_that_fails_brings_a_hidden_window_back(window):
     window.backend.on_failed("Shell_NotifyIcon failed")
     app.drain_children()
     assert not app.window_hidden
-    assert "Shell_NotifyIcon failed" in app.status._text.get()
+    assert "Shell_NotifyIcon failed" in app.status.label.cget("text")
 
 
 def test_an_icon_whose_start_raises_brings_a_hidden_window_back(window, monkeypatch):
@@ -432,7 +442,7 @@ def test_an_icon_whose_start_raises_brings_a_hidden_window_back(window, monkeypa
     assert app.window_hidden, "hidden by build, after the icon failed"
     app.drain_children()
     assert not app.window_hidden
-    assert "no shell yet" in app.status._text.get()
+    assert "no shell yet" in app.status.label.cget("text")
 
 
 def test_a_failed_icon_never_leaves_the_window_hidden(window):
@@ -447,7 +457,7 @@ def test_an_icon_that_never_appears_brings_a_hidden_window_back(window):
     app.tray._deadline = 1.0  # long past
     app.drain_children()
     assert not app.window_hidden
-    assert "did not appear" in app.status._text.get()
+    assert "did not appear" in app.status.label.cget("text")
 
 
 def test_an_ordinary_launch_starts_monitoring(window):
@@ -459,16 +469,14 @@ def test_an_ordinary_launch_starts_monitoring(window):
     assert not app.window_hidden
 
 
-def test_a_start_that_cannot_validate_shows_the_window_for_its_dialog(window, monkeypatch,
-                                                                      tmp_path):
+def test_a_start_that_cannot_validate_shows_the_window_and_says_why(window, tmp_path):
     bad = tmp_path / "invalid.toml"
     bad.write_text("[color]\nvalue_max = 300\n", encoding="utf-8")
-    shown = []
-    monkeypatch.setattr("tkinter.messagebox.showerror",
-                        lambda *a, **k: shown.append(app.window_hidden))
-    app = window(config_path=bad, background=True, daemon_starts=[])
+    starts = []
+    app = window(config_path=bad, background=True, daemon_starts=starts)
     app.root.update()
-    assert shown == [False], "the dialog came up over a window that is showing"
+    assert not app.window_hidden and starts == []
+    assert "value_max" in app.page("monitor").detail_label.cget("text")
 
 
 # -- start at login ------------------------------------------------------------
@@ -477,15 +485,16 @@ def test_a_start_that_cannot_validate_shows_the_window_for_its_dialog(window, mo
 def test_start_at_login_writes_this_installs_command(window):
     registry = FakeRegistry()
     app = window(registry=registry)
-    general = _tab(app, "GeneralTab")
-    assert general.autostart.get() is False
-    general.autostart_box.invoke()
+    app.show_page("settings")
+    settings = app.page("settings")
+    assert settings.autostart.get() is False
+    settings.autostart_box.invoke()
     expected = autostart.build_command(autostart.windowless_interpreter(),
                                        app.config_argument())
     assert registry.values == {autostart.VALUE_NAME: expected}
-    assert general.autostart.get() is True
+    assert settings.autostart.get() is True
     assert "--tray" in expected and str(Path(app.config_argument())) in expected
-    general.autostart_box.invoke()
+    settings.autostart_box.invoke()
     assert registry.values == {}
 
 
@@ -493,17 +502,16 @@ def test_an_entry_for_another_install_is_offered_a_fix(window):
     stale = '"D:\\Old\\.venv\\Scripts\\pythonw.exe" -m glasslinkxp.gui --tray'
     registry = FakeRegistry({autostart.VALUE_NAME: stale})
     app = window(registry=registry)
-    general = _tab(app, "GeneralTab")
-    assert general.autostart.get() is True
-    assert general.autostart_fix.winfo_manager() == "grid"
-    assert stale in general.autostart_note.cget("text")
-    general.autostart_fix.invoke()
-    assert autostart.status(registry, general.autostart_command()).state == autostart.ON
-    assert general.autostart_fix.winfo_manager() == ""
+    app.show_page("settings")
+    settings = app.page("settings")
+    assert settings.autostart.get() is True
+    assert settings.autostart_fix.winfo_manager() == "pack"
+    settings.autostart_fix.command()
+    assert autostart.status(registry, settings.autostart_command()).state == autostart.ON
+    assert settings.autostart_fix.winfo_manager() == ""
 
 
-def test_off_windows_start_at_login_is_disabled_with_a_reason(window):
+def test_with_no_registry_start_at_login_is_disabled(window):
     app = window(registry=None)
-    general = _tab(app, "GeneralTab")
-    assert str(general.autostart_box.cget("state")) == "disabled"
-    assert "Windows" in general.autostart_note.cget("text")
+    app.show_page("settings")
+    assert app.page("settings").autostart_box.instate(["disabled"])

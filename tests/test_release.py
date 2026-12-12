@@ -223,6 +223,7 @@ def test_only_the_shipped_profiles_ship():
     machine that built the zip, and its pages applied to a stranger's aircraft
     are exactly the miscorrection profiles exist to prevent.
     """
+    assert make_zip.should_include(Path("profiles/default.toml"))
     assert make_zip.should_include(Path("profiles/example.toml"))
     assert make_zip.should_include(Path("profiles/sr22.toml"))
     assert not make_zip.should_include(Path("profiles/phenom300.toml"))
@@ -232,6 +233,7 @@ def test_only_the_shipped_profiles_ship():
     try:
         with zipfile.ZipFile(make_zip.build(Path(tempfile.mkdtemp()))) as zf:
             names = zf.namelist()
+        assert "profiles/default.toml" in names
         assert "profiles/example.toml" in names
         assert "profiles/sr22.toml" in names
         assert "profiles/my-own-aircraft.toml" not in names

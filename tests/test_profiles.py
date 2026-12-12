@@ -12,14 +12,19 @@ import pytest
 from glasslinkxp.config import from_mapping, load_config, profiles_directory, PACKAGE_DIR
 from glasslinkxp.profiles import (
     ACF_MATCH,
+    DEFAULT_PROFILE,
     ICAO_MATCH,
     NO_MATCH,
     AircraftIdentity,
+    DefaultProfile,
     Profile,
     ProfileError,
+    default_library,
+    default_problem,
+    library_for,
+    load_default,
     load_profile,
     load_profiles,
-    screens_for,
     select,
 )
 from glasslinkxp.screens import Screen
@@ -45,10 +50,9 @@ def write(folder: Path, name: str, text: str) -> Path:
     return path
 
 
-def profile(key="p", icao=(), acf=(), enabled=True, include=False, screens=()):
+def profile(key="p", icao=(), acf=(), enabled=True, screens=()):
     return Profile(key=key, path=Path(f"{key}.toml"), name=key, icao=tuple(icao),
-                   acf=tuple(acf), enabled=enabled, include_default_screens=include,
-                   screens=tuple(screens))
+                   acf=tuple(acf), enabled=enabled, screens=tuple(screens))
 
 
 SR22_PAGE = Screen(name="mfd-main", display="mfd", match={2: "MAP", 3: "DCLTR"},
@@ -56,15 +60,24 @@ SR22_PAGE = Screen(name="mfd-main", display="mfd", match={2: "MAP", 3: "DCLTR"},
 XPDR_PAGE = Screen(name="xpdr-code", display="pfd", match={9: "IDENT"}, labels={1: "0"})
 
 
+def default(*screens) -> DefaultProfile:
+    return DefaultProfile(path=Path(DEFAULT_PROFILE), screens=tuple(screens))
+
+
+def found(library, display, labels):
+    """The page ``labels`` identify, every cell read confidently."""
+    return library.identify(display, labels, {cell: 95.0 for cell in labels}, 85.0)
+
+
 # -- loading ---------------------------------------------------------------
 
 
-def test_a_profile_loads_with_the_screens_toml_page_format(tmp_path):
+def test_a_profile_loads(tmp_path):
     loaded = load_profile(write(tmp_path, "phenom300.toml", PHENOM))
     assert loaded.key == "phenom300"
     assert loaded.name == "Embraer Phenom 300"
     assert loaded.icao == ("E55P",) and loaded.acf == ("Phenom",)
-    assert loaded.enabled and not loaded.include_default_screens
+    assert loaded.enabled
     assert loaded.screens == (
         Screen(name="mfd-main", display="mfd", match={2: "MAP", 3: "DCLTR"},
                labels={1: "SYSTEM"}),
@@ -116,6 +129,17 @@ def test_an_unknown_aircraft_key_is_warned_about(tmp_path, caplog):
     assert "icoa" in caplog.text
 
 
+@pytest.mark.parametrize("value", ["false", "true", '"yes"', "3"])
+def test_the_retired_include_default_screens_key_is_read_past(tmp_path, caplog, value):
+    """It is in every profile written before the default pages were always
+    searched, and there is nothing for anyone to do about it."""
+    text = PHENOM.replace('acf = ["Phenom"]',
+                          f'acf = ["Phenom"]\ninclude_default_screens = {value}')
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp"):
+        assert load_profile(write(tmp_path, "p.toml", text)).key == "p"
+    assert caplog.text == ""
+
+
 def test_a_broken_file_is_skipped_and_the_rest_still_load(tmp_path):
     write(tmp_path, "a-good.toml", PHENOM)
     write(tmp_path, "b-broken.toml", "[aircraft]\n")
@@ -125,6 +149,65 @@ def test_a_broken_file_is_skipped_and_the_rest_still_load(tmp_path):
     assert [p.key for p in found.profiles] == ["a-good", "c-good"]
     assert [path.name for path, _ in found.errors] == ["b-broken.toml"]
     assert "b-broken.toml" in found.errors[0][1]
+
+
+# -- the default profile -----------------------------------------------------
+
+DEFAULT = """
+[[screen]]
+name = "xpdr-code"
+display = "pfd"
+match = { 9 = "IDENT" }
+labels = { 1 = "0" }
+"""
+
+
+@pytest.mark.parametrize("name", ["default.toml", "Default.TOML"])
+def test_the_default_profile_is_not_an_aircraft_profile(tmp_path, name):
+    """It sits in the same folder and has no [aircraft], which for any other
+    file there is an error."""
+    write(tmp_path, name, DEFAULT)
+    write(tmp_path, "phenom.toml", PHENOM)
+    result = load_profiles(tmp_path)
+    assert [p.key for p in result.profiles] == ["phenom"]
+    assert result.errors == []
+
+
+def test_the_default_profile_is_read_with_the_rest(tmp_path):
+    write(tmp_path, "default.toml", DEFAULT)
+    result = load_profiles(tmp_path)
+    assert result.default.exists and not result.default.error
+    assert result.default.screens == (XPDR_PAGE,)
+    assert default_problem(result.default) == ""
+
+
+def test_a_missing_default_profile_is_no_default_pages_and_one_line(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp"):
+        library = default_library(tmp_path)
+    assert len(library) == 0
+    (record,) = caplog.records
+    assert "no default pages" in record.getMessage() and "default.toml" in record.getMessage()
+
+
+def test_a_broken_default_profile_says_why_and_spares_the_others(tmp_path):
+    write(tmp_path, "default.toml", "[[screen]]\nname = 'x'\ndisplay = 'pfd'\n")
+    write(tmp_path, "phenom.toml", PHENOM)
+    result = load_profiles(tmp_path)
+    assert [p.key for p in result.profiles] == ["phenom"]
+    assert result.default.screens == () and result.default.exists
+    assert "no match cells" in default_problem(result.default)
+
+
+def test_anything_but_pages_in_the_default_profile_is_warned_about_by_name(tmp_path, caplog):
+    """[radios] above all: config.toml's is the default for boxes, and one
+    here would be ignored in silence."""
+    write(tmp_path, "default.toml",
+          DEFAULT + "\n[aircraft]\nicao = ['C172']\n[radios.pfd]\n"
+          "com = { x = 0.1, y = 0.1, w = 0.1, h = 0.1 }\n")
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp.profiles"):
+        loaded = load_default(tmp_path)
+    assert loaded.screens == (XPDR_PAGE,)
+    assert "[aircraft], [radios]" in caplog.text and "config.toml" in caplog.text
 
 
 def test_a_missing_folder_is_no_profiles_not_an_error(tmp_path):
@@ -165,7 +248,8 @@ def test_two_profiles_at_the_same_rank_select_neither(tmp_path):
     assert selection.profile is None
     assert selection.outcome == "ambiguous"
     assert set(selection.tied) == {a, b}
-    assert screens_for(selection, [SR22_PAGE]) == [SR22_PAGE], "the default pages apply"
+    assert library_for(selection, default(SR22_PAGE)).screens == [SR22_PAGE], \
+        "the default pages apply"
 
 
 def test_a_tie_below_the_best_rank_does_not_matter():
@@ -197,35 +281,61 @@ def test_icao_alone_still_matches_when_the_plugin_cannot_report_the_file_name():
     assert select([p], AircraftIdentity(icao="E55P", acf="")).profile is p
 
 
-# -- which pages apply -----------------------------------------------------
+# -- which pages apply, in what order ----------------------------------------
+
+PHENOM_PAGE = Screen(name="mfd-main", display="mfd", match=SR22_PAGE.match,
+                     labels={1: "SYSTEM"})
+MFD_STRIP = {1: "SYSTEM", 2: "MAP", 3: "DCLTR"}
 
 
-def test_with_no_profile_the_default_pages_apply_unchanged():
-    selection = select([], AircraftIdentity(icao="SR22"))
-    assert screens_for(selection, [SR22_PAGE, XPDR_PAGE]) == [SR22_PAGE, XPDR_PAGE]
+def library(profiles, icao, *default_pages):
+    return library_for(select(profiles, AircraftIdentity(icao=icao)), default(*default_pages))
 
 
-def test_a_profiles_pages_replace_the_default_pages():
-    phenom_page = Screen(name="mfd-main", display="mfd", match=SR22_PAGE.match,
-                         labels={1: "SYSTEM"})
-    p = profile(icao=["E55P"], screens=[phenom_page])
-    selection = select([p], AircraftIdentity(icao="E55P"))
-    assert screens_for(selection, [SR22_PAGE, XPDR_PAGE]) == [phenom_page]
+def test_the_aircrafts_page_wins_when_both_match():
+    """The Phenom's report: the SR22's ENGINE written over its SYSTEM."""
+    pages = library([profile(icao=["E55P"], screens=[PHENOM_PAGE])], "E55P", SR22_PAGE)
+    assert found(pages, "mfd", MFD_STRIP) is PHENOM_PAGE
+    assert pages.tier_of(PHENOM_PAGE) == "profile 'p'"
 
 
-def test_include_default_screens_adds_them_and_the_profile_wins_a_name_clash():
-    phenom_page = Screen(name="mfd-main", display="mfd", match=SR22_PAGE.match,
-                         labels={1: "SYSTEM"})
-    p = profile(icao=["E55P"], include=True, screens=[phenom_page])
-    pages = screens_for(select([p], AircraftIdentity(icao="E55P")), [SR22_PAGE, XPDR_PAGE])
-    assert pages == [phenom_page, XPDR_PAGE]
+def test_a_more_specific_default_page_still_comes_second():
+    """The order is literal: specificity decides inside a tier, never across."""
+    longer = Screen(name="other", display="mfd", match={1: "SYSTEM", **SR22_PAGE.match},
+                    labels={})
+    pages = library([profile(icao=["E55P"], screens=[PHENOM_PAGE])], "E55P", longer)
+    assert found(pages, "mfd", MFD_STRIP) is PHENOM_PAGE
 
 
-def test_a_profile_with_no_pages_means_no_page_lookup_for_that_aircraft():
-    """Replace means replace: an aircraft whose pages are all unknown is safer
-    with none than with another aircraft's."""
-    p = profile(icao=["E55P"])
-    assert screens_for(select([p], AircraftIdentity(icao="E55P")), [SR22_PAGE]) == []
+def test_the_default_is_used_when_the_aircraft_has_no_page_for_that_display():
+    pages = library([profile(icao=["E55P"], screens=[PHENOM_PAGE])], "E55P", XPDR_PAGE)
+    assert found(pages, "pfd", {9: "IDENT"}) is XPDR_PAGE
+    assert pages.tier_of(XPDR_PAGE) == "default profile"
+
+
+def test_the_default_is_used_when_the_aircrafts_pages_do_not_match():
+    """Same display, same name, other cells: nothing is shadowed by name."""
+    other = Screen(name="mfd-main", display="mfd", match={5: "FUEL"}, labels={1: "X"})
+    pages = library([profile(icao=["E55P"], screens=[other])], "E55P", SR22_PAGE)
+    assert found(pages, "mfd", MFD_STRIP) is SR22_PAGE
+
+
+def test_a_tie_between_the_aircrafts_pages_applies_nothing():
+    """A tie is not "no match": the default is not a way to settle it."""
+    twin = Screen(name="twin", display="mfd", match=SR22_PAGE.match, labels={1: "X"})
+    pages = library([profile(icao=["E55P"], screens=[PHENOM_PAGE, twin])], "E55P", SR22_PAGE)
+    assert found(pages, "mfd", MFD_STRIP) is None
+
+
+def test_a_profile_with_no_pages_uses_the_default():
+    pages = library([profile(icao=["E55P"])], "E55P", SR22_PAGE)
+    assert found(pages, "mfd", MFD_STRIP) is SR22_PAGE
+
+
+def test_with_no_profile_the_default_pages_are_the_whole_search():
+    pages = library([profile(icao=["E55P"], screens=[PHENOM_PAGE])], "C172", SR22_PAGE)
+    assert pages.screens == [SR22_PAGE]
+    assert found(pages, "mfd", MFD_STRIP) is SR22_PAGE
 
 
 # -- where the folder is ----------------------------------------------------

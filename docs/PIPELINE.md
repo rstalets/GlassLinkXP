@@ -16,8 +16,8 @@ flowchart TD
     MODE -->|"no: a long-running daemon"| CANCAP{"Can this machine capture at all?<br/>Windows, windows-capture installed"}
     CANCAP -->|no| FAIL([Exit 2, saying why])
     CANCAP -->|yes| NOSRC["Every display starts out waiting<br/>nothing needs to be open yet"]
-    CFG --> RDR["Build the OCR reader<br/>persistent Tesseract API, labels.txt, screens.toml"]
-    CFG --> PROF["List the aircraft profiles<br/>pipelines start on the default pages"]
+    CFG --> RDR["Build the OCR reader<br/>persistent Tesseract API, labels.txt"]
+    CFG --> PROF["Read the profiles folder<br/>pipelines start on the pages in default.toml"]
     CFG --> PUB[Build the publisher]
 
     PUB --> RESOLVE{"Resolve dataref names to ids<br/>GET /api/v1/datarefs"}
@@ -196,11 +196,18 @@ a page written for the SR22 identifies the Phenom's page confidently and
 "corrects" SYSTEM to ENGINE. A page is a fact about one aircraft, not about
 the G1000.
 
-So pages can live in an aircraft **profile**: one TOML file per aircraft in
-`app.profiles_dir` (`profiles/` beside config.toml), holding an `[aircraft]`
-table saying which aircraft it is for and `[[screen]]` blocks in exactly the
-`screens.toml` format -- the same parser reads both. `src/profiles/example.toml`
-is the commented reference; `profiles.py` has the rules, each with a test.
+Others are the same everywhere, the transponder keypad above all. So pages
+live in two kinds of file in `app.profiles_dir` (`profiles/` beside
+config.toml), and are looked for in order:
+
+1. **the loaded aircraft's profile** -- one file per aircraft, with an
+   `[aircraft]` table saying which one it is for;
+2. **`default.toml`** -- the pages every aircraft shares, and only when no page
+   in the aircraft's profile matched the strip.
+
+Both hold the same `[[screen]]` blocks, read by one parser.
+`src/profiles/example.toml` is the commented reference; `profiles.py` has the
+rules, each with a test.
 
 ```mermaid
 flowchart TD
@@ -210,15 +217,15 @@ flowchart TD
     READ -->|"no answer, or no acf_ICAO:<br/>main menu / loading"| BACK["Keep the pages in use;<br/>next read in 5 s, then 10, 20, up to 60;<br/>at once when X-Plane appears or a pop-out is captured"]
     BACK --> SKIP
     READ -->|answered| SAME{"The same aircraft<br/>as last time?"}
-    SAME -->|yes| FILES{"Profile files and the default pages<br/>unchanged on disk?<br/>names, sizes and times only"}
+    SAME -->|yes| FILES{"Profile files, default.toml included,<br/>unchanged on disk?<br/>names, sizes and times only"}
     FILES -->|yes| SKIP
     FILES -->|"no: a profile was saved"| LOAD
-    SAME -->|no| LOAD["Re-read the profiles folder<br/>and the default pages"]
+    SAME -->|no| LOAD["Re-read the profiles folder,<br/>default.toml included"]
     LOAD --> RANK{"Which enabled profiles match?<br/>acf substring outranks icao exact"}
-    RANK -->|"one, at the best rank"| PAGES["Its pages, replacing the default,<br/>or added to it with include_default_screens"]
-    RANK -->|"none, or no identity"| DEF["The default pages<br/>ocr.screens_file"]
-    RANK -->|"two at the best rank"| TIE["The default pages,<br/>and a warning naming both"]
-    PAGES --> SWAP["Every pipeline takes the new pages<br/>and drops its change-gating cache,<br/>and takes the profile's radio boxes,<br/>or the default ones if it has none"]
+    RANK -->|"one, at the best rank"| PAGES["Two tiers: its pages,<br/>then default.toml's"]
+    RANK -->|"none, or no identity"| DEF["One tier: default.toml's pages"]
+    RANK -->|"two at the best rank"| TIE["One tier: default.toml's pages,<br/>and a warning naming both"]
+    PAGES --> SWAP["Every pipeline takes the tiers<br/>and drops its change-gating cache,<br/>and takes the profile's radio boxes,<br/>or the default ones if it has none"]
     DEF --> SWAP
     TIE --> SWAP
     SWAP --> LINE(["One line: aircraft E55P (Phenom300.acf): profile 'phenom300'"])
@@ -227,17 +234,32 @@ flowchart TD
 
 ### Why it is shaped like this
 
-**The default is what there was.** `ocr.screens_file` is the default profile,
-and every way of not having a profile -- no folder, an aircraft nobody wrote
-one for, X-Plane not running, an identity that cannot be read -- ends there.
-An install with no profiles behaves exactly as one from before they existed.
+**Two tiers, not one pool.** Put together, an aircraft's page and a default
+one that both fit the strip would tie, and a tie applies neither; or the
+default one would have more match keys and win. In order, the aircraft's page
+is the answer whenever it matches at all, and the default fills in for the
+pages nobody needed to write for it.
 
-**A profile's pages replace the default, not join it.** The request was for
-the default to apply when no profile is found, and the failure being fixed is
-the default's pages applying where they are wrong: kept alongside, the SR22's
-`mfd-main` would still be there to tie with -- or, worse, to win against --
-the Phenom's. `include_default_screens = true` opts back in for a profile that
-only adds a page or two, and then the profile's page wins a name clash.
+**The order is the whole rule.** Nothing is compared by name, so a page called
+`pfd-main` in both files is two pages, and the aircraft's is used because it is
+looked at first. If the aircraft's does *not* match and the default's does,
+the default's is applied: `ScreenLibrary.identify` moves to the next tier
+exactly when nothing in this one matched. A tie is not that. Two of the
+aircraft's pages did match, so the search stops and nothing is applied, rather
+than a more general page being used to settle it.
+
+**So a default page applies to every aircraft.** Wherever an aircraft's own
+pages do not match, which for an aircraft with no profile is everywhere. Only
+what reads the same in all of them belongs in `default.toml`. It ships with the
+PFD and transponder pages and no MFD page: the MFD's keys are where aircraft
+differ, and the stock X-Plane G1000's have not been read off a live display.
+
+**`default.toml` is a profile that matches no aircraft.** Every way of not
+having a profile -- an aircraft nobody wrote one for, X-Plane not running, an
+identity that cannot be read -- leaves it as the only tier. If the file is
+missing there are no default pages, and one line says so. Boxes are not
+looked up this way: a `[radios]` in it is ignored with a warning, and
+config.toml's stays the default for those.
 
 **The .acf file name outranks the ICAO code.** `acf_ICAO` is set by the
 aircraft's author and is shared by every variant of a type -- every SR22 says
@@ -262,18 +284,18 @@ therefore resets the gate as it takes the pages, and `tests/test_aircraft.py`
 shows both halves on a synthetic frame: SYSTEM with the reset, ENGINE without
 it. It costs one full read of each strip per aircraft change.
 
-**Re-read on a change, checked on every read.** The folder and the default
-pages are read again whenever the aircraft changes, and also whenever they
-have changed on disk: each identity read also lists the folder and compares
-the names, sizes and modification times of its `*.toml` files and of the
-default pages file with what was last read -- a listing and a few `stat`
-calls, nothing parsed. So a profile saved, created, renamed or deleted takes
+**Re-read on a change, checked on every read.** The folder is read again
+whenever the aircraft changes, and also whenever it has changed on disk: each
+identity read also lists it and compares the names, sizes and modification
+times of its `*.toml` files, `default.toml` among them, with what was last
+read -- a listing and a few `stat` calls, nothing parsed. So a profile saved, created, renamed or deleted takes
 effect within one identity read (about five seconds) for the aircraft already
 loaded. It used to wait for the next aircraft change, which made "save it"
 do nothing at all for the aircraft being flown. There is no file watcher: the
 read that was happening anyway is the trigger, so nothing new runs and
 nothing happens while X-Plane is not up. A file that does not load is
-reported, once, and skipped; the other profiles still load. Re-applying the
+reported, once, and skipped; the other profiles still load. A `default.toml`
+that stops loading keeps the default pages it had. Re-applying the
 same aircraft's pages resets the change gate like any switch, which costs one
 full read of each strip.
 
@@ -291,8 +313,8 @@ measurement. An
 
 **Radio boxes go with the pages.** A profile's `[radios]` -- where the
 aircraft draws its NAV and COM frequency boxes -- is swapped in by the same
-call that swaps the pages, under the same rule: a matching profile with a
-`[radios]` replaces config.toml's whole (an empty one means "no boxes in this
+call that swaps the pages, but with no second place to look: a matching
+profile with a `[radios]` replaces config.toml's whole (an empty one means "no boxes in this
 aircraft"); a matching profile without one, no match, or a tie, keeps
 config.toml's. Unlike the pages, swapping them drops no cache: the boxes are
 read on every frame outside the gate, so there is nothing stale to drop. A
@@ -305,6 +327,22 @@ sections this version does not read are warned about by name rather than
 dropped silently, so a section written for a newer version -- or misspelt --
 says so. Adding one is a name in `profiles.SECTIONS` and a field on
 `profiles.Profile`.
+
+**An update edits only the pages this app wrote.** The installer keeps the
+user's whole `profiles` folder, so without more a page we shipped and have
+since fixed would win for ever over the fix. Comparing whole files does not
+find it: one box drawn in the window and the file equals nothing that ever
+shipped. So `migrate-config` goes page by page, by the rule the vocabulary
+has. `profiles.shipped` is the profiles as this app last shipped them. A page
+equal to the one there, cell for cell, was never edited, and is updated to
+this version's, or removed if it has moved to `default.toml`. A page or a file
+that is new since then is added; one that is there and not in the user's
+folder is one they deleted or renamed, and stays gone. Anything else comes out
+as it went in, and the previous version is kept as `.bak`.
+
+Nothing is added that could take the place of something of theirs: a page that
+could fit the same strip as one of their pages, or a profile for an aircraft
+they have one for. Either would tie, and a tie uses neither.
 
 ## Managing the pop-out windows
 
@@ -452,11 +490,13 @@ flowchart TD
 
     CELLS --> NEED{"Any cell below<br/>screen_confidence?"}
     NEED -->|"no -- nothing to help"| OUT
-    NEED -->|yes| IDENT{"Do some page's match cells<br/>all read above<br/>screen_match_confidence?"}
+    NEED -->|yes| IDENT{"The aircraft's pages: do one's<br/>match cells all read above<br/>screen_match_confidence?"}
 
-    IDENT -->|"no page matches"| OUT
+    IDENT -->|"no page matches,<br/>or it has no profile"| IDENT2{"default.toml's pages:<br/>the same question"}
     IDENT -->|"two pages tie"| OUT
-    IDENT -->|yes| APPLY["Take only the shaky cells<br/>that page defines"]
+    IDENT -->|yes| APPLY
+    IDENT2 -->|"no page matches,<br/>or two tie"| OUT
+    IDENT2 -->|yes| APPLY["Take only the shaky cells<br/>that page defines"]
 
     APPLY --> AGREE{"Does the cell already<br/>agree with the page?"}
     AGREE -->|yes| CONF["Mark confirmed<br/>value unchanged"]
@@ -548,7 +588,11 @@ neither display, the new ones both. `screen-template` now proposes at most
 `screens.MATCH_CELLS` keys, a vocabulary hit first, then the most confident,
 and never one drawn highlighted (white, yellow or red), because a highlight is
 the aircraft's state rather than the page's -- the transponder's active mode
-key, an annunciation. It cannot tell a key whose *label* changes in place
+key, an annunciation. Nor does a key another page has in the same cell say
+which page this is -- IDENT is on three PFD pages, BACK on nearly every
+sub-page -- so `choose_match_cells(others=)` is given the pages already known
+on that display and prefers the keys none of them has, unless that leaves
+fewer than two. It cannot tell a key whose *label* changes in place
 (the MFD's DCLTR, DCLTR-1, ...), which is why it says to swap such a one out.
 
 ## NAV/COM tuning box
@@ -645,10 +689,9 @@ pixels of any hue -- the measurement to check the defaults against -- and
 writes the crop, its mask and an overlay of every rectangle on the frame.
 `--profile <name>` measures the boxes that profile selects; `--region
 DISPLAY:BOX:X,Y,W,H` (repeatable) measures exactly the rectangles given,
-saved nowhere -- which is how the GUI's NAV/COM tab checks a box before it is
-saved, and how the rectangles can be tried from a prompt without editing a
+saved nowhere -- which is how the window checks a box as it is drawn, and how the rectangles can be tried from a prompt without editing a
 file. The rectangles are drawn there on a captured frame (see
-[GUI.md](GUI.md), *The NAV/COM editor*).
+[GUI.md](GUI.md), *Aircraft*).
 
 ## Reading the debug output
 
@@ -702,7 +745,7 @@ and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
 
 | line | what it means |
 | --- | --- |
-| `stdin closed, shutting down` | `run --stop-on-eof` read end of file on stdin: the GUI pressed Stop, or the GUI itself went away. See *Stopping the daemon* in [GUI.md](GUI.md). |
+| `stdin closed, shutting down` | `run --stop-on-eof` read end of file on stdin: the window stopped the daemon (to restart it, from the tray, or at Quit), or went away itself. See *Stopping the daemon* in [GUI.md](GUI.md). |
 | `caught signal N, shutting down` | Ctrl-C, SIGTERM, or the GUI's fallback CTRL_BREAK_EVENT (SIGBREAK). |
 | `stopped: publisher, OCR and capture closed` | the run's `finally` finished -- after a stop, after `--once`, or after an error. A log that ends without it was cut off: killed, not stopped. |
 
@@ -723,6 +766,7 @@ saved profile changes which pages apply:
 
 ```
 20:26:11 INFO    glasslinkxp.aircraft: 1 aircraft profile(s) in C:\Users\me\AppData\Roaming\GlassLinkXP\profiles
+20:26:11 INFO    glasslinkxp.aircraft: 3 default page(s) from C:\Users\me\AppData\Roaming\GlassLinkXP\profiles\default.toml
 20:27:46 INFO    glasslinkxp.aircraft: aircraft SR22 (Cirrus SR22.acf): no profile matches, using the default pages
 20:52:03 INFO    glasslinkxp.aircraft: aircraft E55P (Phenom300.acf): profile 'phenom300'
 21:30:40 INFO    glasslinkxp.aircraft: aircraft unknown, using the default pages
@@ -731,16 +775,20 @@ saved profile changes which pages apply:
 | line | what it means |
 | --- | --- |
 | `N aircraft profile(s) in <folder>` | what was found at startup; disabled ones are counted separately. |
-| `aircraft <icao> (<acf>): profile '<name>'` | that profile's pages apply now. `<name>` is the file name without `.toml`. |
-| `aircraft <icao> (<acf>): no profile matches, using the default pages` | no enabled profile names this aircraft. |
+| `N default page(s) from <file>` | the pages in `default.toml`, looked in after the aircraft's own. |
+| `no default pages: <file> does not exist, ...` | a WARNING, once: only an aircraft profile's own pages are used. Run the installer again, or copy `default.toml` from the download. |
+| `the default pages do not load: ...` | a WARNING naming the problem. The default pages already in use stay until the file loads. |
+| `aircraft <icao> (<acf>): profile '<name>'` | that profile's pages are looked in first now, then `default.toml`'s. `<name>` is the file name without `.toml`. |
+| `aircraft <icao> (<acf>): no profile matches, using the default pages` | no enabled profile names this aircraft, so only `default.toml`'s pages are looked in. |
 | `aircraft <icao> (<acf>): profiles '<a>', '<b>' match equally well, ...` | a WARNING: two profiles match at the same rank, so neither is used. Make one more specific. |
 | `aircraft unknown, using the default pages` | X-Plane has gone, or reported no aircraft yet. |
 | `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once -- only once X-Plane's own `acf_ICAO` is there, since at the main menu and while a flight loads the sim serves no datarefs at all and nothing is concluded. |
 | `skipping a profile that does not load: ...` | a WARNING naming the file and the problem; the other profiles still load. |
-| `aircraft profiles changed on disk; selecting again` | a profile, or the default pages file, was saved, created or deleted; the profile line that follows says what applies now. |
+| `aircraft profiles changed on disk; selecting again` | a profile, or `default.toml`, was saved, created or deleted; the profile line that follows says what applies now. |
 
 `glasslinkxp profiles --icao <code> --acf <name>` prints the same line for an
-aircraft of your choosing, and `--live` for the one X-Plane has loaded. The
+aircraft of your choosing, and `--live` for the one X-Plane has loaded, with
+the pages it would be read with in the order they are looked in. The
 format strings are constants in `aircraft.py`, and
 `gui/logparse.parse_profile_line` reads them back.
 
@@ -773,11 +821,9 @@ with both halves' cyan fractions and the reason:
 | `radio boxes from <source>: com on pfd, ...` | which boxes are watched: at startup, and when an aircraft change swaps them |
 
 The format strings are constants in `radios.py`, and
-`gui/logparse.parse_radio_line` / `parse_radio_detail` read them back;
-`parse_radio_dump` reads what `dump-radios` prints. The `radio <box>` lines
-are what the Run tab's *NAV/COM* row and the tray tooltip show
-(`gui/status.py`); `dump-radios`' blocks are what the NAV/COM tab's verdict
-is.
+`gui/logparse.parse_radio_line` reads the first two kinds back for the Monitor
+page's *Tuning* and the tray tooltip (`gui/status.py`); `parse_radio_dump`
+reads what `dump-radios` prints, which is the verdict on a box being drawn.
 
 ### One line per cell
 
@@ -785,7 +831,7 @@ is.
 matches the value that gets published:
 
 ```
-pfd screen lookup: matched 'xpdr-code' on cells [9, 10, 11]; replaced [1]; confirmed [5, 6, 8]
+pfd screen lookup: matched 'xpdr-code' (default profile) on cells [9, 10, 11]; replaced [1]; confirmed [5, 6, 8]
 pfd cell 1  bg=black  ink=0.0498 x=0.53-0.63 raw=''   ocr=''   conf=  0.0 match=0.00 -> '0' FROM PAGE 'xpdr-code'
 pfd cell 5  bg=black  ink=0.0405 x=0.51-0.60 raw='4'  ocr='4'  conf= 43.0 match=1.00 -> CONFIRMED BY PAGE 'xpdr-code'
 pfd cell 7  bg=white  ink=0.0447 x=0.50-0.60 raw='6'  ocr='6'  conf= 96.0 match=1.00
@@ -802,6 +848,7 @@ pfd cell 3  CACHED  bg=white  was bg=black -- colour changed, label unchanged, n
 
 | what you see | what it means |
 | --- | --- |
+| `screen lookup: matched '<page>' (<where>)` | which page fitted, and where it was found: `profile '<name>'` or `default profile`. |
 | `bg=` | the cell's background class; absent when `color.enabled` is false |
 | `CACHED` | the change gate skipped OCR, but the colour moved anyway |
 | `raw` then `ocr` | what Tesseract returned, then the label it snapped to |

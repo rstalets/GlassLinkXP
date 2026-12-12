@@ -25,10 +25,10 @@ MUST_SHIP = (
     ".python-version",
     "glasslinkxp/main.py",                # the app
     "glasslinkxp/labels.txt",             # the vocabulary it ships with
-    "glasslinkxp/screens.toml",
     "glasslinkxp.cmd",                    # the launchers
     "glasslinkxp-gui.cmd",
     "config.example.toml",                # what a new config is seeded from
+    "profiles/default.toml",              # the pages every aircraft falls back to
     "profiles/example.toml",              # the aircraft profile to copy
     "profiles/sr22.toml",                 # the SR22's recorded pages
     "xppython3/PI_GlassLinkXP.py",        # the X-Plane side
@@ -110,6 +110,14 @@ def test_the_installer_passes_the_plugin_script_only_switches_it_declares():
         assert switch in declared, f"install.ps1 passes -{switch}, which the plugin script does not accept"
 
 
+def test_a_single_x_plane_is_not_taken_for_its_first_letter():
+    """PowerShell returns a one-item list as the item itself, and [0] of a
+    path is "D": the plugin went into a folder called that, and it said it had
+    worked."""
+    calls = re.findall(r"=\s*(.*Find-XPlane.*)", _plugin_script())
+    assert calls == ["@(Find-XPlane)"]
+
+
 def test_xppython3_is_checked_for_before_our_plugin_is_copied_in():
     """Order, because a PI_ file with no XPPython3 to load it does nothing.
 
@@ -169,6 +177,23 @@ def test_the_installer_keeps_the_users_aircraft_profiles():
     assert put_back and "-Recurse" in put_back.group(1)
 
 
+def test_the_installer_puts_the_profiles_where_the_migration_looks():
+    """migrate-config decides what goes into the kept folder, so it needs three
+    things the installer alone can give it: this version's profiles on their
+    own, the kept folder without them mixed in, and the record of the last
+    version's -- which has to outlive the old install being deleted."""
+    from glasslinkxp.configmigrate import NEW_PROFILES_DIR, SHIPPED_PROFILES_DIR
+
+    text = (SHIPPED / "install.ps1").read_text(encoding="utf-8")
+    copied = text.index("Copy-Item (Join-Path $SourceRoot 'profiles') "
+                        f"(Join-Path $Target '{NEW_PROFILES_DIR}') -Recurse")
+    cleared = text.index("Remove-Item -Recurse -Force (Join-Path $Target 'profiles')")
+    restored = text.index("Copy-Item (Join-Path $kept '*') $Target -Recurse -Force\n")
+    assert copied < cleared < restored < text.index("-m glasslinkxp.main migrate-config")
+    keep = re.search(r"\$Keep = ((?:'[^']+',?\s*)+)", text).group(1)
+    assert f"'{SHIPPED_PROFILES_DIR}'" in keep and f"'{NEW_PROFILES_DIR}'" not in keep
+
+
 def test_the_example_profile_loads_and_can_never_apply():
     """It ships into the folder the daemon reads, so it must be inert there."""
     from glasslinkxp.profiles import AircraftIdentity, load_profile, select
@@ -187,8 +212,8 @@ def test_the_example_profile_loads_and_can_never_apply():
 
 def test_the_shipped_sr22_profile_loads_applies_and_carries_its_measured_boxes():
     """A shipped aircraft profile is live in every install, so it must load,
-    select the aircraft it was recorded on, and keep the transponder keypad the
-    default pages give every other aircraft.
+    and select the aircraft it was recorded on. The PFD pages are default.toml's,
+    and repeating one here would hide a later fix to it from this aircraft.
 
     Its [radios] are a measurement, not a guess: drawn on live captures of
     1280x960 pop-outs, which is the size window management sets by default.
@@ -196,8 +221,7 @@ def test_the_shipped_sr22_profile_loads_applies_and_carries_its_measured_boxes()
     the shipped window size must still be the size they were measured at --
     change that default and these rectangles fall off the standby column."""
     from glasslinkxp.config import DEFAULT_WINDOW_SIZE
-    from glasslinkxp.profiles import AircraftIdentity, load_profile, select
-    from glasslinkxp.screens import load_screens
+    from glasslinkxp.profiles import AircraftIdentity, load_default, load_profile, select
 
     sr22 = load_profile(SHIPPED / "profiles" / "sr22.toml")
     assert sr22.enabled
@@ -208,12 +232,21 @@ def test_the_shipped_sr22_profile_loads_applies_and_carries_its_measured_boxes()
     # The pixel rectangles they were measured as, at 1280x960.
     assert (round(com.x * 1280), round(com.y * 960)) == (998, 75)
     assert (round(nav.x * 1280), round(nav.y * 960)) == (217, 83)
-    names = {screen.name for screen in sr22.screens}
-    for default in load_screens(SHIPPED / "glasslinkxp" / "screens.toml"):
-        assert default.name in names, f"the SR22 profile drops default page {default.name!r}"
+    assert {screen.name for screen in sr22.screens} == {"mfd-main", "mfd-engine"}
+    default = load_default(SHIPPED / "profiles")
+    assert {"pfd-main", "xpdr", "xpdr-code"} <= {screen.name for screen in default.screens}
     chosen = select([sr22], AircraftIdentity(icao="SR22", acf="SR22.acf")).profile
     assert chosen is sr22
     assert select([sr22], AircraftIdentity(icao="E55P", acf="phenom300.acf")).profile is None
+
+
+def test_the_default_profile_ships_no_mfd_page_yet():
+    """A default page applies to every aircraft, and the MFD's keys differ:
+    ENGINE in the SR22 is SYSTEM in the Phenom 300. One goes in once it has
+    been read off the stock G1000 -- and this test with it."""
+    from glasslinkxp.profiles import load_default
+
+    assert {s.display for s in load_default(SHIPPED / "profiles").screens} == {"pfd"}
 
 
 def test_every_shipped_page_is_found_by_a_few_keys_and_labels_the_rest():
@@ -224,16 +257,15 @@ def test_every_shipped_page_is_found_by_a_few_keys_and_labels_the_rest():
     profile shipped that way once: matched on all eight PFD keys, it stopped
     being found whenever XPDR -- 86% live, against a floor of 85 -- dipped.
     And a page whose `labels` stop at its `match` cells corrects nothing."""
-    from glasslinkxp.profiles import load_profile
-    from glasslinkxp.screens import MATCH_CELLS, load_screens
+    from glasslinkxp.profiles import load_profiles
+    from glasslinkxp.screens import MATCH_CELLS
 
-    pages = [(SHIPPED / "glasslinkxp" / "screens.toml", s)
-             for s in load_screens(SHIPPED / "glasslinkxp" / "screens.toml")]
-    for name in MUST_SHIP:
-        if name.startswith("profiles/"):
-            path = SHIPPED / name
-            pages += [(path, s) for s in load_profile(path).screens]
+    shipped = load_profiles(SHIPPED / "profiles")
+    assert not shipped.default.error and not shipped.errors
+    pages = [(shipped.default.path, s) for s in shipped.default.screens]
     assert pages
+    pages += [(p.path, s) for p in shipped.profiles for s in p.screens
+              if f"profiles/{p.path.name}" in MUST_SHIP]
     for path, screen in pages:
         where = f"{path.name}: page {screen.name!r}"
         assert 2 <= len(screen.match) <= MATCH_CELLS, f"{where} matches on {sorted(screen.match)}"

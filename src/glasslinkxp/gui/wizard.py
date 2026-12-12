@@ -1,30 +1,16 @@
-"""The Setup page's checks: is each part of the chain working, right now?
+"""Is each part of the chain working, right now? What the Monitor page says is
+wrong, and which page puts it right.
 
-No Tk in here. The page that draws this is ``tabs.SetupTab``; everything it
-decides -- which step is done, which is waiting, which needs the user -- is
-decided here, from facts the window already has, and tested without a display
-(``tests/test_gui_wizard.py``).
-
-Setup used to be a bar of seven steps the user walked through by pressing
-Next, with a check behind some of them asking "does this look finished?" of
-the *configuration*. Two things made that the wrong shape once the defaults
-were measured (the strip position, the pop-out titles) rather than guessed:
-
-* Nothing needs doing for most people, so a walkthrough is all Next.
-* What matters is whether it *works*, and the window can see that: the daemon
-  runs whenever the window is open, and says in its log whether X-Plane is
-  there, which windows it is capturing and what it read off them.
-
-So each step here is a live reading of the running daemon, and the only step
-that asks anything of the user is the last one -- wiring the Stream Deck,
-which nothing here can see.
+No Tk in here: the rules are tested against plain facts
+(``tests/test_gui_wizard.py``), gathered by ``tabs.MonitorPage`` from what the
+running daemon has logged.
 
 Reading the strip is judged against the label vocabulary, and on purpose not
 against a threshold: a strip in the wrong place reads *nothing* (the bezel has
-no glyphs) or reads garbage, and both are visible without choosing a number.
-A blank cell is a correct reading of a blank softkey, so blanks are neither
-good nor bad -- but a frame where every cell of every display is blank is the
-signature of a misplaced strip, and that is what the problem state means.
+no glyphs) or reads garbage, and both are visible without choosing a number. A
+blank cell is a correct reading of a blank softkey, so the problem is every
+cell blank, or most labels not being labels. One or two unknown labels are
+not: an aircraft with a key the vocabulary lacks is read correctly.
 """
 
 from __future__ import annotations
@@ -41,24 +27,16 @@ PROBLEM = "problem"
 #: The daemon is not running, so there is nothing to read.
 IDLE = "idle"
 
-#: The steps, in order. Keys are what tests and the page refer to them by.
+#: The links in the chain, in order.
 XPLANE = "xplane"
 WINDOWS = "windows"
 STRIP = "strip"
-STREAM_DECK = "streamdeck"
 
-TITLES = {
-    XPLANE: "X-Plane",
-    WINDOWS: "Pop-out windows",
-    STRIP: "Softkey strip",
-    STREAM_DECK: "Stream Deck buttons",
-}
-
-#: Which page fixes each step, by tab class name -- resolved through
-#: ``tabs.tab_index`` so a renamed tab fails a test, not a user.
-FIX_TAB = {
-    WINDOWS: "WindowsTab",
-    STRIP: "CalibrateTab",
+#: What puts each one right: the key of a page (``tabs.PAGES``), and the words
+#: of the link to it.
+FIX = {
+    WINDOWS: ("settings", "Choose its window"),
+    STRIP: ("strip", "Move the strip"),
 }
 
 
@@ -68,17 +46,12 @@ class Check:
     state: str
     detail: str
 
-    @property
-    def title(self) -> str:
-        return TITLES[self.key]
-
 
 @dataclass(frozen=True)
 class Facts:
     """What the window knows, gathered for :func:`checks`.
 
-    Built from ``status.DaemonStatus`` by the page; a plain record here so the
-    rules are tested against the cases rather than against a fake daemon.
+    Built from ``status.DaemonStatus`` by the page.
     """
 
     running: bool = False
@@ -110,7 +83,7 @@ def reading(rows: Mapping[str, Iterable[str]], vocabulary: frozenset[str]) -> Re
     """Count the labels in ``rows`` and those not in ``vocabulary``.
 
     With no vocabulary every label counts as known: an unreadable labels.txt
-    is reported where it is edited, and must not turn this step red.
+    says nothing about where the strip is.
     """
     cells = labels = 0
     unknown: list[str] = []
@@ -132,8 +105,13 @@ def checks(facts: Facts) -> tuple[Check, ...]:
         _xplane(facts),
         _windows(facts),
         _strip(facts),
-        Check(STREAM_DECK, DONE if facts.rows else IDLE, "PilotsDeck addresses"),
     )
+
+
+def problem(facts: Facts) -> Check | None:
+    """The first thing wrong, or None. First, because a window that is not
+    there also explains a strip that reads nothing."""
+    return next((check for check in checks(facts) if check.state == PROBLEM), None)
 
 
 def _xplane(facts: Facts) -> Check:
@@ -162,8 +140,8 @@ def _windows(facts: Facts) -> Check:
     lost = [key for key in missing if facts.windows.get(key) in
             (logparse.WINDOW_LOST, logparse.WINDOW_MISSING)]
     if lost:
-        return Check(WINDOWS, PROBLEM,
-                     "Not found: " + ", ".join(facts.titles.get(k) or k for k in lost))
+        return Check(WINDOWS, PROBLEM, "Looking for a window called "
+                     + " and ".join(facts.titles.get(k) or k for k in lost))
     return Check(WINDOWS, WAITING, "Opening " + ", ".join(facts.titles.get(k) or k
                                                          for k in missing))
 
@@ -175,10 +153,9 @@ def _strip(facts: Facts) -> Check:
         return Check(STRIP, WAITING, "Waiting for a frame")
     read = reading(facts.rows, facts.vocabulary)
     if read.labels == 0:
-        return Check(STRIP, PROBLEM, f"No labels in {read.cells} cells")
-    if read.unknown:
+        return Check(STRIP, PROBLEM, "No softkey labels can be read")
+    if 2 * len(read.unknown) > read.labels:
         shown = ", ".join(read.unknown[:3]) + ("…" if len(read.unknown) > 3 else "")
-        return Check(STRIP, PROBLEM, f"{len(read.unknown)} of {read.labels} not recognised: "
-                                     f"{shown}")
+        return Check(STRIP, PROBLEM, f"Most labels are not recognised: {shown}")
     noun = "label" if read.labels == 1 else "labels"
     return Check(STRIP, DONE, f"{read.labels} {noun} read")

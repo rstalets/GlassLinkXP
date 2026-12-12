@@ -207,12 +207,6 @@ def nudge_edge(
     }))
 
 
-def nudge_padding(geometry: StripGeometry, axis: str, steps: float, step: float = 0.01) -> StripGeometry:
-    """Move a padding fraction. ``axis`` is "x" or "y"."""
-    field = {"x": "cell_pad_x", "y": "cell_pad_y"}[axis]
-    return clamp(replace(geometry, **{field: getattr(geometry, field) + steps * step}))
-
-
 def move(geometry: StripGeometry, dx_pixels: float, dy_pixels: float,
          frame_w: int, frame_h: int) -> StripGeometry:
     """Slide the whole strip without resizing it."""

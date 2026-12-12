@@ -572,6 +572,24 @@ def test_profiles_lists_what_it_found(profile_folder, capsys):
     assert str(folder.resolve()) in out
     assert "phenom300: Embraer Phenom 300" in out
     assert "icao E55P" in out and "acf Phenom" in out and "1 page(s)" in out
+    assert "no default pages" in out, "this folder has no default.toml, which is not an error"
+
+
+def test_profiles_lists_the_default_profile_and_the_search_order(profile_folder, capsys):
+    config, folder = profile_folder
+    (folder / "default.toml").write_text(
+        '[[screen]]\nname = "xpdr"\ndisplay = "pfd"\nmatch = { 9 = "IDENT" }\n',
+        encoding="utf-8")
+    assert main(["-c", str(config), "profiles", "--icao", "E55P"]) == 0
+    out = capsys.readouterr().out
+    assert "default.toml (the default profile, every aircraft): 1 page(s)" in out
+    assert "searched in order: the loaded aircraft's profile, then default.toml" in out
+    own, shared = out.index("profile 'phenom300': mfd-main"), out.index("default profile: xpdr")
+    assert own < shared
+
+    (folder / "default.toml").write_text("[[screen]\n", encoding="utf-8")
+    assert main(["-c", str(config), "profiles"]) == 1, "broken, unlike missing, is a failure"
+    assert "the default pages do not load" in capsys.readouterr().out
 
 
 def test_profiles_says_what_an_aircraft_would_select_in_runs_own_words(profile_folder, capsys):
@@ -583,7 +601,7 @@ def test_profiles_says_what_an_aircraft_would_select_in_runs_own_words(profile_f
     line = next(l for l in out.splitlines() if l.startswith("aircraft "))
     assert parse_profile_line(line).outcome == PROFILE_SELECTED
     assert parse_profile_line(line).profile == "phenom300"
-    assert "pages: mfd-main" in out
+    assert "profile 'phenom300': mfd-main" in out
 
     assert main(["-c", str(config), "profiles", "--acf", "Cirrus_SR22.acf"]) == 0
     line = next(l for l in capsys.readouterr().out.splitlines() if l.startswith("aircraft "))
@@ -805,7 +823,7 @@ def test_dump_radios_can_measure_a_profiles_boxes(frames, tmp_path, capsys):
 
 def test_dump_radios_measures_a_rectangle_it_is_given_instead_of_a_saved_one(
         frames, tmp_path, capsys):
-    """How the NAV/COM tab checks a box it has drawn and not saved: the GUI
+    """How the window's NAV/COM editor checks a box it has drawn: the GUI
     writes each rectangle with config.region_argument, and this reads it back
     through the real parser and command."""
     from glasslinkxp.config import RadioRegion, region_argument
@@ -815,8 +833,8 @@ def test_dump_radios_measures_a_rectangle_it_is_given_instead_of_a_saved_one(
     argv = commands.build_argv(
         commands.DUMP_RADIOS,
         {"image": str(frames / "radios.png"), "out": str(tmp_path / "r"),
-         "region": [region_argument(r) for r in drawn], "profile": "ignored"},
-    )
+         "region": [region_argument(r) for r in drawn]},
+    ) + ["--profile", "ignored"]
     # No config file at all: nothing is saved anywhere, and it still measures.
     assert main(argv) == 0
     printed = capsys.readouterr().out

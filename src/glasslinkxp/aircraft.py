@@ -12,14 +12,15 @@ Two parts, kept apart so each is tested without the other:
 
 :class:`ProfileTracker`
     Polls the reader every :data:`IDENTITY_INTERVAL` while X-Plane is up, and
-    on a change -- of the aircraft, or of the files in the profile folder or
-    the default pages file -- re-reads the profile folder, picks a profile
-    (``profiles.select``), and hands the pages it selects to every display
-    pipeline -- which drops its change-gating cache as it takes them, because
-    the cache holds results *after* page lookup and the old aircraft's
-    corrections must not be served to the new one. The radio boxes the
-    profile selects (``profiles.radios_for``) go to every pipeline at the
-    same moment, so pages and boxes always belong to the same aircraft.
+    on a change -- of the aircraft, or of the files in the profile folder --
+    re-reads that folder, picks a profile (``profiles.select``), and hands
+    every display pipeline the pages to search: that profile's, then the
+    default ones (``profiles.library_for``). Each pipeline drops its
+    change-gating cache as it takes them, because the cache holds results
+    *after* page lookup and the old aircraft's corrections must not be served
+    to the new one. The radio boxes the profile selects
+    (``profiles.radios_for``) go to every pipeline at the same moment, so
+    pages and boxes always belong to the same aircraft.
 
 Both run on the capture loop, so both are built to be cheap and to give up
 fast: a short timeout, nothing at all while the monitor says X-Plane is not
@@ -54,16 +55,17 @@ from typing import Callable, Iterable
 from .config import PublishConfig, RadioRegion
 from .profiles import (
     AircraftIdentity,
+    DefaultProfile,
     ProfileSet,
     Selection,
+    default_problem,
+    library_for,
     load_profiles,
     radios_for,
-    screens_for,
     select,
 )
 from .radios import describe_regions
 from .publish import negotiate_api_version
-from .screens import Screen, ScreenError, ScreenLibrary, load_screens
 
 LOG = logging.getLogger(__name__)
 
@@ -275,7 +277,7 @@ class IdentityReader:
 
 
 class ProfileTracker:
-    """Keep every pipeline on the pages the loaded aircraft's profile selects.
+    """Keep every pipeline searching the loaded aircraft's pages first.
 
     ``pipelines`` are anything with ``use_screens(ScreenLibrary)`` and
     ``use_radios(regions)`` -- ``DisplayPipeline`` in the daemon. ``reader``
@@ -286,15 +288,14 @@ class ProfileTracker:
     ``default_radios`` is config.toml's ``[radios]``, and ``displays`` the
     configured display keys a profile's ``[radios]`` is checked against.
 
-    The pipelines start out on the default pages (they load ``screens_file``
-    themselves) and the default radio boxes (from the config), so nothing is
-    swapped until an identity has been read.
+    :meth:`start` puts the pipelines on the default pages; they have the
+    default radio boxes from the config already. Nothing is swapped after that
+    until an identity has been read.
     """
 
     def __init__(
         self,
         pipelines: Iterable,
-        screens_file: str | Path | None,
         profiles_dir: str | Path,
         reader=None,
         clock: Callable[[], float] = time.monotonic,
@@ -308,7 +309,6 @@ class ProfileTracker:
         #: What the pipelines are watching now, so a change of aircraft that
         #: leaves the boxes where they were does not say so.
         self._radios: tuple[RadioRegion, ...] = self._default_radios
-        self._screens_file = screens_file
         self._profiles_dir = Path(profiles_dir)
         self._reader = reader
         self._clock = clock
@@ -318,10 +318,11 @@ class ProfileTracker:
         #: The identity the pipelines' pages were chosen for; None for none.
         self._identity: AircraftIdentity | None = None
         self._selection: Selection | None = None
-        self._default: list[Screen] | None = None
+        #: The default pages last read, kept while a newer file does not load.
+        self._default: DefaultProfile | None = None
         self._reported: frozenset[tuple[str, str]] = frozenset()
-        #: What the profile folder and the default pages looked like when
-        #: they were last read (see :meth:`_files`).
+        #: What the profile folder looked like when it was last read (see
+        #: :meth:`_files`).
         self._files_seen: tuple | None = None
 
     @property
@@ -330,7 +331,7 @@ class ProfileTracker:
         return self._selection
 
     def start(self) -> ProfileSet:
-        """Read the profile folder once and say what is in it."""
+        """Read the profile folder, say what is in it, and apply the default pages."""
         found = load_profiles(self._profiles_dir, self._displays)
         enabled = [p for p in found.profiles if p.enabled]
         LOG.info(
@@ -338,7 +339,11 @@ class ProfileTracker:
             f" ({len(found.profiles) - len(enabled)} disabled)"
             if len(enabled) < len(found.profiles) else "",
         )
+        LOG.info("%d default page(s) from %s", len(found.default.screens), found.default.path)
         self._report(found)
+        library = library_for(Selection(None), self._defaults(found))
+        for pipeline in self._pipelines:
+            pipeline.use_screens(library)
         return found
 
     def _report(self, found: ProfileSet) -> None:
@@ -346,17 +351,32 @@ class ProfileTracker:
         errors = frozenset((str(path), reason) for path, reason in found.errors)
         for _path, reason in sorted(errors - self._reported):
             LOG.warning("skipping a profile that does not load: %s", reason)
-        self._reported = errors
+        problem = default_problem(found.default)
+        default = frozenset({(str(found.default.path), problem)} if problem else ())
+        for _path, reason in default - self._reported:
+            LOG.warning("%s", reason)
+        self._reported = errors | default
+
+    def _defaults(self, found: ProfileSet) -> DefaultProfile:
+        """The default pages to use: the last good ones if the file is broken.
+
+        A save that does not parse is usually half of an edit, and dropping the
+        pages already in use would blank cells until it is finished. A file
+        that has gone is a different answer -- there are no default pages.
+        """
+        if not found.default.error or self._default is None:
+            self._default = found.default
+        return self._default
 
     def _files(self) -> tuple:
         """A cheap fingerprint of everything :meth:`apply` reads from disk.
 
         The name, modification time and size of every ``*.toml`` in the
-        profile folder, and the same for the default pages file: one directory
-        listing and a few ``stat`` calls, nothing parsed. Taken on every
-        identity read, so a profile saved -- created, edited, renamed or
-        deleted -- is picked up within one :data:`IDENTITY_INTERVAL` for the
-        aircraft already loaded, rather than at the next aircraft change.
+        profile folder, the default pages among them: one directory listing
+        and a few ``stat`` calls, nothing parsed. Taken on every identity
+        read, so a profile saved -- created, edited, renamed or deleted -- is
+        picked up within one :data:`IDENTITY_INTERVAL` for the aircraft already
+        loaded, rather than at the next aircraft change.
         """
         entries: list[tuple[str, int, int]] = []
         try:
@@ -368,14 +388,7 @@ class ProfileTracker:
                 entries.append((path.name, stat.st_mtime_ns, stat.st_size))
         except OSError:
             pass  # no folder, or not readable: load_profiles says so itself
-        screens: tuple[int, int] | None = None
-        if self._screens_file:
-            try:
-                stat = Path(self._screens_file).stat()
-                screens = (stat.st_mtime_ns, stat.st_size)
-            except OSError:
-                pass
-        return tuple(sorted(entries)), screens
+        return tuple(sorted(entries))
 
     def wake(self) -> None:
         """Read the identity at the next poll, and forget any backoff.
@@ -394,8 +407,7 @@ class ProfileTracker:
         """Read the identity if it is due, and switch pages if it changed.
 
         Also switches -- to the same aircraft's possibly different pages --
-        when the profile folder or the default pages file changed on disk
-        since they were last read.
+        when the profile folder changed on disk since it was last read.
         """
         if self._reader is None or not xplane_up:
             return
@@ -435,30 +447,18 @@ class ProfileTracker:
     def apply(self, identity: AircraftIdentity | None) -> Selection:
         """Select a profile for ``identity`` and put every pipeline on its pages.
 
-        The folder and the default pages are re-read every time, which is a
-        handful of small files. :meth:`poll` calls this when the aircraft
-        changes and when those files change, so a saved profile takes effect
-        within one identity read, without reloading the aircraft or
-        restarting anything.
+        The folder is re-read every time, which is a handful of small files.
+        :meth:`poll` calls this when the aircraft changes and when those files
+        change, so a saved profile takes effect within one identity read,
+        without reloading the aircraft or restarting anything.
         """
         # Before reading, so a save that lands while this runs is a change
         # the next poll still sees.
         self._files_seen = self._files()
         found = load_profiles(self._profiles_dir, self._displays)
         self._report(found)
-        try:
-            self._default = load_screens(self._screens_file)
-        except ScreenError as exc:
-            LOG.warning("keeping the default pages already loaded: %s", exc)
-            if self._default is None:
-                self._default = []
         selection = select(found.profiles, identity)
-        pages = screens_for(selection, self._default)
-        source = (
-            str(selection.profile.path) if selection.profile is not None
-            else str(self._screens_file or "")
-        )
-        library = ScreenLibrary(pages, source=source)
+        library = library_for(selection, self._defaults(found))
         radios = radios_for(selection, self._default_radios)
         for pipeline in self._pipelines:
             pipeline.use_screens(library)

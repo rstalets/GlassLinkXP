@@ -7,8 +7,8 @@ X-Plane 12 screen and republishing them as datarefs.
 
 It copies GlassLinkXP into `%appdata%\GlassLinkXP`, sets up its Python
 environment, adds a desktop shortcut, and offers to install the small X-Plane
-plugin it publishes into. Open it from that shortcut afterwards: with nothing
-configured yet, the window walks you through setup a step at a time.
+plugin it publishes into. Open it from that shortcut afterwards: it waits for
+X-Plane and starts by itself, and says so if something needs your attention.
 
 Requires Windows and X-Plane 12.1.1 or newer.
 

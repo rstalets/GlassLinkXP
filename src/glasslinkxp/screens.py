@@ -1,7 +1,7 @@
 """Identify which softkey page is showing, and fill in what OCR could not read.
 
 The high-confidence labels on a strip are enough to say *which page* you are
-looking at: IDENT, BKSP and BACK in cells 9-11 means the transponder keypad,
+looking at: BKSP and BACK in cells 10 and 11 mean the transponder keypad,
 and nothing else. The keypad's layout is fixed and known, so once the page is
 identified the low-confidence cells do not need to be recognised at all --
 they can be looked up.
@@ -11,26 +11,26 @@ glyph say?" of a 10-pixel digit, it asks "which page is this?" of the labels
 that read cleanly, and takes the rest from the page definition. The hard cells
 are exactly the ones a page lookup answers for free.
 
-Rules live in a TOML file so the library grows without touching the code:
+Pages live in TOML files so the library grows without touching the code:
 
     [[screen]]
     name = "xpdr-code"
     display = "pfd"
-    match  = { 9 = "IDENT", 10 = "BKSP", 11 = "BACK" }
+    match  = { 10 = "BKSP", 11 = "BACK" }
     labels = { 1 = "0", 2 = "1", 3 = "2" }
 
-That file is the *default* set of pages. Most pages are only right for one
-aircraft, and an aircraft profile (``profiles.py``) carries its own
-``[[screen]]`` blocks, read by :func:`parse_screens` like these, which replace
-the default ones while that aircraft is loaded.
+Those files are the profiles (``profiles.py``): one per aircraft, and
+``default.toml`` with the pages that are the same in every aircraft. A
+:class:`ScreenLibrary` holds them as ordered **tiers** -- the loaded
+aircraft's pages, then the default ones -- and looks in the second only when
+nothing in the first matched.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 LOG = logging.getLogger(__name__)
 
@@ -72,10 +72,9 @@ def _cells(raw, where: str) -> dict[int, str]:
 def parse_screens(raw: Mapping[str, Any], where: str) -> list[Screen]:
     """The ``[[screen]]`` blocks of an already-parsed TOML document.
 
-    The one reader of the page format. ``screens.toml`` is read through it,
-    and so is every aircraft profile (``profiles.py``), so a page written for
-    one is a page written for the other -- copying a block between them is
-    the whole of moving a page into a profile.
+    The one reader of the page format: ``default.toml`` and every aircraft
+    profile (``profiles.py``) go through it, so moving a page between them is
+    moving its block.
     """
     entries = raw.get("screen", [])
     if not isinstance(entries, list):
@@ -120,9 +119,13 @@ _STATEFUL_BACKGROUNDS = frozenset({1, 2, 3})
 #: Of those, the ones that are not part of the page at all: cell 12 reads
 #: CAUTION or WARNING only while one is active.
 _ANNUNCIATION_BACKGROUNDS = frozenset({2, 3})
+#: The key that steps through DCLTR, DCLTR-1, DCLTR-2 and DCLTR-3 in place.
+_STEPPING_LABEL = "DCLTR"
 
 
-def choose_match_cells(cells, floor: float, count: int = MATCH_CELLS) -> dict[int, str]:
+def choose_match_cells(
+    cells, floor: float, count: int = MATCH_CELLS, others: Iterable[Screen] = ()
+) -> dict[int, str]:
     """The few cells of one reading best fit to identify its page.
 
     ``cells`` are a display's ``CellResult`` s. Only cells read at or above
@@ -130,14 +133,24 @@ def choose_match_cells(cells, floor: float, count: int = MATCH_CELLS) -> dict[in
     vocabulary knows exactly ranks first (a near-miss reading of it still
     snaps to it), then the higher confidence, then the lower cell number.
     Returns ``{cell: label}`` with at most ``count`` entries.
+
+    ``others`` are the pages already known on this display. A key one of them
+    also has in the same cell -- BACK is on nearly every sub-page -- says
+    little about which page this is, so it is used only when there are not two
+    without it. The same goes for DCLTR, whose label changes as it is pressed.
     """
+    shared = {(cell, label) for screen in others for cell, label in screen.labels.items()}
     candidates = [
         c for c in cells
         if c.text and not c.blank and c.confidence >= floor
         and c.background not in _STATEFUL_BACKGROUNDS
     ]
     candidates.sort(key=lambda c: (-(c.match_score >= 1.0), -c.confidence, c.index))
-    return {c.index + 1: c.text for c in sorted(candidates[:count], key=lambda c: c.index)}
+    own = [c for c in candidates if (c.index + 1, c.text) not in shared
+           and not c.text.startswith(_STEPPING_LABEL)]
+    if len(own) < 2:
+        own += [c for c in candidates if c not in own]
+    return {c.index + 1: c.text for c in sorted(own[:count], key=lambda c: c.index)}
 
 
 def page_labels(cells) -> dict[int, str]:
@@ -153,38 +166,51 @@ def page_labels(cells) -> dict[int, str]:
     }
 
 
-def load_screens(path: str | Path | None) -> list[Screen]:
-    if not path:
-        return []
-    file = Path(path)
-    if not file.is_file():
-        LOG.debug("no screen definitions at %s", file)
-        return []
-    import tomllib
+@dataclass(frozen=True)
+class Tier:
+    """One set of pages in the search order, and what to call it in the log."""
 
-    try:
-        raw = tomllib.loads(file.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
-        raise ScreenError(f"could not read {file}: {exc}") from exc
-
-    screens = parse_screens(raw, str(file))
-    LOG.info("loaded %d screen definition(s) from %s", len(screens), file)
-    return screens
+    name: str
+    screens: tuple[Screen, ...] = ()
 
 
 class ScreenLibrary:
-    """The known pages, and the lookup that applies them to a strip."""
+    """The known pages, and the lookup that applies them to a strip.
 
-    def __init__(self, screens: list[Screen] | None = None, source: str = "") -> None:
-        self.screens = screens or []
-        #: Where these pages came from, for the debug line that reports none
-        #: matched: the default file, or an aircraft profile. Empty when the
-        #: caller did not say.
+    The pages are in tiers, searched in order. ``ScreenLibrary(pages)`` is the
+    simple case, one unnamed tier; :meth:`from_tiers` is the daemon's, where
+    the loaded aircraft's pages come before the default ones
+    (``profiles.library_for``).
+    """
+
+    def __init__(self, screens: Iterable[Screen] | None = None, source: str = "") -> None:
+        self.tiers: tuple[Tier, ...] = (Tier("", tuple(screens or ())),)
+        #: Where these pages came from, for the debug line that reports there
+        #: are none. Empty when the caller did not say.
         self.source = source
 
     @classmethod
-    def load(cls, path: str | Path | None) -> "ScreenLibrary":
-        return cls(load_screens(path), source=str(path or ""))
+    def from_tiers(cls, tiers: Sequence[Tier], source: str = "") -> "ScreenLibrary":
+        """A library searched tier by tier, the first one first."""
+        library = cls(source=source)
+        library.tiers = tuple(tiers)
+        return library
+
+    @property
+    def screens(self) -> list[Screen]:
+        """Every page, in search order."""
+        return [screen for tier in self.tiers for screen in tier.screens]
+
+    def tier_of(self, screen: Screen) -> str:
+        """The name of the tier ``screen`` is in; "" when it has none.
+
+        By identity, not equality: the same page written in two tiers is two
+        pages, and which one was used is the question.
+        """
+        for tier in self.tiers:
+            if any(known is screen for known in tier.screens):
+                return tier.name
+        return ""
 
     def identify(
         self, display: str, labels: dict[int, str], confidences: dict[int, float], floor: float
@@ -193,28 +219,33 @@ class ScreenLibrary:
 
         Every match cell must be present, equal, and above ``floor``: an
         identification built on a guess would propagate that guess into every
-        cell it fills. Ties go to the more specific page; genuine ambiguity
-        returns nothing rather than picking one.
+        cell it fills. Within a tier the more specific page wins, and two
+        equally specific ones apply neither rather than one picked between
+        them.
+
+        The next tier is searched only when nothing in this one matched. A tie
+        ends the search: two of this tier's pages did match, so a page from a
+        more general tier is not the answer either.
         """
-        candidates = []
-        for screen in self.screens:
-            if screen.display != display:
+        for tier in self.tiers:
+            candidates = [
+                screen for screen in tier.screens
+                if screen.display == display and all(
+                    labels.get(cell) == expected and confidences.get(cell, 0.0) >= floor
+                    for cell, expected in screen.match.items()
+                )
+            ]
+            if not candidates:
                 continue
-            if all(
-                labels.get(cell) == expected and confidences.get(cell, 0.0) >= floor
-                for cell, expected in screen.match.items()
-            ):
-                candidates.append(screen)
-        if not candidates:
-            return None
-        candidates.sort(key=lambda s: s.specificity, reverse=True)
-        if len(candidates) > 1 and candidates[0].specificity == candidates[1].specificity:
-            LOG.warning(
-                "screens %s and %s both match equally well; not applying either",
-                candidates[0].name, candidates[1].name,
-            )
-            return None
-        return candidates[0]
+            candidates.sort(key=lambda s: s.specificity, reverse=True)
+            if len(candidates) > 1 and candidates[0].specificity == candidates[1].specificity:
+                LOG.warning(
+                    "screens %s and %s both match equally well; not applying either",
+                    candidates[0].name, candidates[1].name,
+                )
+                return None
+            return candidates[0]
+        return None
 
     def __len__(self) -> int:
-        return len(self.screens)
+        return sum(len(tier.screens) for tier in self.tiers)

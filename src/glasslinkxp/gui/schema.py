@@ -1,16 +1,12 @@
-"""Every configuration setting, described once, for the Settings form.
+"""Every configuration setting, described once.
 
-The Settings tab is generated from this table rather than laid out by hand.
-That is not only less code: it is the only way the form can be kept honest.
-A setting added to ``config.py`` and forgotten here would simply not appear
-in the GUI, and the user would have no way of knowing there was anything to
-miss -- so ``tests/test_gui_schema.py`` walks the config dataclasses and fails
-if a field is neither described here nor in :data:`NOT_IN_THE_FORM` with a
-reason.
+``docs/CONFIGURATION.md`` is generated from this table, so it is where each
+setting is explained -- the window itself explains very little and shows only
+the few settings a pilot has a reason to change. Which ones those are, and
+where, is :attr:`Setting.shown`; the rest are in the file alone.
 
-The help strings are the ones from ``config.example.toml``, shortened. They
-are the point of the tab: someone who is not going to read a TOML file still
-has to be told what ``blank_contrast`` does before they can sensibly move it.
+``tests/test_gui_schema.py`` walks the config dataclasses and fails if a field
+is neither described here nor in :data:`NOT_DESCRIBED` with a reason.
 """
 
 from __future__ import annotations
@@ -29,65 +25,54 @@ from ..config import (
     WindowManagementConfig,
 )
 
-#: Fields the form deliberately does not show, and why. Read by the coverage
-#: test, so a field cannot be dropped from the GUI silently -- only on purpose.
-NOT_IN_THE_FORM: dict[str, str] = {
-    "DisplayConfig.key": "the display's name is the TOML table name, edited with the tab itself",
-    "DisplayConfig.geometry": "a subsection, shown as its own group of fields",
-    "AppConfig.displays": "the list of displays, shown as one tab per display",
-    "AppConfig.config_dir": "where the config file was read from -- not a setting, and not "
-                            "read from the file",
+#: Fields that are not a setting of their own, and why.
+NOT_DESCRIBED: dict[str, str] = {
+    "DisplayConfig.key": "the display's name is the TOML table name",
+    "DisplayConfig.geometry": "a subsection",
+    "AppConfig.displays": "the list of displays, a table each",
+    "AppConfig.config_dir": "where the config file was read from, not a setting",
     "AppConfig.ocr": "a subsection",
     "AppConfig.color": "a subsection",
     "AppConfig.publish": "a subsection",
     "AppConfig.window_management": "a subsection",
-    "AppConfig.radios": "the NAV/COM frequency box rectangles, [radios.<display>]: "
-                        "rectangles on a picture of the display, so they are drawn on a "
-                        "frame rather than typed as numbers (the NAV/COM tab), and "
-                        "an aircraft profile can replace them -- a form of four numbers "
-                        "per box would offer the wrong tool for both",
+    "AppConfig.radios": "the NAV/COM box rectangles, [radios.<display>]: drawn on a picture "
+                        "from the Aircraft page rather than typed",
 }
+
+#: Where the window shows a setting, as :attr:`Setting.shown`.
+SETTINGS, STRIP = "Settings", "Strip position"
 
 
 @dataclass(frozen=True)
 class Setting:
-    """One editable setting."""
+    """One setting."""
 
     key: str
     kind: str  # bool | int | float | text | choice | path | toml
     label: str
     help: str = ""
     choices: tuple[str, ...] = ()
-    #: An empty box means "not set", rather than an empty string. Used for the
-    #: settings whose absence is meaningful -- an unset tessdata_path means
-    #: "ask Tesseract", which is different from setting it to "".
+    #: Absent means "not set", which is different from empty: an unset
+    #: tessdata_path means "ask Tesseract".
     optional: bool = False
-    #: The built-in default is a file *inside the installed package*, so it is
-    #: an absolute path into whichever checkout happens to be running. Writing
-    #: that path into config.toml pins the configuration to one install: move
-    #: it, or copy the file to another machine, and the daemon points at a
-    #: file that is not there any more. The GUI therefore never writes these
-    #: out at their default; an absent key means "the copy that ships with the
-    #: package", which is how config.example.toml leaves them, and the form
-    #: shows the current one as a hint beside an empty box rather than as a
-    #: value in it. Implies :attr:`optional`.
+    #: The built-in default is a file *inside the installed package*, an
+    #: absolute path into whichever install is running. Never written out at
+    #: its default, which would tie the configuration to that install.
     package_default: bool = False
+    #: The page of the window that changes it, or "" for one that is only in
+    #: the file.
+    shown: str = ""
 
     def __post_init__(self) -> None:
         if self.kind not in ("bool", "int", "float", "text", "choice", "path", "toml"):
             raise ValueError(f"{self.key}: unknown kind {self.kind!r}")
         if self.kind == "choice" and not self.choices:
             raise ValueError(f"{self.key}: a choice needs choices")
-        if self.package_default and not self.optional:
-            raise ValueError(
-                f"{self.key}: a package default has to be optional -- an empty box is "
-                "the only way back to letting the package decide"
-            )
 
 
 @dataclass(frozen=True)
 class Group:
-    """A titled block of settings in the form."""
+    """One table of the file."""
 
     section: str  # the TOML table: app | ocr | color | publish | display | geometry
     title: str
@@ -104,7 +89,7 @@ APP = Group(
         Setting("loop_hz", "float", "Rate (Hz)",
                 "Captures per second. 28 Hz keeps the worst case under about 36 ms. "
                 "With change gating on, an unchanged cycle costs a fraction of a "
-                "millisecond, so a high rate is nearly free."),
+                "millisecond, so a high rate is nearly free.", shown=SETTINGS),
         Setting("change_gating", "bool", "Skip unchanged cells",
                 "Compare each cell against the previous frame and only re-read the ones "
                 "whose pixels moved. In steady state that means no OCR at all. Leave it on."),
@@ -115,12 +100,12 @@ APP = Group(
                 "The folder of aircraft profiles: one TOML file per aircraft, holding the "
                 "softkey pages that are right for that aircraft and no other. While X-Plane "
                 "is running the loaded aircraft is read every few seconds, and the profile "
-                "naming it -- by ICAO code, or by part of its .acf file name -- replaces "
-                "the default pages from the Pages file. With no profile matching, the "
-                "default pages apply exactly as before. A relative path is relative to "
-                "config.toml. While monitoring, a saved edit takes effect within a few seconds. "
-                "The profiles command (glasslinkxp profiles) lists them and says which one an "
-                "aircraft would get."),
+                "naming it -- by ICAO code, or by part of its .acf file name -- is looked in "
+                "for the page on screen; default.toml, in the same folder, holds the pages "
+                "every aircraft falls back to. A relative path is relative to config.toml. "
+                "A saved edit takes effect within a few seconds. The profiles command "
+                "(glasslinkxp profiles) lists them and says which pages an aircraft would "
+                "be read with."),
     ),
 )
 
@@ -130,11 +115,11 @@ DISPLAY = Group(
     (
         Setting("enabled", "bool", "Use this display",
                 "Turn off to ignore this display entirely -- for instance if you only "
-                "fly with the PFD popped out."),
+                "fly with the PFD popped out.", shown=SETTINGS),
         Setting("window_title", "text", "Window title contains",
                 "A distinctive part of the pop-out window's title, matched case "
                 "insensitively; when several windows contain it, one titled exactly "
-                "this wins. Use the Find windows tab to see the real titles."),
+                "this wins. The Settings page lists the windows that are open.", shown=SETTINGS),
         Setting("dataref_prefix", "path", "Dataref prefix",
                 "Where the labels are published. Leave empty for glasslinkxp/softkey/<name>. "
                 "Changing it means re-editing every Stream Deck button.", optional=True),
@@ -152,24 +137,24 @@ WINDOW_MANAGEMENT = Group(
                 "as X-Plane appears, if GlassLinkXP was started first. Also reopens a "
                 "pop-out you close while running. Turn off to place the windows "
                 "yourself -- the right call if a pop-out feeds avionics hardware whose size "
-                "and position must not change."),
+                "and position must not change.", shown=SETTINGS),
         Setting("size", "toml", "Pop-out size",
                 "The client size the pop-outs are set to, as [width, height]. Must be 4:3, "
                 "since the strip position is stored as fractions of the window. Anything "
-                "else falls back to 1280x960."),
+                "else falls back to 1280x960.", shown=SETTINGS),
     ),
 )
 
 GEOMETRY = Group(
     "geometry", "Softkey strip position",
     "Where the strip sits inside the window, as fractions of the window (0-1) so it "
-    "survives a resize. Set these on the Strip position page rather than by hand: the "
-    "overlay picture shows you immediately whether each box sits around exactly one label.",
+    "survives a resize. Draw it on the Strip position page rather than working these out "
+    "by hand.",
     (
-        Setting("x", "float", "Left edge", "Fraction across the window where the strip starts."),
-        Setting("y", "float", "Top edge", "Fraction down the window where the strip starts."),
-        Setting("w", "float", "Width", "Fraction of the window width the strip covers."),
-        Setting("h", "float", "Height", "Fraction of the window height the strip covers."),
+        Setting("x", "float", "Left edge", "Fraction across the window where the strip starts.", shown=STRIP),
+        Setting("y", "float", "Top edge", "Fraction down the window where the strip starts.", shown=STRIP),
+        Setting("w", "float", "Width", "Fraction of the window width the strip covers.", shown=STRIP),
+        Setting("h", "float", "Height", "Fraction of the window height the strip covers.", shown=STRIP),
         Setting("cells", "int", "Cells", "How many softkeys the strip is split into. The G1000 has 12."),
         Setting("cell_pad_x", "float", "Side trim",
                 "Fraction of each cell trimmed off the left and right before reading, to "
@@ -199,8 +184,8 @@ OCR = Group(
         Setting("sharpen_ladder", "toml", "Sharpening ladder",
                 "Unsharp mask settings tried in order, as [amount, radius] pairs, until one "
                 "reads a known label. The first rung is no sharpening, so this can never "
-                "do worse than not trying. Use the Cells tab's tuner rather than editing "
-                "this by hand."),
+                "do worse than not trying. `glasslinkxp tune` searches for one that reads "
+                "better."),
         Setting("threshold", "choice", "Threshold method",
                 "How each cell is turned black and white. Applied per cell, never globally.",
                 choices=("otsu", "adaptive")),
@@ -220,12 +205,10 @@ OCR = Group(
         Setting("screen_match_confidence", "float", "Identify a page above",
                 "A page is only recognised when its identifying cells all read at least "
                 "this confidently."),
-        Setting("screens_file", "path", "Pages file",
-                "The known softkey pages. Set this only to point at a file of your own.",
-                optional=True, package_default=True),
         Setting("labels_file", "path", "Vocabulary file",
-                "The list of labels a reading is snapped to. Edit it in the Vocabulary tab; "
-                "it is aircraft and version dependent.",
+                "The list of labels a reading is snapped to, one to a line; it is aircraft "
+                "and version dependent. Saving a page on the Aircraft page adds the labels "
+                "it is missing.",
                 optional=True, package_default=True),
         Setting("fuzzy_cutoff", "float", "Snap cutoff",
                 "How close a raw reading has to be to a known label before it is corrected "
@@ -243,9 +226,8 @@ COLOR = Group(
     "color", "Background colour",
     "Each cell's background is classified black / white / yellow / red and published "
     "next to the label, so a button can show that a softkey is selected or that the "
-    "sim is warning about something. Check these against your own display with the "
-    "Colours tab and move them to fit what it prints -- the shipped defaults have not "
-    "been checked against a real G1000 frame. The radio_ settings below are the same "
+    "sim is warning about something. `glasslinkxp dump-colors` prints what your own "
+    "display measures. The radio_ settings below are the same "
     "kind of question asked of the NAV and COM frequency boxes: which row's standby "
     "frequency is drawn in cyan, which is the row the tuning box is on.",
     (
@@ -311,7 +293,7 @@ PUBLISH = Group(
                 choices=("websocket", "webapi", "console")),
         Setting("base_url", "text", "X-Plane web address",
                 "Where X-Plane serves its web API. Enable it in Settings -> Network if it "
-                "does not answer."),
+                "does not answer.", shown=SETTINGS),
         Setting("api_version", "choice", "API version",
                 "Only a fallback for a sim too old to say which versions it supports. "
                 "Leave it at v1.",
@@ -327,14 +309,13 @@ PUBLISH = Group(
     ),
 )
 
-#: Ordered as the form shows them.
+#: In the order the reference lists them.
 GROUPS: tuple[Group, ...] = (
     APP, WINDOW_MANAGEMENT, DISPLAY, GEOMETRY, OCR, COLOR, PUBLISH,
 )
 
 #: Which config dataclass each group describes, and the TOML table it lives
-#: in. Kept here rather than in the test that checks the coverage, so the
-#: form, the reference documentation and that test all read it from one place.
+#: in.
 SECTION_CLASSES: dict[str, tuple[type, str]] = {
     "app": (AppConfig, "[app]"),
     "window_management": (WindowManagementConfig, "[window_management]"),
@@ -359,8 +340,7 @@ def setting(section: str, key: str) -> Setting:
 # the reference documentation
 # ---------------------------------------------------------------------------
 
-#: How each kind is described to somebody reading the reference rather than
-#: filling in the form.
+#: How the reference describes each kind.
 _KINDS = {
     "bool": "true or false",
     "int": "a whole number",
@@ -375,17 +355,15 @@ DOC_HEADER = """\
 # Configuration reference
 
 Every setting in `config.toml`, what it does, and why its default is what it
-is. The GUI's Settings tab shows the same text beside each field.
+is. The window shows the few most people change, and each of those says where;
+the rest are only in the file. Settings › Advanced › Open file opens it, and a
+saved change is picked up by itself. The window changes only the setting you
+change: your comments and everything else in the file stay as they are.
 
-`config.toml` itself carries no comments: the GUI rewrites the whole file when
-you save from the form, so anything written in there would be lost the first
-time somebody pressed a button. This file is where the reasoning lives
-instead. `config.example.toml` is a starting point to copy; a missing config
-file is not an error, and every setting below has a working default.
+`config.example.toml` is a starting point to copy; a missing config file is
+not an error, and every setting below has a working default.
 
-> Generated from `src/glasslinkxp/gui/schema.py`, which is also what the
-> Settings form is built from -- so the form and this document cannot say
-> different things. Regenerate with:
+> Generated from `src/glasslinkxp/gui/schema.py`. Regenerate with:
 >
 > ```
 > python -m glasslinkxp.gui.schema > docs/CONFIGURATION.md
@@ -396,8 +374,8 @@ file is not an error, and every setting below has a working default.
 def default_value(section: str, setting: "Setting") -> Any:
     """What the daemon uses for this setting when the config file is silent.
 
-    Read off the config dataclass rather than repeated here, so the form's
-    hints, this document and the daemon cannot disagree about a default.
+    Read off the config dataclass rather than repeated here, so this document
+    and the daemon cannot disagree about a default.
     """
     cls, _table = SECTION_CLASSES[section]
     instance = cls(key="<name>") if cls is DisplayConfig else cls()
@@ -440,6 +418,8 @@ def as_markdown() -> str:
                          "path into your config file, which ties the file to one install.")
             elif setting.optional:
                 note += " Leave it out to leave it unset."
+            if setting.shown:
+                note += f" In the window: {setting.shown}."
             out.append(f"*{setting.label}* — {note}\n")
             out.append(setting.help + "\n")
     return "\n".join(out).rstrip() + "\n"

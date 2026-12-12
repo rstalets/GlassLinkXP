@@ -50,11 +50,11 @@ body:
         - Installing (install.cmd / install.ps1)
         - The X-Plane plugin (datarefs missing or not registering)
         - Finding or sizing the pop-out windows
-        - Calibration (drawing the strip)
+        - Strip position (drawing the strip)
         - Reading the labels (OCR: wrong or blank)
         - Background colour (selected / caution / warning)
         - Publishing to X-Plane (or PilotsDeck showing nothing)
-        - The window itself (a tab, a crash, a hang)
+        - The window itself (a page, a crash, a hang)
         - Something else
     validations:
       required: true
@@ -71,8 +71,8 @@ body:
         ```
 
         Paste the whole thing, including the per-cell lines. If the window is
-        what misbehaved, the Log pane at the bottom shows the same output --
-        copy that.
+        what misbehaved, tick *Follow output* on its Monitor page and press
+        *Copy* instead.
       render: text
     validations:
       required: false

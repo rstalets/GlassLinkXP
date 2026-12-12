@@ -187,25 +187,13 @@ def test_nothing_to_say_says_nothing():
     assert checks.describe([]) == ""
 
 
-def test_one_cell_reads_as_one_cell():
-    assert checks.describe([checks.CellClip(4, ("left",))]) == "1 cell may be clipped: cell 4 (left)."
-
-
-def test_the_display_is_named_when_it_is_known():
-    text = checks.describe([checks.CellClip(4, ("left",))], "pfd")
-    assert "on PFD" in text
+def test_the_keys_are_named():
+    assert checks.describe([checks.CellClip(4, ("left",))]) == \
+        "Key 4 may be cut off at the edge."
+    assert "Keys 4, 7 may" in checks.describe(
+        [checks.CellClip(4, ("left",)), checks.CellClip(7, ("top",))])
 
 
 def test_a_long_list_is_summarised_rather_than_recited():
-    clips = [checks.CellClip(n, ("left",)) for n in range(1, 13)]
-    text = checks.describe(clips)
-    assert text.startswith("12 cells may be clipped")
-    assert "and 6 more" in text
-    assert "cell 12" not in text
-
-
-def test_the_advice_names_the_control_for_each_edge():
-    for word in ("side trim", "top/bottom trim"):
-        assert word in checks.ADVICE.lower()
-    # It has to say it is a hint; a warning read as a verdict gets worked around.
-    assert "hint" in checks.ADVICE.lower()
+    text = checks.describe([checks.CellClip(n, ("left",)) for n in range(1, 13)])
+    assert "and 6 more" in text and "12" not in text

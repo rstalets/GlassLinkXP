@@ -2,13 +2,11 @@
 # Run with:  python -m glasslinkxp.main -c config.toml run
 #
 # This file is a starting point to copy, kept commented because it is read by
-# people. docs/CONFIGURATION.md is the full reference, generated from the same
-# text the GUI's Settings tab shows beside each field.
+# people. docs/CONFIGURATION.md explains every setting.
 #
-# NOTE: saving from that form rewrites config.toml and does not keep comments
-# -- TOML writers do not write them. It saves the previous version as
-# config.toml.bak, and its Raw file tab writes your own text through unchanged
-# if you keep notes in there.
+# The window changes only the setting you change in it, and an update only the
+# settings it has to add or remove. Comments and everything else stay as they
+# are, and the previous version is kept beside it as config.toml.bak.
 
 [app]
 # Capture/OCR rate. Softkeys only change when you press one, and with change
@@ -19,14 +17,15 @@ loop_hz = 28.0
 change_gating = true
 # Per-pixel intensity difference that counts as a change (0..255).
 change_tolerance = 6
-# The folder of aircraft profiles -- one TOML file per aircraft, each holding
-# the softkey pages that are right for that aircraft. Page lookup corrects a
-# shaky cell to what its page says, and a page is aircraft-specific: the SR22's
-# MFD has ENGINE on softkey 1 where the Phenom 300's has SYSTEM. While X-Plane
-# runs, the loaded aircraft is read every few seconds and the profile naming it
-# replaces the default pages (ocr.screens_file). No match, no profiles, or no
-# X-Plane: the default pages, exactly as before. Relative to this file.
-#     glasslinkxp profiles --icao E55P     # which profile would that select?
+# The folder of profiles: default.toml, with the softkey pages that are the
+# same in every aircraft, and one file per aircraft with the pages that are
+# not. Page lookup corrects a shaky cell to what its page says, so a page has
+# to be right for the aircraft: the SR22's MFD has ENGINE on softkey 1 where
+# the Phenom 300's has SYSTEM. While X-Plane runs, the loaded aircraft is read
+# every few seconds; a page is looked for in its profile first, and in
+# default.toml when none there matches. No profile for it, or no X-Plane:
+# default.toml alone. Relative to this file.
+#     glasslinkxp profiles --icao E55P     # which pages would that use?
 # See profiles/example.toml for the format.
 profiles_dir = "profiles"
 
@@ -155,9 +154,9 @@ cell_pad_y = 0.04
 #
 # One rectangle per box, as FRACTIONS of the display's client area (like the
 # strip geometry), covering the STANDBY column of BOTH rows: the top half is
-# row 1, the bottom half row 2. The window's NAV/COM tab draws them on a
-# captured frame, checks them, and writes them here or into a profile. By
-# hand: open calibration/pfd_raw.png from `glasslinkxp calibrate` in an image
+# row 1, the bottom half row 2. On the window's Aircraft page, NAV/COM boxes,
+# you draw them on a picture and have them checked; Default's are written
+# here, an aircraft's into its profile. By hand: open calibration/pfd_raw.png from `glasslinkxp calibrate` in an image
 # editor and divide the pixel corners by the image size -- then check it with
 #
 #     glasslinkxp -c config.toml dump-radios
@@ -202,7 +201,7 @@ accept_confidence = 80.0
 # softkey page. Recognising a 10-pixel "0" is hard; noticing that IDENT/BKSP/
 # BACK sit in cells 9-11 is easy, and that only happens on the transponder
 # keypad -- whose layout is fixed, so the hard cells can be looked up instead of
-# recognised. Pages live in screens_file; add one with:
+# recognised. Pages live in profiles_dir; print one to add with:
 #     glasslinkxp screen-template --display pfd --name my-page
 screen_confidence = 80.0
 # A page is only identified when its match cells all read at least this

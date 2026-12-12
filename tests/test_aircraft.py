@@ -26,7 +26,7 @@ from glasslinkxp.aircraft import (
 )
 from glasslinkxp.config import AppConfig, DisplayConfig, PublishConfig
 from glasslinkxp.pipeline import DisplayPipeline
-from glasslinkxp.profiles import AircraftIdentity
+from glasslinkxp.profiles import AircraftIdentity, default_library
 from glasslinkxp.screens import ScreenLibrary
 
 # ---------------------------------------------------------------------------
@@ -248,7 +248,13 @@ class FakePipeline:
 
     @property
     def labels(self):
-        return [s.labels for s in self.libraries[-1].screens]
+        """The labels of the pages searched first: the aircraft's own, or the
+        default ones when no profile applies."""
+        return [s.labels for s in self.libraries[-1].tiers[0].screens]
+
+    @property
+    def tiers(self):
+        return [tier.name for tier in self.libraries[-1].tiers]
 
 
 class FakeReader:
@@ -267,15 +273,14 @@ class FakeReader:
 
 @pytest.fixture
 def setup(tmp_path):
-    screens = tmp_path / "screens.toml"
-    screens.write_text(DEFAULT_PAGES, encoding="utf-8")
     folder = tmp_path / "profiles"
     folder.mkdir()
+    (folder / "default.toml").write_text(DEFAULT_PAGES, encoding="utf-8")
     (folder / "phenom300.toml").write_text(PHENOM, encoding="utf-8")
     now = [0.0]
     pipelines = [FakePipeline(), FakePipeline()]
     reader = FakeReader(AircraftIdentity(icao="E55P", acf="Phenom300.acf"))
-    tracker = ProfileTracker(pipelines, screens, folder, reader=reader, clock=lambda: now[0])
+    tracker = ProfileTracker(pipelines, folder, reader=reader, clock=lambda: now[0])
     return tracker, pipelines, reader, now, folder
 
 
@@ -284,7 +289,17 @@ def test_a_matching_profile_puts_every_pipeline_on_its_pages(setup):
     tracker.poll()
     for pipeline in pipelines:
         assert pipeline.labels == [{1: "SYSTEM"}]
+        assert pipeline.tiers == ["profile 'phenom300'", "default profile"]
     assert tracker.selection.profile.key == "phenom300"
+
+
+def test_starting_puts_every_pipeline_on_the_default_pages(setup):
+    tracker, pipelines, reader, _now, _folder = setup
+    tracker.start()
+    for pipeline in pipelines:
+        assert pipeline.labels == [{1: "ENGINE"}]
+        assert pipeline.tiers == ["default profile"]
+    assert reader.reads == 0 and tracker.selection is None
 
 
 def test_nothing_is_swapped_until_the_aircraft_changes(setup):
@@ -425,20 +440,39 @@ def test_a_deleted_profile_stops_applying_without_reloading_the_aircraft(setup):
     assert pipelines[0].labels == [{1: "ENGINE"}]
 
 
-def test_an_edited_default_pages_file_applies_too(tmp_path):
-    screens = tmp_path / "screens.toml"
-    screens.write_text(DEFAULT_PAGES, encoding="utf-8")
-    now = [0.0]
-    pipeline = FakePipeline()
-    reader = FakeReader(AircraftIdentity(icao="SR22"))
-    tracker = ProfileTracker([pipeline], screens, tmp_path / "none", reader=reader,
-                             clock=lambda: now[0])
+@pytest.mark.parametrize("icao,tier", [("E55P", 1), ("SR22", 0)])
+def test_an_edited_default_profile_applies_too(setup, icao, tier):
+    """To an aircraft with a profile as well: it is the second thing searched."""
+    tracker, pipelines, reader, now, folder = setup
+    reader.identity = AircraftIdentity(icao=icao)
     tracker.poll()
-    screens.write_text(DEFAULT_PAGES.replace('"ENGINE"', '"ENGINES"'), encoding="utf-8")
-    _touch_later(screens)
+    edited = folder / "default.toml"
+    edited.write_text(DEFAULT_PAGES.replace('"ENGINE"', '"ENGINES"'), encoding="utf-8")
+    _touch_later(edited)
     now[0] = IDENTITY_INTERVAL
     tracker.poll()
-    assert pipeline.labels == [{1: "ENGINES"}]
+    (page,) = pipelines[0].libraries[-1].tiers[tier].screens
+    assert page.labels == {1: "ENGINES"}
+
+
+def test_a_default_profile_that_stops_loading_keeps_the_pages_it_had(setup, caplog):
+    """Half of an edit, usually. Deleted is a different answer: none."""
+    tracker, pipelines, reader, now, folder = setup
+    reader.identity = AircraftIdentity(icao="SR22")
+    tracker.poll()
+    (folder / "default.toml").write_text("[[screen]\n", encoding="utf-8")
+    now[0] = IDENTITY_INTERVAL
+    with caplog.at_level(logging.WARNING, logger="glasslinkxp.aircraft"):
+        tracker.poll()
+        assert pipelines[0].labels == [{1: "ENGINE"}]
+        assert "the default pages do not load" in caplog.text
+        (folder / "default.toml").unlink()
+        now[0] = 2 * IDENTITY_INTERVAL
+        tracker.poll()
+        assert pipelines[0].labels == []
+        assert caplog.text.count("no default pages") == 1
+        tracker.apply(None)
+    assert caplog.text.count("no default pages") == 1, "said once"
 
 
 def test_files_that_did_not_change_cost_no_swap(setup):
@@ -500,7 +534,7 @@ def test_two_profiles_matching_equally_warn_and_use_the_default(setup, caplog):
 
 def test_with_no_reader_nothing_is_ever_swapped(tmp_path):
     pipeline = FakePipeline()
-    tracker = ProfileTracker([pipeline], None, tmp_path, reader=None)
+    tracker = ProfileTracker([pipeline], tmp_path, reader=None)
     tracker.poll()
     tracker.forget()
     assert pipeline.libraries == []
@@ -570,14 +604,13 @@ def test_switching_aircraft_drops_the_cached_corrections(tmp_path, reader, confi
         def read_best(self, index, variants):
             return self._real.read_best(index, variants)
 
-    screens = tmp_path / "screens.toml"
-    screens.write_text(DEFAULT_PAGES, encoding="utf-8")
     folder = tmp_path / "profiles"
     folder.mkdir()
+    (folder / "default.toml").write_text(DEFAULT_PAGES, encoding="utf-8")
     (folder / "phenom300.toml").write_text(PHENOM, encoding="utf-8")
 
     pipeline = DisplayPipeline(display, Reader(reader), app,
-                               screens=ScreenLibrary.load(screens))
+                               screens=default_library(folder))
     frame = synth.render_frame(PHENOM_STRIP)
 
     before = pipeline.process(frame)
@@ -586,7 +619,7 @@ def test_switching_aircraft_drops_the_cached_corrections(tmp_path, reader, confi
     assert pipeline.process(frame).ocr_calls == 0, "and the gate then serves it from cache"
 
     identity = FakeReader(AircraftIdentity(icao="E55P", acf="Phenom300.acf"))
-    tracker = ProfileTracker([pipeline], screens, folder, reader=identity)
+    tracker = ProfileTracker([pipeline], folder, reader=identity)
     tracker.poll()
 
     after = pipeline.process(frame)
@@ -610,10 +643,9 @@ def test_without_the_reset_the_old_correction_would_survive(tmp_path, reader, co
         def read_best(self, index, variants):
             return self._real.read_best(index, variants)
 
-    screens = tmp_path / "screens.toml"
-    screens.write_text(DEFAULT_PAGES, encoding="utf-8")
+    (tmp_path / "default.toml").write_text(DEFAULT_PAGES, encoding="utf-8")
     pipeline = DisplayPipeline(display, Reader(reader), app,
-                               screens=ScreenLibrary.load(screens))
+                               screens=default_library(tmp_path))
     frame = synth.render_frame(PHENOM_STRIP)
     pipeline.process(frame)
 
@@ -646,7 +678,7 @@ def test_a_profile_switch_swaps_the_radio_boxes_and_back(tmp_path, caplog):
     pipelines = [FakePipeline(), FakePipeline()]
     reader = FakeReader(AircraftIdentity(icao="SR22"))
     now = [0.0]
-    tracker = ProfileTracker(pipelines, None, folder, reader=reader, clock=lambda: now[0],
+    tracker = ProfileTracker(pipelines, folder, reader=reader, clock=lambda: now[0],
                              default_radios=default, displays=["pfd", "mfd"])
 
     with caplog.at_level(logging.INFO, logger="glasslinkxp.aircraft"):
@@ -683,7 +715,7 @@ def test_a_profile_whose_radio_box_names_an_unknown_display_is_skipped(tmp_path,
         '[aircraft]\nicao = ["SR22"]\n'
         "[radios.hud]\ncom = { x = 0.8, y = 0.02, w = 0.1, h = 0.07 }\n", encoding="utf-8")
     pipeline = FakePipeline()
-    tracker = ProfileTracker([pipeline], None, folder,
+    tracker = ProfileTracker([pipeline], folder,
                              reader=FakeReader(AircraftIdentity(icao="SR22")),
                              displays=["pfd", "mfd"])
     with caplog.at_level(logging.WARNING, logger="glasslinkxp.aircraft"):

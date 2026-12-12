@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -52,6 +53,7 @@ from .config import (
 from .ocr import OcrUnavailable, SoftkeyReader
 from .pipeline import DisplayPipeline, DisplayResult
 from .publish import Value, create_publisher
+from .screens import ScreenLibrary
 from .strip import (
     auto_detect_strip,
     crop_strip,
@@ -322,7 +324,7 @@ def cmd_dump_cells(args: argparse.Namespace, config: AppConfig) -> int:
     ``_prep.png`` is the *first rung of the configured ladder* -- the same
     image ``run`` hands to Tesseract first -- and not
     ``preprocess_cell``'s own defaults. It was the defaults once, which meant
-    the picture in the Cells tab was sharpened at 1.2/1.4 while the shipped
+    the picture being looked at was sharpened at 1.2/1.4 while the shipped
     ladder starts at no sharpening at all: a diagnostic image of a variant the
     daemon never produces. Finding the closed-counter bug took a picture of a
     preprocessed cell; a picture of the wrong preprocessed cell is worse than
@@ -776,7 +778,12 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     # rather than whatever X-Plane initialised the dataref to.
     names.extend(radios_module.DATAREF_NAMES)
     publisher = create_publisher(config.publish, names)
-    pipelines = {d.key: DisplayPipeline(d, reader, config) for d in config.active_displays}
+    # No pages yet: the tracker's start(), below, reads the profile folder once
+    # and gives every pipeline the default ones.
+    pipelines = {
+        d.key: DisplayPipeline(d, reader, config, screens=ScreenLibrary())
+        for d in config.active_displays
+    }
     radio_board = radios_module.RadioBoard()
 
     live = args.image is None
@@ -785,8 +792,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     # aircraft, and an --image run keeps the default pages throughout.
     identity = IdentityReader(config.publish) if live else None
     tracker = ProfileTracker(
-        pipelines.values(), config.ocr.screens_file, profiles_directory(config),
-        reader=identity,
+        pipelines.values(), profiles_directory(config), reader=identity,
         default_radios=config.radios,
         displays=[d.key for d in config.displays],
     )
@@ -1027,7 +1033,8 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
 
     Authoring a page by hand means typing twelve labels correctly; this reads
     them off the display instead. Every cell that read becomes a label; the
-    few most confident become the match set (``screens.choose_match_cells``),
+    few most confident that no other default page has become the match set
+    (``screens.choose_match_cells``),
     and anything read below the floor is listed for you to correct. Only a
     few, because every match cell must read confidently on the same frame
     for the page to be found -- a match set of the whole page makes the page
@@ -1045,14 +1052,19 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
     sources = _open_sources(config, args.image)
     try:
         frame = _grab(sources[display.key])
-        result = DisplayPipeline(display, reader, config).process(frame)
+        pipeline = DisplayPipeline(display, reader, config)
+        result = pipeline.process(frame)
     finally:
         reader.close()
         for source in sources.values():
             source.close()
 
     floor = config.ocr.screen_match_confidence
-    match = choose_match_cells(result.cells, floor)
+    # Not the page being recorded again, whose keys are its own.
+    same = {args.name} | {c.by_screen or c.confirmed_by for c in result.cells}
+    others = [s for s in pipeline.screens.screens
+              if s.display == display.key and s.name not in same]
+    match = choose_match_cells(result.cells, floor, others=others)
     shaky = {c.index + 1: (c.text, c.confidence) for c in result.cells
              if not c.blank and c.confidence < floor}
 
@@ -1079,7 +1091,7 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
-    """List the aircraft profiles, and say which one an aircraft would get.
+    """List the profiles, and say which pages an aircraft would be read with.
 
     With ``--icao`` and/or ``--acf`` it answers for that aircraft; with
     ``--live`` it asks the running X-Plane which aircraft is loaded, through
@@ -1087,36 +1099,41 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
     ``run`` logs when the aircraft changes (``aircraft.selection_message``),
     so what this says is what the daemon would do.
 
-    Exits 1 when a profile file did not load, so a broken file is not
-    mistaken for a clean listing.
+    Exits 1 when a profile file did not load -- default.toml included, missing
+    not being broken -- so a broken file is not mistaken for a clean listing.
     """
     from .aircraft import selection_message
-    from .profiles import AircraftIdentity, load_profiles, radios_for, select
-    from .screens import ScreenError, load_screens
+    from .profiles import (
+        AircraftIdentity,
+        default_problem,
+        library_for,
+        load_profiles,
+        radios_for,
+        select,
+    )
 
     directory = profiles_directory(config)
     found = load_profiles(directory, [d.key for d in config.displays])
     print(f"profiles in {directory}:")
+    problem = default_problem(found.default)
+    print(f"  {found.default.path.name} (the default profile, every aircraft): "
+          + (problem or f"{len(found.default.screens)} page(s)"))
     if not found.profiles:
-        print("  (none)")
+        print("  (no aircraft profiles)")
     for profile in found.profiles:
         state = "" if profile.enabled else "  [disabled]"
         print(f"  {profile.key}: {profile.name}{state}")
-        extra = " + the default pages" if profile.include_default_screens else ""
         print(f"      icao {', '.join(profile.icao) or '-'}   "
               f"acf {', '.join(profile.acf) or '-'}   "
-              f"{len(profile.screens)} page(s){extra}")
+              f"{len(profile.screens)} page(s)")
         if profile.radios is not None:
             print(f"      radio boxes: {radios_module.describe_regions(profile.radios)}")
     if found.errors:
         print("not loaded:")
         for _path, reason in found.errors:
             print(f"  {reason}")
-    try:
-        default = load_screens(config.ocr.screens_file)
-        print(f"default pages: {len(default)} from {config.ocr.screens_file}")
-    except ScreenError as exc:
-        print(f"default pages: not loaded -- {exc}")
+    print(f"pages are searched in order: the loaded aircraft's profile, then "
+          f"{found.default.path.name} when no page there matches")
     print(f"default radio boxes: {radios_module.describe_regions(config.radios)}")
 
     identity = None
@@ -1138,13 +1155,12 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
         selection = select(found.profiles, identity)
         _level, message = selection_message(selection)
         print(message)
-        if selection.profile is not None:
-            pages = ", ".join(s.name for s in selection.profile.screens) or "none"
-            print(f"  pages: {pages}"
-                  + (" + the default pages" if selection.profile.include_default_screens else ""))
+        print("  pages, in search order:")
+        for tier in library_for(selection, found.default).tiers:
+            print(f"    {tier.name}: {', '.join(s.name for s in tier.screens) or 'none'}")
         print("  radio boxes: "
               + radios_module.describe_regions(radios_for(selection, config.radios)))
-    return 1 if found.errors else 0
+    return 1 if found.errors or found.default.error else 0
 
 
 def cmd_gui(args: argparse.Namespace, config: AppConfig) -> int:
@@ -1161,19 +1177,38 @@ def cmd_gui(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def cmd_migrate_config(args: argparse.Namespace, config: AppConfig) -> int:
-    """Bring an existing config.toml up to date with this version's settings.
+    """Bring the files kept across an update up to date with this version.
 
     Run by the installer after it has put a newer GlassLinkXP over an older
     one. Like ``gui`` it works on the config *file* rather than on the
     AppConfig loaded from it -- there may not be one, which is not an error
-    here: a first install has nothing to migrate and says so.
+    here: a first install has nothing to migrate and says so. The profiles are
+    looked at either way, because someone who never saved a setting can still
+    have edited one.
     """
-    import tomli_w
+    path = Path(getattr(args, "config", None) or "config.toml")
+    if not path.is_file():
+        config = replace(config, config_dir=path.parent)
+    folder = profiles_directory(config)
+    code = _migrate_settings(args, path, folder)
+    try:
+        _migrate_profiles(folder)
+    except OSError as exc:
+        # They still work as they are, so this is not worth failing an update.
+        print(f"  profiles: not brought up to date -- {exc}")
+    return code
 
+
+def _migrate_settings(args: argparse.Namespace, path: Path, profiles_folder: Path) -> int:
+    """config.toml, and the vocabulary it points at.
+
+    The file is edited in place, so comments and notes stay, and written once:
+    whatever changes, the ``.bak`` is the file as the user left it.
+    """
     from . import configmigrate
     from .config import PACKAGE_DIR
+    from .gui import configio  # no Tk in it
 
-    path = Path(getattr(args, "config", None) or "config.toml")
     example_path = Path(args.example) if args.example else PACKAGE_DIR.parent / "config.example.toml"
     if not path.is_file():
         print(f"no configuration at {path} -- nothing to migrate")
@@ -1182,52 +1217,98 @@ def cmd_migrate_config(args: argparse.Namespace, config: AppConfig) -> int:
         LOG.error("cannot find the settings this version has: %s", example_path)
         return 2
 
-    user = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-    example = tomllib.loads(example_path.read_text(encoding="utf-8-sig"))
-    merged, changes = configmigrate.reconcile(user, example)
+    try:
+        text = configio.read_text(path)
+        user = configio.loads(text, str(path))
+        example = configio.read_document(example_path)
+        merged, changes = configmigrate.reconcile(user, example)
+        code, labels_file = _migrate_vocabulary(path.parent, merged)
+        if labels_file:
+            merged.setdefault("ocr", {})["labels_file"] = labels_file
 
+        edits = configmigrate.differences(user, merged)
+        backup = None
+        if edits:
+            backup = configio.write_text(path, configmigrate.edit_settings(text, edits))
+    except configio.ConfigIoError as exc:
+        LOG.error("%s", exc)
+        return 2
+
+    for added in changes.added:
+        print(f"  added   {added}")
+    for removed in changes.removed:
+        print(f"  removed {removed}")
+    if "ocr.screens_file" in changes.removed:
+        _say_where_default_pages_went(path, user["ocr"]["screens_file"], profiles_folder)
     if changes.any:
-        backup = path.with_suffix(path.suffix + ".bak")
-        shutil.copy2(path, backup)
-        path.write_text(tomli_w.dumps(merged), encoding="utf-8")
-
-        for added in changes.added:
-            print(f"  added   {added}")
-        for removed in changes.removed:
-            print(f"  removed {removed}")
         for kept in changes.kept_untouched:
             print(f"  kept    [{kept}] (not a setting this version reads -- left alone)")
+    if backup is not None:
         print(f"updated {path}; the previous version is {backup.name}")
     else:
         print(f"{path} is already up to date ({example_path.name})")
+    return code
 
-    return _migrate_vocabulary(path, merged)
+
+def _say_where_default_pages_went(config_path: Path, setting: object, folder: Path) -> None:
+    """``ocr.screens_file`` is gone; if it named pages of the user's own, say so.
+
+    Only for a file that is there: the old setting usually held the path of the
+    one inside the package, which no longer exists and held nothing of theirs.
+    """
+    from .profiles import DEFAULT_PROFILE
+
+    pages = config_path.parent / str(setting)
+    if str(setting) and pages.is_file():
+        print(f"  your own pages file {pages} is no longer read. The pages every aircraft "
+              f"falls back to are now {folder / DEFAULT_PROFILE}: copy its [[screen]] blocks "
+              "there, or into one aircraft's profile. The file itself is untouched.")
 
 
-def _migrate_vocabulary(config_path: Path, document: dict) -> int:
+def _migrate_profiles(folder: Path) -> None:
+    """Bring the kept profiles up to this version's (``configmigrate``).
+
+    The installer puts this version's own beside the folder, as
+    ``configmigrate.NEW_PROFILES_DIR``.
+    """
+    from . import configmigrate
+    from .config import PACKAGE_DIR
+
+    new = PACKAGE_DIR.parent / configmigrate.NEW_PROFILES_DIR
+    if not new.is_dir() or not folder.is_dir():
+        print("profiles: no new ones to compare yours with -- left alone")
+        return
+    said = configmigrate.migrate_profiles(
+        folder, new, PACKAGE_DIR.parent / configmigrate.SHIPPED_PROFILES_DIR)
+    for line in said or [f"profiles: {folder} is already up to date"]:
+        print(line)
+
+
+def _migrate_vocabulary(root: Path, document: dict) -> tuple[int, str]:
     """Give the user their own labels.txt, and merge this version's into it.
 
     The shipped vocabulary lives inside the package, which an update replaces
-    wholesale -- so a vocabulary edited in the Vocabulary tab, at its default
-    location, was being destroyed by the next update. The user's copy belongs
-    beside their config.toml, where the installer keeps it, and the config
-    points at it by a *relative* path so the file stays portable.
-    """
-    import tomli_w
+    wholesale -- so a vocabulary edited at its default location was being
+    destroyed by the next update. The user's copy belongs beside their
+    config.toml, where the installer keeps it, and the config points at it by a
+    *relative* path so the file stays portable: an absolute one would pin it to
+    one install.
 
+    Returns the exit code, and what ``ocr.labels_file`` is to say; "" to leave
+    it as it is.
+    """
     from . import configmigrate
     from .config import PACKAGE_DIR
 
     shipped = PACKAGE_DIR / "labels.txt"
     if not shipped.is_file():  # pragma: no cover - it ships with the package
         LOG.error("the vocabulary this version ships is missing: %s", shipped)
-        return 2
+        return 2, ""
 
-    root = config_path.parent
     configured = str((document.get("ocr") or {}).get("labels_file") or "")
     if configured and Path(configured).name != "labels.txt":
         print(f"vocabulary: using your own file ({configured}) -- left alone")
-        return 0
+        return 0, ""
 
     user_labels = root / "labels.txt"
     snapshot = root / "labels.shipped.txt"
@@ -1235,9 +1316,8 @@ def _migrate_vocabulary(config_path: Path, document: dict) -> int:
     if not user_labels.is_file():
         shutil.copy2(shipped, user_labels)
         shutil.copy2(shipped, snapshot)
-        _point_config_at_labels(config_path, document, tomli_w)
-        print(f"vocabulary: your own copy is now {user_labels} (edit it in the Vocabulary tab)")
-        return 0
+        print(f"vocabulary: your own copy is now {user_labels} (one label to a line; edit it as you like)")
+        return 0, "labels.txt"
 
     merged, changes = configmigrate.reconcile_labels(
         user_labels.read_text(encoding="utf-8-sig"),
@@ -1255,22 +1335,7 @@ def _migrate_vocabulary(config_path: Path, document: dict) -> int:
     else:
         print(f"vocabulary: {user_labels} is already up to date")
     shutil.copy2(shipped, snapshot)
-    _point_config_at_labels(config_path, document, tomli_w)
-    return 0
-
-
-def _point_config_at_labels(config_path: Path, document: dict, tomli_w) -> None:
-    """Make config.toml name the user's copy, relatively, if it does not yet.
-
-    Relative because ``from_mapping`` resolves it against the config file's
-    own directory: an absolute path would pin the config to one install, which
-    is the thing ``labels_file`` is documented as avoiding.
-    """
-    ocr = document.setdefault("ocr", {})
-    if ocr.get("labels_file") == "labels.txt":
-        return
-    ocr["labels_file"] = "labels.txt"
-    config_path.write_text(tomli_w.dumps(document), encoding="utf-8")
+    return 0, "labels.txt"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1326,8 +1391,8 @@ def build_parser() -> argparse.ArgumentParser:
     # error for `gui` exactly as for the rest.
     gui.add_argument(
         "--tray", action="store_true",
-        help="start hidden in the notification area and start monitoring with the Run "
-             "tab's saved settings (Windows; elsewhere the window opens and monitors)",
+        help="start hidden in the notification area, reading the displays as the window "
+             "was last set to (Windows; elsewhere the window opens and monitors)",
     )
     gui.set_defaults(func=cmd_gui, tolerate_missing_config=True)
 
@@ -1393,8 +1458,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     template = sub.add_parser(
         "screen-template",
-        help="print a [[screen]] block from the current display, for screens.toml or an "
-             "aircraft profile",
+        help="print a [[screen]] block from the current display, for an aircraft profile "
+             "(or default.toml, if every aircraft has the page)",
         parents=[common],
     )
     add_image(template)
@@ -1404,7 +1469,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     profiles = sub.add_parser(
         "profiles",
-        help="list the aircraft profiles, and which one an aircraft would select",
+        help="list the profiles, and which pages an aircraft would be read with",
         parents=[common],
     )
     profiles.add_argument("--icao", help="an ICAO type code, as acf_ICAO reports it (e.g. E55P)")
@@ -1432,7 +1497,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     migrate = sub.add_parser(
         "migrate-config",
-        help="add settings this version has to an existing config.toml, and drop ones it no longer has",
+        help="bring an existing config.toml, labels.txt and the shipped profiles up to date "
+             "with this version",
         parents=[common],
     )
     migrate.add_argument(

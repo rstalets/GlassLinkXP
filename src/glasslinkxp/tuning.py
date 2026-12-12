@@ -73,8 +73,8 @@ def load_truth(path: str | Path) -> list[TuningCase]:
         expect = { 1 = "0", 6 = "6", 7 = "7" }   # 1-indexed cell -> label
 
     A relative ``dir`` is resolved against the truth file's own folder, the
-    same rule ``[ocr] screens_file`` and ``labels_file`` use, so a truth file
-    can be checked in next to the captures it describes and moved as a unit.
+    same rule ``[ocr] labels_file`` uses, so a truth file can be checked in
+    next to the captures it describes and moved as a unit.
     """
     import tomllib
 
@@ -520,12 +520,10 @@ def _ladder_toml(ladder: Sequence[tuple[float, float]]) -> str:
 
 
 def result_block(candidate: Candidate) -> str:
-    """The ``[tuning_result]`` block ``tune`` prints, and the GUI parses back.
+    """The ``[tuning_result]`` block ``tune`` prints.
 
-    Deliberately just valid TOML -- ``tomllib`` parses it directly rather
-    than a hand-rolled pattern, since these are exactly the values the
-    Settings form already edits, and a second notation for them would be one
-    more way to disagree with the file they end up in.
+    Valid TOML, with the names ``[ocr]`` has for them, so that the lines can be
+    copied into config.toml as they are.
     """
     return "\n".join([
         "[tuning_result]",
@@ -596,8 +594,8 @@ def format_report(result: TuningResult) -> str:
                     "only thing that says whether the glyph arrived intact. A counter that "
                     "closes up or a stroke that breaks during thresholding is a different "
                     "problem from a glyph too small to carry its shape, and they do not have "
-                    "the same fix. Page lookup (screens.toml) exists for the second: the "
-                    "transponder keypad is a fixed layout, so a digit that cannot be "
+                    "the same fix. Page lookup (a [[screen]] page in a profile) exists for "
+                    "the second: the transponder keypad is a fixed layout, so a digit that cannot be "
                     "recognised can be looked up instead."
                 )
         if best.fixed == 0:
@@ -634,7 +632,7 @@ def format_report(result: TuningResult) -> str:
                     "the search preferring a global change to a rung -- there was no rung."
                 )
 
-    lines += ["", "  Settings found (also what the GUI's Save button reads):", ""]
+    lines += ["", "  Settings found (copy the lines into [ocr] in config.toml):", ""]
     lines.append(result_block(result.best.candidate))
     lines.append("")
     return "\n".join(lines)

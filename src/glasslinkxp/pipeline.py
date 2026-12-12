@@ -10,8 +10,9 @@ from typing import Iterable
 import numpy as np
 
 from .color import BLACK, background_name, classify_cell
-from .config import AppConfig, DisplayConfig, RadioRegion
+from .config import AppConfig, DisplayConfig, RadioRegion, profiles_directory
 from .ocr import CellResult, SoftkeyReader
+from .profiles import default_library
 from .radios import RadioReading, detail_message
 from .radios import measure as measure_radio
 from .screens import ScreenLibrary
@@ -157,8 +158,10 @@ class DisplayPipeline:
         self.display = display
         self.reader = reader
         self.app = app
+        #: The pages to look up in. The default ones unless the caller passed
+        #: some; ``aircraft.ProfileTracker`` swaps in the loaded aircraft's.
         self.screens = (
-            screens if screens is not None else ScreenLibrary.load(reader.config.screens_file)
+            screens if screens is not None else default_library(profiles_directory(app))
         )
         self._previous_cells: list[np.ndarray] | None = None
         self._previous_results: list[CellResult] | None = None
@@ -179,8 +182,7 @@ class DisplayPipeline:
         if self.reader.config.screen_confidence <= 0:
             return "disabled (ocr.screen_confidence = 0)"
         if not len(self.screens):
-            source = self.screens.source or self.reader.config.screens_file
-            return f"no page definitions loaded from {source}"
+            return f"no page definitions loaded from {self.screens.source or 'anywhere'}"
 
         # Nothing to help, so do not go looking for a page. Identification only
         # ever serves cells that read below the threshold; when every cell is
@@ -236,8 +238,10 @@ class DisplayPipeline:
             parts.append(f"replaced {replaced}")
         if confirmed:
             parts.append(f"confirmed {confirmed}")
+        tier = self.screens.tier_of(screen)
         return (
-            f"matched {screen.name!r} on cells {sorted(screen.match)}; "
+            f"matched {screen.name!r}{f' ({tier})' if tier else ''} "
+            f"on cells {sorted(screen.match)}; "
             + ("; ".join(parts) if parts else "no low-confidence cells to act on")
         )
 
