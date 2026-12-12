@@ -1,4 +1,4 @@
-"""The Monitor tab's board reads the daemon's own log lines.
+"""The Monitor page's board reads the daemon's own log lines.
 
 That coupling is only safe while the two agree, so the round trip is tested
 against ``main._format_row`` itself rather than against a copied sample: change
@@ -163,105 +163,9 @@ def test_an_ordinary_line_says_nothing_about_health():
     assert logparse.parse_health("18:04:11 INFO    glasslinkxp: [pfd] 1:INSET") is None
 
 
-# -- the window list -------------------------------------------------------
-#
-# The Find windows tab reads `list-windows` output, and that parser lived in
-# tabs.py with its quotes typed in by hand. WindowInfo.__str__ formats the
-# class and title with repr(), which uses double quotes as soon as the string
-# contains a single one -- so a window called "Cirrus SR22's PFD" did not
-# match, and the user was told "No windows matched" with the line visible in
-# the pane above. Tested here the way the label rows are: by formatting a real
-# WindowInfo and reading it back, never from a sample typed into the test.
-
-
-def _window(title="G1000 PFD", class_name="X-System", x=0, y=0):
-    from glasslinkxp.capture import WindowInfo
-
-    return WindowInfo(hwnd=0x10F42, title=title, class_name=class_name,
-                      width=1288, height=832, pid=1234, x=x, y=y)
-
-
-def _listed(window):
-    """The line `cmd_list_windows` prints for a window, indent and all."""
-    return f"  {window}"
-
-
-def test_a_window_round_trips():
-    window = _window()
-    parsed = logparse.parse_window(_listed(window))
-    assert parsed is not None
-    assert parsed.title == window.title
-    assert parsed.class_name == window.class_name
-    assert parsed.pid == window.pid
-    assert parsed.width == window.width
-    assert parsed.height == window.height
-    assert parsed.size == f"{window.width}x{window.height}"
-    assert parsed.hwnd == f"0x{window.hwnd:08X}"
-
-
-@pytest.mark.parametrize("title", [
-    "G1000 PFD",
-    "Cirrus SR22's PFD",          # repr switches to double quotes for this one
-    'a "quoted" window',
-    """both ' and " in one title""",
-    "C:\\Users\\pilot\\X-Plane 12",
-    "Ünïcöde ✈",
-    "trailing spaces   ",
-    "",
-])
-def test_every_kind_of_title_survives_the_round_trip(title):
-    window = _window(title=title)
-    parsed = logparse.parse_window(_listed(window))
-    assert parsed is not None, f"{window} did not parse"
-    assert parsed.title == title
-
-
-@pytest.mark.parametrize("x, y", [
-    (0, 0),
-    (1920, 0),
-    (-1920, 0),        # a monitor placed to the left of the primary one
-    (-1920, -180),     # ...and above it, which is the ordinary way to align
-    (2560, 1440),      # two monitors of different heights
-])
-def test_a_windows_position_round_trips(x, y):
-    """Including the negative coordinates a second monitor is addressed by.
-
-    Window management reports where it put a window by listing it again, so a
-    position the parser drops is a position the Find windows tab cannot show --
-    and the monitor most likely to be involved is the second one, whose origin
-    is negative for every arrangement that puts it left of or above the primary.
-    """
-    window = _window(x=x, y=y)
-    parsed = logparse.parse_window(_listed(window))
-    assert parsed is not None, f"{window} did not parse"
-    assert (parsed.x, parsed.y) == (x, y)
-    assert parsed.position == f"{x},{y}"
-
-
-def test_a_class_name_with_a_quote_survives_too():
-    window = _window(class_name="X-Plane's window class")
-    parsed = logparse.parse_window(_listed(window))
-    assert parsed is not None
-    assert parsed.class_name == window.class_name
-
-
-@pytest.mark.parametrize("line", [
-    "",
-    "12 of 40 visible top-level windows",
-    "18:04:11 INFO    glasslinkxp: [pfd] 1:INSET",
-    "hwnd=0x1 pid=2 3x4 class='X' title=unquoted",
-])
-def test_lines_that_are_not_windows_are_ignored(line):
-    assert logparse.parse_window(line) is None
-
-
 # -- the one-shot commands' output -----------------------------------------
 #
-# The Calibrate, Colours and Pages tabs each read a command's printed output.
-# Those parsers used to live in tabs.py with a sample of the format typed into
-# a comment beside them, which is how the window-list parser came to disagree
-# with the producer for two years' worth of aircraft names. Here they are fed
-# from the commands themselves: the tests run the real subcommand over the
+# Fed from the commands themselves: the tests run the real subcommand over the
 # synthetic frames and parse exactly what it printed.
 
 
@@ -282,83 +186,67 @@ def _run(capsys, argv):
     return capsys.readouterr().out.splitlines()
 
 
-def test_the_suggested_geometry_is_read_from_calibrate(frames, tmp_path, capsys):
-    lines = _run(capsys, ["calibrate", "--image", str(frames / "pfd_menu.png"),
-                          "--out", str(tmp_path)])
-    suggested = logparse.parse_calibration(lines)
-
-    assert "pfd" in suggested, "\n".join(lines)
-    for key in logparse.DETECTED_KEYS:
-        assert 0.0 <= suggested["pfd"][key] <= 1.0
-
-
-def test_a_display_whose_strip_was_not_found_is_not_suggested():
-    """calibrate prints a sentence instead of numbers, and a button offering
-    to apply nothing is worse than a button that stays off."""
-    assert logparse.parse_calibration([
-        "[pfd] frame 1288x832 source=image:x.png",
-        "  auto-detect: no dark softkey band found; set the geometry by hand",
-    ]) == {}
-
-
-def test_the_colour_table_is_read_from_dump_colors(frames, capsys):
-    lines = _run(capsys, ["dump-colors", "--image", str(frames / "alerts.png")])
-    rows = logparse.parse_colors(lines)
-
-    assert len(rows) == 24, "\n".join(lines)  # both displays, twelve cells each
-    assert {row.display for row in rows} == {"pfd", "mfd"}
-    assert [row.cell for row in rows[:12]] == list(range(1, 13))
-    for row in rows:
-        assert row.name in BACKGROUND_NAMES.values()
-        assert row.background in BACKGROUND_NAMES
-        assert len(row.bgr) == 3 and len(row.hsv) == 3
-
-
-def test_the_colours_read_back_are_the_ones_the_command_measured(frames, tmp_path, capsys):
-    """The JSON the command writes for a bug report is the same measurement,
-    so the two have to agree cell for cell."""
-    import json
-
-    out = tmp_path / "colors.json"
-    lines = _run(capsys, ["dump-colors", "--image", str(frames / "alerts.png"),
-                          "--json", str(out)])
-    rows = logparse.parse_colors(lines)
-    records = json.loads(out.read_text(encoding="utf-8"))
-
-    assert len(rows) == len(records)
-    for row, record in zip(rows, records):
-        assert (row.display, row.cell) == (record["display"], record["cell"])
-        assert list(row.bgr) == record["bgr"]
-        assert list(row.hsv) == record["hsv"]
-        assert row.background == record["background"]
-        assert row.name == record["name"]
-
-
-def test_the_screen_block_is_read_from_screen_template(frames, capsys):
-    import tomllib
+def test_a_page_is_read_from_screen_template(frames, capsys):
+    """Its labels, the keys it proposes, and the ones to check -- which are
+    the labels it read below the floor, none of them proposed."""
+    from glasslinkxp.config import OcrConfig
+    from glasslinkxp.screens import MATCH_CELLS
 
     lines = _run(capsys, ["screen-template", "--image", str(frames / "xpdr.png"),
                           "--display", "pfd", "--name", "xpdr-code"])
-    block = logparse.parse_screen_block(lines)
+    page = logparse.parse_page(lines)
 
-    assert block, "\n".join(lines)
-    assert block[0].strip() == "[[screen]]"
-    assert block[-1].strip(), "trailing blank lines belong to the file, not the block"
-    # What the Pages tab appends has to be a page the daemon can read back.
-    parsed = tomllib.loads("\n".join(block))
-    assert parsed["screen"][0]["name"] == "xpdr-code"
-    assert parsed["screen"][0]["display"] == "pfd"
-    # A few keys identify the page and the rest are labels: a recorded page
-    # matched on every confident key goes unfound whenever one of them dips.
-    from glasslinkxp.screens import MATCH_CELLS
-
-    match, labels = parsed["screen"][0]["match"], parsed["screen"][0]["labels"]
-    assert 1 <= len(match) <= MATCH_CELLS
-    assert set(labels) > set(match)
+    assert page is not None, "\n".join(lines)
+    assert page.labels[12] == "BACK"
+    assert 1 <= len(page.match) <= MATCH_CELLS
+    assert page.match < set(page.labels)
+    assert not page.match & set(page.shaky)
+    assert len(page.shaky) == sum("cell " in line and " at " in line for line in lines)
+    assert all(sure < OcrConfig().screen_match_confidence for sure in page.shaky.values())
 
 
-def test_output_with_no_block_in_it_gives_nothing():
-    assert logparse.parse_screen_block(["reading pfd...", "nothing to say"]) == []
+def test_a_page_with_a_shaky_key_says_which(frames, capsys, tmp_path):
+    """The floor put above what OCR reports, so that every key is in doubt."""
+    config = tmp_path / "config.toml"
+    config.write_text("[ocr]\nscreen_match_confidence = 100.0\n", encoding="utf-8")
+    lines = _run(capsys, ["-c", str(config), "screen-template", "--image",
+                          str(frames / "pfd_menu.png"), "--display", "pfd", "--name", "x"])
+    page = logparse.parse_page(lines)
+    assert page.shaky and set(page.shaky) >= set(page.labels) - page.match
+
+
+def test_a_log_line_in_the_middle_of_a_page_does_no_harm(frames, capsys):
+    lines = _run(capsys, ["screen-template", "--image", str(frames / "xpdr.png"),
+                          "--display", "pfd", "--name", "xpdr-code"])
+    noisy = [part for line in lines for part in (line, PREFIX + "labels = { something }")]
+    assert logparse.parse_page(noisy) == logparse.parse_page(lines)
+
+
+def test_output_with_no_page_in_it_gives_nothing():
+    assert logparse.parse_page(["reading pfd...", "nothing to say"]) is None
+
+
+# -- why a command failed ----------------------------------------------------
+
+
+def test_the_reason_a_command_failed_is_the_error_it_logged(caplog):
+    """Laid out by main's own format, as a child's output arrives."""
+    import logging
+
+    from glasslinkxp.main import LOG_DATEFMT, LOG_FORMAT, main
+
+    assert main(["calibrate", "--image", "no-such-file.png", "--out", "nowhere"]) == 2
+    formatter = logging.Formatter(LOG_FORMAT, LOG_DATEFMT)
+    lines = [formatter.format(record) for record in caplog.records]
+    reason = logparse.failure_reason([*lines, PREFIX + "closing"])
+    assert reason == "image path does not exist: no-such-file.png"
+
+
+def test_a_traceback_ends_with_its_reason():
+    assert logparse.failure_reason(
+        ["Traceback (most recent call last):", '  File "x.py", line 1', "KeyError: 'pfd'", ""]
+    ) == "KeyError: 'pfd'"
+    assert logparse.failure_reason([]) == ""
 
 
 # -- the waiting daemon's state lines ------------------------------------------
@@ -500,6 +388,7 @@ def _profile_log_lines(tmp_path, identities, profile_keys=("phenom300",)):
 
     folder = tmp_path / "profiles"
     folder.mkdir(exist_ok=True)
+    (folder / "default.toml").write_text("", encoding="utf-8")
     for key in profile_keys:
         (folder / f"{key}.toml").write_text(
             '[aircraft]\nicao = ["E55P"]\nacf = ["Phenom"]\n', encoding="utf-8")
@@ -528,7 +417,7 @@ def _profile_log_lines(tmp_path, identities, profile_keys=("phenom300",)):
 
     reader = Reader()
     now = [0.0]
-    tracker = ProfileTracker([Pipeline()], None, folder, reader=reader, clock=lambda: now[0])
+    tracker = ProfileTracker([Pipeline()], folder, reader=reader, clock=lambda: now[0])
     handler = Keep(level=logging.INFO)
     logger = logging.getLogger("glasslinkxp.aircraft")
     old_level = logger.level
@@ -587,6 +476,7 @@ def test_an_ambiguous_pair_is_read_back_as_the_default_pages(tmp_path):
     parsed = logparse.parse_profile_line(line)
     assert parsed.outcome == logparse.PROFILE_AMBIGUOUS
     assert parsed.profile is None and parsed.icao == "E55P"
+    assert "phenom-a" in parsed.tied and "phenom-b" in parsed.tied
 
 
 @pytest.mark.parametrize("line", [
@@ -672,30 +562,6 @@ def test_a_display_key_with_dots_and_dashes_survives_the_radio_line():
     assert logparse.parse_radio_line(line) == logparse.RadioLine("com", 2, "co-pilot.pfd_2")
 
 
-def test_the_minus_v_radio_line_is_read_back_from_a_real_pipeline(reader):
-    import logging
-
-    from glasslinkxp import synth
-    from glasslinkxp.config import from_mapping
-    from glasslinkxp.pipeline import DisplayPipeline
-
-    config = from_mapping({"radios": synth.radio_region_tables("pfd")})
-    pipeline = DisplayPipeline(config.display("pfd"), reader, config)
-    frames = [synth.render_menu("radios", radios={"com": 1, "nav": 2}),
-              synth.render_menu("radios", radios={"com": (1, 2), "nav": 0})]
-    lines = _logged("glasslinkxp.pipeline", logging.DEBUG,
-                    lambda: [pipeline.process(frame) for frame in frames])
-    details = [d for d in map(logparse.parse_radio_detail, lines) if d is not None]
-    assert [(d.display, d.box, d.row) for d in details] == [
-        ("pfd", "nav", 2), ("pfd", "com", 1), ("pfd", "nav", 0), ("pfd", "com", 0),
-    ]
-    assert details[1].fractions[0] > 0.05 and details[1].fractions[1] == 0.0
-    assert details[1].reason == "row 1 is cyan and row 2 is not"
-    assert details[3].reason.startswith("both rows have cyan")
-    # And the -v line is not mistaken for the INFO one, or the other way round.
-    assert all(logparse.parse_radio_line(line) is None for line in lines)
-
-
 def test_the_radio_dump_is_read_back_from_the_real_command(tmp_path, capsys):
     import cv2
     import tomli_w
@@ -746,4 +612,3 @@ def test_a_radio_dump_cut_short_keeps_what_it_measured():
 ])
 def test_lines_that_are_not_radio_answers_are_ignored(line):
     assert logparse.parse_radio_line(line) is None
-    assert logparse.parse_radio_detail(line) is None

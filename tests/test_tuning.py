@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 from glasslinkxp.config import OcrConfig
-from glasslinkxp.gui import configio
 from glasslinkxp.ocr import CellResult
 from glasslinkxp.tuning import (
     Candidate,
@@ -70,22 +69,15 @@ def test_load_truth_rejects_no_cases(tmp_path):
         load_truth(truth)
 
 
-def test_gui_written_truth_file_loads_back(tmp_path):
-    """The GUI writes this file without importing tuning.py at all (it must
-    not pull cv2/Tesseract into the window process) -- so what it produces is
-    checked against the real loader here instead."""
-    cases = [
-        {"dir": str(tmp_path / "page1"), "display": "pfd", "expect": {1: "0", 6: "6"}},
-        {"dir": str(tmp_path / "page2"), "display": "mfd", "expect": {3: "PROC"}},
-    ]
+def test_load_truth_reads_each_case(tmp_path):
     truth = tmp_path / "truth.toml"
-    truth.write_text(configio.dumps_truth(cases), encoding="utf-8")
-
+    truth.write_text(
+        '[[case]]\ndir = "page1"\ndisplay = "pfd"\nexpect = { 1 = "0", 6 = "6" }\n'
+        '[[case]]\ndir = "page2"\ndisplay = "mfd"\n[case.expect]\n3 = "PROC"\n',
+        encoding="utf-8")
     loaded = load_truth(truth)
-    assert [c.dir for c in loaded] == [tmp_path / "page1", tmp_path / "page2"]
-    assert loaded[0].display == "pfd"
-    assert loaded[0].expect == {1: "0", 6: "6"}
-    assert loaded[1].expect == {3: "PROC"}
+    assert [(c.dir.name, c.display, c.expect) for c in loaded] == [
+        ("page1", "pfd", {1: "0", 6: "6"}), ("page2", "mfd", {3: "PROC"})]
 
 
 # ---------------------------------------------------------------------------
@@ -210,10 +202,8 @@ def test_search_reports_success_when_everything_already_reads_correctly():
     assert result.best.regressed == 0
 
 
-def test_result_block_is_valid_toml_the_gui_can_read_back():
+def test_result_block_is_valid_toml():
     import tomllib
-
-    from glasslinkxp.gui.logparse import parse_tuning_result
 
     candidate = Candidate(psm=8, method="adaptive", upscale=6.0, ladder=((0.0, 0.0), (0.5, 1.0)))
     block = result_block(candidate)
@@ -222,9 +212,6 @@ def test_result_block_is_valid_toml_the_gui_can_read_back():
         "psm": 8, "threshold": "adaptive", "upscale": 6.0,
         "sharpen_ladder": [[0.0, 0.0], [0.5, 1.0]],
     }
-    # and the GUI's own parser, fed the block the way `tune`'s stdout carries it
-    lines = block.splitlines() + ["", "trailing prose the GUI must not swallow"]
-    assert parse_tuning_result(lines) == parsed
 
 
 def test_the_search_sees_both_polarities_and_the_pipeline_reads_them_in_that_order():

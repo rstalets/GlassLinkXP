@@ -1,19 +1,19 @@
-"""The window: shared state, the child processes, and the frame around the tabs.
+"""The window: shared state, the child processes, and the frame around the pages.
 
-Everything that more than one tab needs lives here -- which config file is
-open, whether we are reading a live window or a folder of PNGs, and the two
-child processes. The tabs themselves are in ``tabs.py``; the menu and the
-page they sit in are ``widgets.NavMenu`` and ``widgets.PageBook``.
+Everything that more than one page needs lives here -- the configuration and
+how it is saved, the profiles, the log, what the daemon has said -- and the two
+child processes. The pages themselves are in ``tabs.py`` and
+``aircraftpage.py``.
 
-Two children, never one: the daemon (``run``) is long lived and runs for as
-long as the window is open, while every other command is a one-shot that
-finishes on its own. Sharing a single slot between them would mean pressing
-"Take a picture" silently killed the running daemon.
+Two children, never one: the daemon (``run``) runs for as long as the window is
+open, while every other command is a one-shot that finishes on its own. Sharing
+a slot would mean taking a picture stopped the daemon.
 
-The daemon is started when the window opens and runs until it quits: there
-is no Start button. It waits for X-Plane on its own, attaches as the pop-outs
-appear, and publishes whenever it is reading. A change to the configuration
-file restarts it, because the daemon reads the file once, when it starts.
+The daemon is started when the window opens and runs until it quits: there is
+no Start button. It waits for X-Plane on its own and attaches as the pop-outs
+appear. A change to the configuration restarts it, because it reads the file
+once, when it starts -- and that goes for a change made in an editor too, which
+is why the files are watched rather than offered a Reload button.
 """
 
 from __future__ import annotations
@@ -21,17 +21,27 @@ from __future__ import annotations
 import logging
 import queue
 import sys
+import threading
+import time
 import tkinter as tk
 import traceback
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable
+from tkinter import messagebox, ttk
+from typing import Any
 
-from ..config import ConfigError
-from . import ICON_ICO, ICON_PNG, autostart, commands, configio, prefs, status, theme, titlebar, tray
-from .logparse import classify
-from .runner import CommandRunner, Event, Failed, Finished, Line, Started
-from .widgets import NavMenu, OutputPane, PageBook, Pill, Section, StatusBar
+from ..config import AppConfig, ConfigError, default_config
+from ..profiles import ProfileSet
+from . import ICON_ICO, ICON_PNG, autostart, commands, configio, painting, prefs, profileio
+from . import status, theme, titlebar, tray
+from .pictures import Pictures
+from .logparse import CAPTURING, classify, failure_reason
+from .page import open_file
+from .runner import CommandRunner, Event, Failed, Finished, Line
+from .theme import px
+from .widgets import Field, Log, NavMenu, PageBook, Pill, StatusBar
 
 LOG = logging.getLogger("glasslinkxp.gui")
 
@@ -40,20 +50,49 @@ LOG = logging.getLogger("glasslinkxp.gui")
 #: draining itself is not what the main thread spends its time on.
 POLL_MS = 50
 
+#: How often the files somebody may be editing are looked at.
+WATCH_SECONDS = 2.0
+
 TITLE = "GlassLinkXP"
 
 #: "Use the real one": a sentinel, because None already means "no registry".
 _DEFAULT: Any = object()
 
+#: The window as designed, at 100% scaling. The smallest still fits a
+#: 1920x1080 screen at 175%, which has 1097x617 of these pixels.
+SIZE = (1160, 760)
+SMALLEST = (880, 540)
+#: Below this width the menu folds to its icons by itself.
+NARROW = 1000
+
+
+def why_not(exc: Exception) -> str:
+    """An exception as something to show. A ``ConfigError`` is a sentence written
+    for the user; a string where a number belongs comes back as a ``TypeError``,
+    which needs its class to make any sense."""
+    if isinstance(exc, (ConfigError, configio.ConfigIoError)):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
+
+
+@dataclass
+class Task:
+    """A one-shot command, waiting its turn or running."""
+
+    spec: commands.CommandSpec
+    values: dict[str, Any]
+    #: Told whether it worked, and every line it printed.
+    done: Callable[[bool, list[str]], None] | None = None
+    lines: list[str] = field(default_factory=list)
+
 
 class GuiApp:
-    """The application. Owns the root window; tabs are given a reference to it."""
+    """The application. Owns the root window; pages are given a reference to it."""
 
     def __init__(self, root: tk.Tk, config_path: str | Path | None = None, *,
                  tray_backend: tray.BackendFactory | None = None,
                  background: bool = False,
-                 registry: autostart.Registry | None = _DEFAULT,
-                 sections: tuple[Section, ...] = ()) -> None:
+                 registry: autostart.Registry | None = _DEFAULT) -> None:
         self.root = root
         self.prefs = prefs.load()
         self.project_root = prefs.project_root()
@@ -61,32 +100,28 @@ class GuiApp:
         self.config_path: Path | None = prefs.resolve_config_path(
             config_path, self.prefs.get("config_path"), self.project_root
         )
-        #: No config file found on launch: this is a first run, and the window
-        #: opens on Setup. Read once at startup -- it describes how this
-        #: session started, and the file made for it below does not undo that.
-        self.first_run = self.config_path is None
         self.document: dict[str, Any] = {}
-        self._config_listeners: list[Callable[[], None]] = []
+        #: The document as the daemon reads it, or the defaults while the file
+        #: is one the daemon would refuse.
+        self.config: AppConfig = default_config()
+        #: Every profile file as the daemon would read it.
+        self.profiles = ProfileSet(self.project_root / "profiles")
 
         # The daemon is started with `run --stop-on-eof` (commands.RUN), so its
         # stdin is a pipe this process holds: closing it is Stop, and if this
         # process dies the OS closes it and the daemon stops too.
         self.daemon = CommandRunner("daemon", stop_by_closing_stdin=True)
         self.task = CommandRunner("command")
-        self._task_pane: OutputPane | None = None
-        self._task_lines: list[str] = []
-        self._task_done: Callable[[int, list[str]], None] | None = None
+        self._task: Task | None = None
+        self._waiting: deque[Task] = deque()
+        #: Everything the daemon and the one-shots print; the Monitor page shows it.
+        self.log = Log()
+        self.pictures = Pictures(self)
         self._daemon_sink: Callable[[Event], None] | None = None
-        #: What the running daemon has said about itself -- X-Plane and the
-        #: windows, the aircraft profile, the NAV/COM rows. Fed by the Monitor tab,
-        #: which owns the daemon's output; read by every tab that shows any of
-        #: it and by the tray, so none of them parses the log a second time.
+        #: What the running daemon has said about itself. Fed by the Monitor
+        #: page, which owns the daemon's output; read by every page that shows
+        #: any of it and by the tray, so none of them parses the log again.
         self.daemon_status = status.DaemonStatus()
-        self._status_listeners: list[Callable[[], None]] = []
-        #: Told when a profile file is created or saved, so every tab listing
-        #: profiles re-reads the folder -- without the whole-window refresh a
-        #: config change sets off, which would discard other tabs' unsaved work.
-        self._profile_listeners: list[Callable[[], None]] = []
         #: How many times an event handler has raised inside the poll loop,
         #: and the last traceback. Kept because the loop deliberately carries
         #: on afterwards: without a count, "the log went strange for a moment"
@@ -105,6 +140,7 @@ class GuiApp:
         self.daemon_offline = False
         #: Set by :meth:`restart_daemon`: start again once the stop finishes.
         self._restart_pending = False
+        self._stopping = False
 
         #: Requests from other threads -- the tray icon's menu, and a second
         #: launch asking this window to come forward -- as action names.
@@ -112,15 +148,16 @@ class GuiApp:
         #: because nothing on another thread may touch Tk, ``root.after``
         #: included. See ``tray.py``.
         self.actions: queue.Queue[str] = queue.Queue()
-        #: ``gui --tray``: opened hidden, monitoring. Describes how this
-        #: session started, like ``first_run``; ``build`` acts on it.
+        #: ``gui --tray``: opened hidden, monitoring; ``build`` acts on it.
         self.background = background
         #: The window is withdrawn into the tray (or waiting for it to appear).
         self.window_hidden = False
-        #: Why the config file could not be read on the last load, or "".
-        #: A background launch will not start the daemon over one, because the
-        #: Monitor tab would validate the built-in defaults standing in for it.
+        #: Why the config file could not be read on the last load, or "". The
+        #: daemon is not started over one: the defaults stand in for it here,
+        #: but the daemon would read the file.
         self.config_error = ""
+        self._watched: dict[str, Any] = {}
+        self._watch_due = 0.0
         self.tray: tray.TrayController | None = (
             tray.TrayController(tray_backend, self.post_action) if tray_backend else None
         )
@@ -140,48 +177,43 @@ class GuiApp:
         #: the tray -- Windows ends a hidden process at logoff without asking
         #: it first, so on_close is not a place to rely on.
         self.close_to_tray = tk.BooleanVar(value=bool(self.prefs.get("close_to_tray")))
-        self.config_display = tk.StringVar(value="")
 
-        self._build(sections)
-        if self.first_run:
+        self._build()
+        if self.config_path is None:
             # The built-in defaults are a working calibration for the default
-            # pop-out size, so a first run needs a file to save into, not a
-            # walkthrough to make one: write it quietly, from the example.
+            # pop-out size, so a first run needs a file to save into, and
+            # nothing asked: write it from the example.
             self.create_config(self.project_root / "config.toml")
-        self.load_config(quiet=True)
+        self.load_config()
         self.root.after(POLL_MS, self._poll)
 
     # -- layout --------------------------------------------------------------
 
-    def _build(self, sections: tuple[Section, ...]) -> None:
+    def _build(self) -> None:
         self.root.title(TITLE)
         # Held on self: Tk drops an image Python no longer references, and
         # the icon would go blank.
         self.icon_image = set_window_icon(self.root)
-        self.root.minsize(980, 660)
-        geometry = str(self.prefs.get("window") or "")
-        if geometry:
-            try:
-                self.root.geometry(geometry)
-            except tk.TclError:
-                pass
+        screen = (self.root.winfo_screenwidth() - px(40), self.root.winfo_screenheight() - px(80))
+        self.root.minsize(*(min(px(size), room) for size, room in zip(SMALLEST, screen)))
+        try:
+            self.root.geometry(str(self.prefs.get("window") or "x".join(
+                str(min(px(size), room)) for size, room in zip(SIZE, screen))))
+        except tk.TclError:
+            pass
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Map>", self._on_map, add="+")
 
-        # The window's own title bar carries the name (and, on Windows, is
-        # drawn in this same colour -- see titlebar.py), so the header below
-        # it holds only the menu button and the two pills.
-        header = tk.Frame(self.root, background=theme.CHROME, height=48)
+        header = tk.Frame(self.root, background=theme.CHROME)
         header.pack(fill="x", side="top")
         self.menu_button = tk.Label(header, text="\u2630", font=theme.ICON_FONT,
                                     background=theme.CHROME, foreground=theme.TEXT,
-                                    padx=14, pady=8, cursor="hand2")
+                                    padx=px(16), pady=px(9), cursor="hand2")
         self.menu_button.pack(side="left")
         self.menu_button.bind("<Button-1>", lambda _e: self.toggle_menu())
         self.state_pill = Pill(header)
-        self.state_pill.pack(side="right", padx=(6, 14), pady=8)
+        self.state_pill.pack(side="right", padx=(px(6), px(14)))
         self.aircraft_pill = Pill(header)
-        self.aircraft_pill.pack(side="right", pady=8)
 
         # Packed before the body, and that order is load-bearing: pack gives
         # space in packing order, so the status bar must claim its strip along
@@ -189,45 +221,83 @@ class GuiApp:
         self.status = StatusBar(self.root)
         self.status.pack(fill="x", side="bottom")
 
-        body = ttk.Frame(self.root)
-        body.pack(fill="both", expand=True)
-        self.menu = NavMenu(body, sections, on_select=self.show_section)
-        self.menu.pack(side="left", fill="y")
-        self.pages = PageBook(body, sections, on_change=self._page_changed)
-        self.pages.pack(side="left", fill="both", expand=True)
-        self.menu.set_collapsed(bool(self.prefs.get("menu_collapsed")))
+        self._body = tk.Frame(self.root, background=theme.BG)
+        self._body.pack(fill="both", expand=True)
+        self.pages = PageBook(self._body, on_change=lambda: self.menu.set_active(
+            self.pages.current))
+        self.pages.pack(side="right", fill="both", expand=True)
+
+    def add_pages(self, pages: list) -> None:
+        self.menu = NavMenu(self._body, [(p.key, p.title, p.icon) for p in pages],
+                            on_select=self.show_page)
+        self.menu.pack(side="left", fill="y", before=self.pages)
+        for page in pages:
+            self.pages.add(page.key, page)
+        #: Whether the user folded the menu, as against the window being narrow.
+        self._folded = bool(self.prefs.get("menu_collapsed"))
+        self.menu.set_collapsed(self._folded)
+        self._body.bind("<Configure>", self._fold_if_narrow)
         self._show_header()
 
+    def _fold_if_narrow(self, event: tk.Event) -> None:
+        wanted = self._folded or event.width < px(NARROW)
+        if wanted != self.menu.collapsed:
+            self.menu.set_collapsed(wanted)
+
     def _on_map(self, event: tk.Event) -> None:
-        """The window came on screen: have Windows draw its title bar dark."""
+        """The window came on screen: set how Windows is to draw it."""
         # A binding on the root is also run for every child's Map.
         if event.widget is not self.root:
             return
         try:
             titlebar.apply(self.root, theme.CHROME, theme.TEXT)
+            painting.repaint_only_what_changed(self.root)
         except Exception:  # noqa: BLE001 - a white title bar is no reason to fail
-            LOG.exception("could not set the title bar colour")
+            LOG.exception("could not set how the window is drawn")
 
     def toggle_menu(self) -> None:
         """The hamburger: fold the menu to its icons, or open it out again."""
         self.menu.set_collapsed(not self.menu.collapsed)
-        self.prefs["menu_collapsed"] = self.menu.collapsed
+        self._folded = self.prefs["menu_collapsed"] = self.menu.collapsed
 
-    def show_section(self, key: str) -> None:
-        self.pages.select(self.pages.first_of(key))
+    def show_page(self, key: str) -> None:
+        self.commit_typing()
+        self._safely(lambda: self.pages.show(key))
 
-    def select_tab(self, index: int) -> None:
-        self.pages.select(index)
+    def commit_typing(self) -> None:
+        """Take what is typed in the box with the focus as finished: the window
+        is about to show something else, and leaving a box is how it applies."""
+        try:
+            box = self.root.focus_get()
+        except KeyError:  # a drop-down's own list, which tkinter does not know
+            return
+        if isinstance(box, Field):
+            box.commit()
+        elif isinstance(box, ttk.Combobox):
+            box.event_generate("<FocusOut>")
 
-    def _page_changed(self) -> None:
-        self.menu.set_active(self.pages.section_of(self.pages.current_index()))
+    def _safely(self, action: Callable[[], None]) -> None:
+        """Run something of a page's. A page that fails must not take the window
+        with it: it would fail again, unseen, every time it was opened."""
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 - see above
+            self._poll_failed(exc)
+
+    def page(self, key: str):
+        return self.pages.pages[key]
 
     def _show_header(self) -> None:
         """The pills: which aircraft, and whether the labels are going out."""
         current = self.daemon_status
         self.state_pill.show(*self._state_words(current))
-        aircraft = current.aircraft_short()
-        self.aircraft_pill.show(f"\u2708  {aircraft}" if aircraft else "No aircraft")
+        aircraft = current.aircraft_text(self.profile_names())
+        if aircraft:
+            self.aircraft_pill.show(aircraft if len(aircraft) <= 40 else aircraft[:39] + "…")
+            if not self.aircraft_pill.winfo_manager():
+                self.aircraft_pill.pack(side="right")
+        else:
+            self.aircraft_pill.pack_forget()
 
     def _state_words(self, current: status.DaemonStatus) -> tuple[str, str]:
         if not current.running:
@@ -238,210 +308,245 @@ class GuiApp:
             return current.state_line(), theme.WARN
         if self.daemon_offline:
             return "Reading saved frames", theme.ACCENT
-        return ("Publishing" if self.publish.get() else "Watching"), theme.OK
+        return ("Sending labels", theme.OK) if self.publish.get() else (
+            "Not sending", theme.MUTED)
 
     # -- configuration -------------------------------------------------------
 
-    def on_config_changed(self, callback: Callable[[], None]) -> None:
-        self._config_listeners.append(callback)
-
     def notify_config_changed(self) -> None:
-        for callback in list(self._config_listeners):
-            callback()
+        self.refresh_profiles()
+        for page in self.pages.pages.values():
+            self._safely(page.changed)
         # The daemon reads the file once, when it starts; a running one would
-        # otherwise carry on with what the file said before.
+        # otherwise carry on with what the file said before. One that failed, or
+        # was not started over a broken file, may well work now.
         if self.daemon.is_running:
             self.restart_daemon()
+        elif self.pages.pages and not self.config_error and self.page("monitor").stopped_because:
+            self.request_start()
 
-    def load_config(self, quiet: bool = False) -> None:
-        """Re-read the config file into the editable document."""
-        if self.config_path is None:
-            self.document = configio.default_document()
-            self.config_error = ""
-            self.config_display.set("(no file -- built-in defaults)")
-            if not quiet:
-                self.set_status("No configuration file open. Using the built-in defaults.",
-                                "warning")
-            self.notify_config_changed()
-            return
-        try:
-            self.document = configio.read_document(self.config_path)
-        except configio.ConfigIoError as exc:
-            self.document = configio.default_document()
-            self.config_error = str(exc)
-            self.config_display.set(f"{self.config_path}  (could not be read)")
-            self.set_status(str(exc), "error")
-            self.notify_config_changed()
-            return
+    def load_config(self) -> None:
+        """Read the config file, and hand it to every page. The defaults stand in
+        for one the daemon would refuse."""
+        self._watched["config"] = self._signature(self.config_path)
         self.config_error = ""
-        self.config_display.set(str(self.config_path))
-        if not quiet:
-            self.set_status(f"Loaded {self.config_path}")
+        try:
+            document = (configio.read_document(self.config_path) if self.config_path
+                        else configio.default_document())
+            config = self._checked(document)
+        except Exception as exc:  # noqa: BLE001 - every failure is a message to show
+            document = configio.default_document()
+            config = self._checked(document)
+            self.config_error = why_not(exc)
+            self.set_status(self.config_error, "error")
+        self.document, self.config = document, config
+        self._remember_files("labels", "profiles")
         self.notify_config_changed()
 
-    def choose_config(self) -> None:
-        path = filedialog.askopenfilename(
-            parent=self.root, title="Open a configuration file",
-            initialdir=str(self.project_root),
-            filetypes=[("Configuration files", "*.toml"), ("All files", "*.*")],
-        )
-        if not path:
-            return
-        self.config_path = Path(path)
-        self.load_config()
-
-    def new_config(self) -> None:
-        """Create a config file, seeded from the documented example."""
-        path = filedialog.asksaveasfilename(
-            parent=self.root, title="Create a configuration file",
-            initialdir=str(self.project_root), initialfile="config.toml",
-            defaultextension=".toml",
-            filetypes=[("Configuration files", "*.toml"), ("All files", "*.*")],
-        )
-        if not path:
-            return
-        if self.create_config(Path(path)):
-            self.set_status(f"Created {self.config_path}.")
+    def _checked(self, document: Mapping[str, Any]) -> AppConfig:
+        """The document as the daemon would read it. Raises if it would not."""
+        return configio.validate(
+            document, base_dir=self.config_path.parent if self.config_path else None)
 
     def create_config(self, target: Path) -> bool:
-        """Write a new config file at ``target`` and open it. False on failure.
-
-        A first run makes one without asking where: every tab that writes a
-        setting degrades to "this is only set for now" with no file open, so
-        a window that did not make one would quietly discard the user's work.
-        """
+        """Write a new config file at ``target`` and use it. False on failure."""
         example = prefs.example_config()
         try:
-            if example is not None:
-                target.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
-            else:
-                configio.save(target, configio.default_document(), backup=False)
-        except OSError as exc:
-            messagebox.showerror(TITLE, f"Could not create {target}:\n{exc}", parent=self.root)
+            configio.write_text(target, configio.read_text(example) if example is not None
+                                else configio.dumps(configio.default_document()), backup=False)
+        except configio.ConfigIoError as exc:
+            self.set_status(str(exc), "error")
             return False
         self.config_path = target
-        self.load_config(quiet=True)
         return True
 
+    def save_settings(self, changes: Mapping[configio.Key, Any], said: str = "Saved.") -> bool:
+        """Change settings in config.toml, and nothing else in it.
+
+        The file is read again first, so what somebody has just saved from an
+        editor is built on rather than overwritten. What the daemon would
+        refuse is not written, and the status bar says why.
+        """
+        if self.config_path is None and not self.create_config(self.project_root / "config.toml"):
+            return False
+        try:
+            text = configio.read_text(self.config_path)
+            text = configio.change(text, configio.with_every_display(configio.loads(text),
+                                                                     changes))
+            document = configio.loads(text)
+            config = self._checked(document)
+            configio.write_text(self.config_path, text)
+        except Exception as exc:  # noqa: BLE001 - every failure is a message to show
+            self.set_status(f"Not saved: {why_not(exc)}", "error")
+            return False
+        self.document, self.config = document, config
+        self.config_error = ""
+        # All of it: what follows reads the other files again too.
+        self._remember_files()
+        self.set_status(said)
+        self.notify_config_changed()
+        return True
+
+    def open_config(self) -> None:
+        """The settings file, in the user's editor. A save there is noticed."""
+        if self.config_path is not None:
+            self.set_status(open_file(self.config_path), "error")
+
+    def learn_labels(self, labels: Iterable[str]) -> None:
+        """Make sure the vocabulary has ``labels``.
+
+        One it lacks still reads, but never as an exact match, so every attempt
+        there is gets made at it each time it changes.
+        """
+        path = configio.labels_path(self.document, self.config_path)
+        try:
+            if not configio.missing_labels(path, labels):
+                return
+            changes: dict[configio.Key, Any] = {}
+            if self.config_path is not None and not configio.get_in(
+                    self.document, ("ocr", "labels_file")):
+                path, changes = configio.own_labels_file(self.config_path)
+            configio.add_labels(path, labels)
+        except configio.ConfigIoError as exc:
+            self.set_status(str(exc), "error")
+            return
+        if changes:
+            self.save_settings(changes)
+        else:
+            self._remember_files("labels")
+            self.notify_config_changed()
+
     def config_argument(self) -> str | None:
-        """The ``-c`` value for a child, or None when no file is open."""
+        """The ``-c`` value for a child, or None when there is no file."""
         return str(self.config_path.resolve()) if self.config_path else None
 
-    def validate_document(self) -> str:
-        """An empty string if the current document is usable, else why not.
+    def config_problem(self) -> str:
+        """Why the daemon would refuse the configuration, or ""."""
+        return self.config_error
 
-        Every failure is a message to show, which is what the Settings tab's
-        three call sites of ``configio.validate`` already say for themselves.
-        This one used to catch ``ConfigError`` and ``ValueError`` only, and a
-        document can raise neither: a config file holding ``loop_hz = "12"``
-        -- a string where a number belongs, which the Raw file tab writes
-        through untouched -- reaches a comparison inside the daemon's own
-        validation and comes back out as a ``TypeError``. That escaped, Tk
-        caught it, and Start did nothing at all with no dialog to say why.
-
-        A ``ConfigError`` is a sentence written for the user, so it is shown
-        as it is. Anything else is a bug or a mistyped value, and its class is
-        worth having in front of whoever is reading the message.
-        """
-        try:
-            base = self.config_path.parent if self.config_path else None
-            configio.validate(self.document, base_dir=base)
-        except ConfigError as exc:
-            return str(exc)
-        except Exception as exc:  # noqa: BLE001 - every failure is a message to show
-            return f"{type(exc).__name__}: {exc}"
-        return ""
+    def all_display_keys(self) -> list[str]:
+        """Every display there is, in the file's order. What the daemon checks a
+        profile against: one that is not used is still a display."""
+        return [display.key for display in self.config.displays]
 
     def display_keys(self) -> list[str]:
-        displays = self.document.get("display")
-        if isinstance(displays, dict) and displays:
-            return [key for key in displays]
-        return ["pfd", "mfd"]
+        """The displays in use, in the file's order."""
+        return [display.key for display in self.config.active_displays]
 
-    # -- file pickers --------------------------------------------------------
+    # -- profiles ------------------------------------------------------------
 
-    def choose_image_file(self) -> None:
-        path = filedialog.askopenfilename(
-            parent=self.root, title="Choose a PNG to read frames from",
-            initialdir=str(self.project_root),
-            filetypes=[("PNG images", "*.png"), ("All files", "*.*")],
-        )
-        if path:
-            self.image_source.set(path)
+    def refresh_profiles(self) -> None:
+        self.profiles = profileio.list_profiles(
+            profileio.folder(self.document, self.config_path), self.all_display_keys())
 
-    def choose_image_dir(self) -> None:
-        path = filedialog.askdirectory(
-            parent=self.root, title="Choose a folder of PNG frames",
-            initialdir=str(self.project_root),
-        )
-        if path:
-            self.image_source.set(path)
+    def profile_names(self) -> dict[str, str]:
+        return {profile.key: profile.name for profile in self.profiles.profiles}
+
+    def notify_profiles_changed(self) -> None:
+        """A profile file changed. The daemon notices by itself."""
+        self.refresh_profiles()
+        self._remember_files("profiles")
+        for page in self.pages.pages.values():
+            self._safely(page.changed)
+        self._show_header()
+
+    # -- files somebody may be editing ---------------------------------------
+
+    @staticmethod
+    def _signature(path: Path | None) -> Any:
+        try:
+            stat = path.stat() if path is not None else None
+        except OSError:
+            return None
+        return stat and (stat.st_mtime_ns, stat.st_size)
+
+    def _signatures(self) -> dict[str, Any]:
+        folder = profileio.folder(self.document, self.config_path)
+        return {
+            "config": self._signature(self.config_path),
+            "labels": self._signature(configio.labels_path(self.document, self.config_path)),
+            "profiles": [(p.name, self._signature(p)) for p in sorted(folder.glob("*.toml"))],
+        }
+
+    def _remember_files(self, *which: str) -> None:
+        """Take the files as they are now for seen; only ``which``, if given.
+        Only what has just been read: anything else would go unnoticed."""
+        now = self._signatures()
+        self._watched.update({name: now[name] for name in which or now})
+
+    def watch_files(self) -> None:
+        """Take up what was saved outside the window since the last look."""
+        before, now = dict(self._watched), self._signatures()
+        changed = {name for name in now if now[name] != before.get(name)}
+        self._watched = now
+        if "config" in changed:
+            try:
+                self._checked(configio.read_document(self.config_path))
+            except Exception as exc:  # noqa: BLE001 - every failure is a message to show
+                # Half-edited: what is running goes on as it was, and is not
+                # started again until the file is whole.
+                self.config_error = why_not(exc)
+                self.set_status(self.config_error, "error")
+                self.notify_daemon_status()
+                changed -= {"config", "labels"}
+            else:
+                self.load_config()
+                self.set_status("Took up the change to the settings file.")
+                return
+        if "labels" in changed:
+            self.notify_config_changed()
+        elif "profiles" in changed:
+            self.notify_profiles_changed()
 
     # -- running commands ----------------------------------------------------
 
     def set_status(self, message: str, level: str = "info") -> None:
         self.status.set(message, level)
 
-    def run_task(
-        self,
-        spec: commands.CommandSpec,
-        values: dict[str, Any] | None = None,
-        pane: OutputPane | None = None,
-        on_finish: Callable[[int, list[str]], None] | None = None,
-        include_image: bool = True,
-    ) -> bool:
-        """Start a one-shot subcommand. False if it could not be started."""
-        if self.task.is_running:
-            self.set_status("Another command is still running -- wait for it to finish.",
-                            "warning")
-            return False
-        values = dict(values or {})
-        if include_image and any(option.key == "image" for option in spec.options):
-            values.setdefault("image", self.image_source.get().strip())
-        try:
-            argv = commands.build_argv(
-                spec, values, config=self.config_argument(), verbose=self.verbose.get()
-            )
-        except (commands.MissingOption, ValueError) as exc:
-            self.set_status(str(exc), "error")
-            messagebox.showwarning(TITLE, str(exc), parent=self.root)
-            return False
-        command = commands.full_command(argv)
-        self._task_pane = pane
-        self._task_lines = []
-        self._task_done = on_finish
-        if pane is not None:
-            pane.append(commands.quote_command(command), "command")
+    @property
+    def busy(self) -> bool:
+        return self._task is not None
+
+    def run_task(self, spec: commands.CommandSpec, values: dict[str, Any] | None = None,
+                 done: Callable[[bool, list[str]], None] | None = None) -> None:
+        """Run a one-shot command, after any that is running. A second request
+        for the same command takes the place of one still waiting."""
+        self._waiting = deque(task for task in self._waiting if task.spec is not spec)
+        self._waiting.append(Task(spec, dict(values or {}), done))
+        self._next_task()
+
+    def _next_task(self) -> None:
+        if self._task is not None or not self._waiting:
+            return
+        task = self._task = self._waiting.popleft()
+        if task.spec.takes_image:
+            task.values.setdefault("image", self.image_source.get().strip())
+        command = commands.full_command(commands.build_argv(
+            task.spec, task.values, config=self.config_argument(), verbose=self.verbose.get()))
+        self.log.append(commands.quote_command(command), "command")
+        self.set_status(task.spec.busy)
         self.task.start(command, cwd=self.project_root)
-        self.set_status(f"Running {spec.name}...")
-        return True
 
     def start_daemon(self, values: dict[str, Any], sink: Callable[[Event], None]) -> bool:
         """Start ``run`` with ``values``, its output going to ``sink``."""
         if self.daemon.is_running:
-            self.set_status("The daemon is already running.", "warning")
             return False
         values = dict(values)
         values.setdefault("image", self.image_source.get().strip())
         values.setdefault("publisher", "" if self.publish.get() else "console")
-        try:
-            argv = commands.build_argv(
-                commands.RUN, values, config=self.config_argument(), verbose=self.verbose.get()
-            )
-        except (commands.MissingOption, ValueError) as exc:
-            self.set_status(str(exc), "error")
-            return False
+        argv = commands.build_argv(commands.RUN, values, config=self.config_argument(),
+                                   verbose=self.verbose.get())
         self._daemon_sink = sink
         self.daemon_offline = bool(str(values.get("image") or "").strip())
         self.daemon.start(commands.full_command(argv), cwd=self.project_root)
         return True
 
     def stop_daemon(self) -> None:
-        if not self.daemon.is_running:
-            return
-        self.set_status("Stopping...")
-        self.root.update_idletasks()
-        self.daemon.stop()
+        """Ask the daemon to stop. Not waited for: its Finished event says
+        when it has, and until then the window stays usable."""
+        if self.daemon.is_running and not self._stopping:
+            self._stopping = True
+            threading.Thread(target=self.daemon.stop, name="stop-daemon", daemon=True).start()
 
     def restart_daemon(self) -> None:
         """Stop the daemon and start it again once it has gone.
@@ -453,11 +558,14 @@ class GuiApp:
         if not self.daemon.is_running:
             self.request_start()
             return
+        if self._stopping and not self._restart_pending:
+            return  # stopped from the tray, and to stay that way
         self._restart_pending = True
         self.stop_daemon()
 
     def daemon_finished(self) -> None:
         """The daemon's Finished or Failed event has been handled."""
+        self._stopping = False
         if self._restart_pending and not self.quitting:
             self._restart_pending = False
             self.root.after_idle(self.request_start)
@@ -467,19 +575,11 @@ class GuiApp:
 
         The reschedule is in a ``finally`` rather than on the last line, and
         that is the whole point of this method. Tkinter *catches* an exception
-        raised inside an ``after`` callback: it reports it and returns, so the
-        callback simply does not finish. A reschedule written at the bottom is
-        therefore skipped by any failure above it, and the polling stops for
-        good -- while the window carries on looking perfectly healthy. No more
-        log lines, no more board, no Finished event to put the buttons back,
-        and Stop never learns the daemon has gone. Under ``pythonw.exe``,
-        which is how this is started on Windows, the traceback goes to a
-        stderr nobody can see, so there is not even a clue.
-
-        One bad line of output reaching one tab's handler is enough to trigger
-        it, which makes the failure both easy to hit and impossible to
-        diagnose. The loop is kept alive here instead, and the failure is
-        said out loud in :meth:`_poll_failed`.
+        raised inside an ``after`` callback, so a reschedule at the bottom is
+        skipped by any failure above it and the polling stops for good, while
+        the window carries on looking healthy and, under ``pythonw.exe``, the
+        traceback goes to a stderr nobody can see. The failure is said out loud
+        in :meth:`_poll_failed` instead.
         """
         try:
             self.drain_children()
@@ -492,17 +592,13 @@ class GuiApp:
     def drain_children(self) -> None:
         """One pass over both children's queues and the action queue.
 
-        Split out from :meth:`_poll` so the polling above contains nothing but
-        the keeping-alive, and so a test can drive a drain without waiting on
-        the event loop.
-
         Each event, and each of the three stages, fails on its own. One
         raising handler used to lose the rest of its batch -- the Finished
         that puts the buttons back among them -- and a handler that raised on
         every poll meant the actions after it were never drained at all, so
         the tray's Open, Start and Quit silently stopped working.
         """
-        for stage in (self._drain_daemon, self._drain_task, self.drain_actions):
+        for stage in (self._drain_daemon, self._drain_task, self.drain_actions, self._watch):
             if self.quitting:
                 return
             try:
@@ -514,6 +610,11 @@ class GuiApp:
         for event in self.daemon.drain():
             if self._daemon_sink is not None:
                 self._dispatch(self._daemon_sink, event)
+
+    def _watch(self) -> None:
+        if time.monotonic() >= self._watch_due:
+            self._watch_due = time.monotonic() + WATCH_SECONDS
+            self.watch_files()
 
     def _drain_task(self) -> None:
         for event in self.task.drain():
@@ -527,19 +628,9 @@ class GuiApp:
             self._poll_failed(exc)
 
     def _poll_failed(self, exc: BaseException) -> None:
-        """Report a handler that raised, rather than swallowing it.
-
-        Kept alive is not the same as kept quiet: a tab that raises on every
-        line would otherwise drop output silently, which is the bug this is
-        here to prevent, one layer down. The traceback goes to stderr for
-        anyone running from a console, and the status bar says so for
-        everybody else -- which is the only surface there is under
-        ``pythonw.exe``.
-
-        Defensive to the last: this runs from an exception handler, and
-        anything it raised itself would land back in Tk's reporter. The
-        reschedule would still happen -- it is in the ``finally`` -- but the
-        message would be lost as well as the failure.
+        """Report a handler that raised, rather than swallowing it: to stderr
+        for anyone running from a console, and in the status bar for everybody
+        else. Defensive to the last, since it runs from an exception handler.
         """
         self.poll_failures += 1
         self.last_poll_error = traceback.format_exc()
@@ -549,39 +640,37 @@ class GuiApp:
             pass
         try:
             self.set_status(
-                f"Something in the window failed while reading the output: {exc!r}. "
-                "Some of it may be missing; the window is still running.",
+                f"Something in the window failed: {exc!r}. Some of it may be missing; the "
+                "window is still running.",
                 "error",
             )
         except Exception:  # noqa: BLE001 - the status bar is not worth a second failure
             pass
 
     def _task_event(self, event: Event) -> None:
+        task = self._task
+        if task is None:
+            return
         if isinstance(event, Line):
-            self._task_lines.append(event.text)
-            if self._task_pane is not None:
-                self._task_pane.append(event.text, classify(event.text))
-        elif isinstance(event, Failed):
-            if self._task_pane is not None:
-                self._task_pane.append(event.message, "error")
-            self.set_status(event.message, "error")
+            task.lines.append(event.text)
+            self.log.append(event.text, classify(event.text))
+            return
+        if isinstance(event, Failed):
+            self.log.append(event.message, "error")
+            worked, reason = False, event.message
         elif isinstance(event, Finished):
-            if self._task_pane is not None:
-                self._task_pane.append(
-                    f"-- finished, exit code {event.returncode} --",
-                    "plain" if event.returncode == 0 else "error",
-                )
-            self.set_status(
-                "Done." if event.returncode == 0
-                else f"That command failed (exit code {event.returncode}). "
-                     "The output above says why.",
-                "info" if event.returncode == 0 else "error",
-            )
-            done, self._task_done = self._task_done, None
-            if done is not None:
-                done(event.returncode, list(self._task_lines))
-        elif isinstance(event, Started):
-            pass
+            worked = event.returncode == 0
+            reason = "" if worked else (failure_reason(task.lines)
+                                        or f"exit code {event.returncode}")
+        else:
+            return
+        self._task = None
+        self.set_status(reason, "info" if worked else "error")
+        try:
+            if task.done is not None:
+                task.done(worked, task.lines)
+        finally:
+            self._next_task()
 
     # -- the tray, and requests from other threads ----------------------------
 
@@ -631,39 +720,38 @@ class GuiApp:
         elif action == tray.START:
             if not self.daemon.is_running:
                 self.request_start()
+            elif self._stopping:
+                self._restart_pending = True
         elif action == tray.STOP:
+            self._restart_pending = False
             self.stop_daemon()
         elif action == tray.QUIT:
-            self.quit_app(confirm=False)
+            self.close()
 
     def request_start(self) -> None:
-        """Start monitoring through the Monitor tab's own start(), so opening
+        """Start monitoring through the Monitor page's own start(), so opening
         the window, the tray and a restart cannot start the daemon three
         different ways."""
-        from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs imports this module
+        self.page("monitor").start()
 
-        tabs.tab_widget(self, "RunTab").start()
-
-    def on_profiles_changed(self, callback: Callable[[], None]) -> None:
-        self._profile_listeners.append(callback)
-
-    def notify_profiles_changed(self) -> None:
-        for callback in list(self._profile_listeners):
-            callback()
-
-    def on_daemon_status(self, callback: Callable[[], None]) -> None:
-        """Call ``callback`` whenever :attr:`daemon_status` changes."""
-        self._status_listeners.append(callback)
+    def displays_live(self) -> bool:
+        """Whether a picture of every display could be taken right now."""
+        if self.image_source.get().strip():
+            return True
+        windows = self.daemon_status.windows
+        keys = self.display_keys()
+        return bool(keys) and all(windows.get(key) == CAPTURING for key in keys)
 
     def notify_daemon_status(self) -> None:
         self._show_header()
-        for callback in list(self._status_listeners):
-            callback()
+        page = self.pages.pages.get(self.pages.current)
+        if page is not None:
+            self._safely(page.status_changed)
 
     def monitoring_changed(self, running: bool, detail: str = "",
                            *, waiting: bool = False, aircraft: str = "",
                            radios: str = "") -> None:
-        """The Monitor tab's view of the daemon changed; show it on the icon."""
+        """The Monitor page's view of the daemon changed; show it on the icon."""
         if self.tray is None:
             return
         self.tray.update(tray.TrayState(
@@ -672,14 +760,11 @@ class GuiApp:
             waiting=waiting, aircraft=aircraft, radios=radios,
         ))
 
-    def monitoring_ended(self, returncode: int | None, message: str = "") -> None:
-        """The daemon stopped. If nobody can see the window, say so on the icon."""
-        if self.tray is None or not self.window_hidden:
-            return
-        if returncode in (0, 130):
-            return
-        why = message or f"it exited with code {returncode}"
-        self.tray.notify(f"Monitoring stopped: {why}. Open GlassLinkXP to see why.")
+    def monitoring_ended(self, reason: str) -> None:
+        """The daemon stopped, for ``reason`` if it was not asked to. With the
+        window hidden the icon is the only place left to say so."""
+        if self.tray is not None and self.window_hidden and reason:
+            self.tray.notify(f"GlassLinkXP stopped: {reason}. Open it to see more.")
 
     def show_window(self) -> None:
         self.window_hidden = False
@@ -700,6 +785,7 @@ class GuiApp:
         self.root.withdraw()
 
     def hide_to_tray(self) -> None:
+        self.commit_typing()
         self.hide_window()
         self.save_prefs()
         if self.tray is not None:
@@ -713,21 +799,27 @@ class GuiApp:
         if tray.close_action(bool(self.close_to_tray.get()), usable) == "hide":
             self.hide_to_tray()
             return
+        self.close()
+
+    def close(self) -> None:
+        """Quit, unless that would lose something the user wants to keep."""
+        self.commit_typing()
+        unsaved = [(page, what) for page in self.pages.pages.values()
+                   if (what := page.unsaved_work())]
+        if unsaved:
+            # From the tray's menu there may be no window to ask in.
+            self.show_window()
+            if not messagebox.askokcancel(
+                    TITLE, f"Close without saving {' and '.join(what for _p, what in unsaved)}?",
+                    parent=self.root, icon="warning"):
+                self.show_page(unsaved[0][0].key)
+                return
         self.quit_app()
 
-    def quit_app(self, confirm: bool = True) -> None:
-        """Stop everything and close. ``confirm`` asks first if the daemon runs.
-
-        The tray's Quit passes False: it is a menu entry that says what it
-        does, chosen deliberately, often with no window on screen to parent a
-        question to.
-        """
+    def quit_app(self) -> None:
+        """Stop everything and close."""
+        self._restart_pending = False
         if self.daemon.is_running:
-            if confirm and not messagebox.askokcancel(
-                TITLE, "Closing stops sending labels to X-Plane. Close anyway?",
-                parent=self.root
-            ):
-                return
             self.daemon.stop()
         if self.task.is_running:
             self.task.stop(grace=1.0)
@@ -749,8 +841,7 @@ class GuiApp:
             "verbose": bool(self.verbose.get()),
             "publish": bool(self.publish.get()),
             "close_to_tray": bool(self.close_to_tray.get()),
-            "tab": max(0, self.pages.current_index()),
-            "menu_collapsed": bool(self.menu.collapsed),
+            "page": self.pages.current,
         })
         prefs.save(self.prefs)
 
@@ -780,7 +871,7 @@ def build(root: tk.Tk, config_path: str | Path | None = None, *,
           background: bool = False,
           registry: autostart.Registry | None = _DEFAULT,
           monitor: bool = True) -> GuiApp:
-    """Create the application and every tab. Kept apart from ``launch`` so a
+    """Create the application and every page. Kept apart from ``launch`` so a
     test can build the whole window without entering the event loop.
 
     ``tray_backend`` is the notification-area icon's factory, or None for no
@@ -791,20 +882,15 @@ def build(root: tk.Tk, config_path: str | Path | None = None, *,
     pass it, because a window that has been built and is then pumped with
     ``update()`` would otherwise start a real one.
     """
-    from . import tabs  # noqa: PLC0415 - avoids a cycle; tabs import this module's types
+    from . import tabs  # noqa: PLC0415 - cv2 and the rest of the pages, after Tk is up
 
     theme.apply(root)
     app = GuiApp(root, config_path, tray_backend=tray_backend, background=background,
-                 registry=registry, sections=tabs.SECTIONS)
-    for tab in tabs.build_tabs(app):
-        app.pages.add(tab, tab.section, tab.tab_title)
-    if app.first_run:
-        app.select_tab(tabs.tab_index("SetupTab"))
-    else:
-        stored = app.prefs.get("tab")
-        app.select_tab(stored if isinstance(stored, int) and
-                       0 <= stored < len(tabs.TAB_CLASSES) else 0)
+                 registry=registry)
+    app.add_pages([page(app) for page in tabs.PAGES])
     app.notify_config_changed()
+    app.show_page("monitor")
+    app.show_page(str(app.prefs.get("page") or ""))
 
     plan = tray.launch_plan(
         background=background,

@@ -27,23 +27,25 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
     main.py       CLI: run | gui [--tray] | list-windows | manage-windows | calibrate
                        | dump-cells | dump-colors | dump-radios | bench
                        | screen-template | profiles | tune | synth | migrate-config
-    gui/          the window: tabs over the same CLI, in a menu of sections,
-                  dark-themed (theme.py), the Setup checks (wizard.py), and
-                  the tray icon, start at
-                  login and one-window-per-session (tray.py, autostart.py,
-                  instance.py), what the running daemon has said (status.py),
-                  and aircraft profiles edited keeping their comments
-                  (profileio.py) -- see docs/GUI.md
+    gui/          the window: five pages over the same CLI (tabs.py,
+                  aircraftpage.py), what is wrong and which page fixes it
+                  (wizard.py), what the running daemon has said (status.py),
+                  config.toml and the profiles changed in place keeping their
+                  comments (configio.py, profileio.py), and the tray icon,
+                  start at login and one window per session (tray.py,
+                  autostart.py, instance.py) -- see docs/GUI.md
     capture.py    WGC backend (Windows) + PNG backend (offline dev/test)
     windowmgr.py  opens, sizes and places the PFD/MFD pop-outs
     monitor.py    per-display waiting/capturing state for a long-running
                   `run`: waits for X-Plane and each window, and logs the
                   state lines the GUI reads (see docs/PIPELINE.md)
     command.py    fires X-Plane commands over the web API (the pop-out commands)
-    profiles.py   per-aircraft profile files: loading, and which profile an
-                  aircraft selects (no I/O beyond reading the folder)
+    profiles.py   the profile files: default.toml and one per aircraft;
+                  which profile an aircraft selects, and the order pages are
+                  looked up in (no I/O beyond reading the folder)
     aircraft.py   reads the loaded aircraft over the web API and swaps every
-                  pipeline onto its profile's pages and radio boxes; logs the
+                  pipeline onto its profile's pages, with the default ones
+                  behind them, and its radio boxes; logs the
                   profile lines the GUI reads (see docs/PIPELINE.md)
     strip.py      strip crop, 12-cell split, per-cell preprocessing, auto-detect
     ocr.py        persistent Tesseract API, char whitelist, vocabulary snapping
@@ -53,20 +55,21 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                   the radio datarefs and the log lines the GUI reads
     pipeline.py   frame -> cells -> change gating -> labels + colours, and
                   the radio boxes, outside the gate
-    configmigrate.py  brings a config.toml kept across an update in line
-                  with the settings this version has (the migrate-config
+    configmigrate.py  brings the files kept across an update in line with
+                  this version: config.toml's settings, labels.txt, and the
+                  pages this app shipped in the profiles (the migrate-config
                   subcommand, which install.ps1 runs)
     publish.py    X-Plane WebSocket and REST clients, console output
     synth.py      synthetic G1000 softkey frames for offline work
     labels.txt    the softkey vocabulary (edit this)
-    screens.toml  known softkey pages (see PagesTab, hidden from the GUI for now)
   xppython3/PI_GlassLinkXP.py   creates the 50 writable datarefs (24 labels +
                                 24 colours + glasslinkxp/radio/com and /nav)
                                 plus read-only glasslinkxp/aircraft/acf
+  profiles/default.toml   the pages every aircraft falls back to
   profiles/example.toml   a commented, disabled aircraft profile to copy
-  profiles/sr22.toml      the TorqueSim SR22's pages, recorded on a live
-                display; with example.toml the only files in profiles/ that
-                ship (SHIPPED_PROFILES in tools/make_zip.py)
+  profiles/sr22.toml      the TorqueSim SR22's MFD pages and NAV/COM boxes,
+                recorded on a live display. These three are the only files in
+                profiles/ that ship (SHIPPED_PROFILES in tools/make_zip.py)
   scripts/install-xplane-plugin.ps1   installs XPPython3 + the dataref plugin
   glasslinkxp.cmd, glasslinkxp-gui.cmd   run any command / open the window
                                           without activating a venv
@@ -121,7 +124,8 @@ xvfb-run -a src/.venv/bin/python -m pytest -q
 
 The window itself can be driven headlessly the same way: `xvfb-run -a python
 -m glasslinkxp.gui`, with `PIL.ImageGrab` for screenshots. Point the frame
-source at `frames/` and every tab works with no X-Plane and no Windows.
+source at `frames/` (Settings › Advanced › Read saved frames) and every page
+works with no X-Plane and no Windows.
 
 Every command takes `--image <png|dir>` in place of live capture, so the whole
 pipeline runs without Windows or X-Plane. `-v` prints a line per cell showing
@@ -203,7 +207,7 @@ python -m glasslinkxp.main bench --image frames/pfd_menu.png -n 50
 `frames/radios.png` is drawn for are `synth.RADIO_REGIONS`
 (`synth.radio_region_tables("pfd")` gives them as the table). `--region`
 measures a rectangle given on the command line instead, which needs no
-config at all -- it is what the GUI's NAV/COM tab runs before a box is saved.
+config at all -- it is what the window runs to check a box as it is drawn.
 
 `--image` accepts a PNG or a directory of PNGs (a directory is cycled, one
 frame per loop iteration; a file named `<display>.png` in it is used for that
@@ -241,8 +245,9 @@ if that hash has been pruned).
 * `app.change_gating` (default true) -- compare each cell against the
   previous frame and skip OCR for unchanged cells.
 * `ocr.upscale`, `ocr.fuzzy_cutoff`, `ocr.blank_ink_ratio`, `color.*` -- see
-  `docs/CONFIGURATION.md` for the full reference, generated from the same
-  text the GUI's Settings tab shows beside each field.
+  `docs/CONFIGURATION.md` for the full reference. None of these is in the
+  window: edit `config.toml`, and a running window takes the change up.
+  `dump-cells`, `dump-colors` and `tune` are the measurements to go by.
 
 ### Pop-out size has a peak, and it is not at either end
 
@@ -360,14 +365,13 @@ than there really are.
   threshold handles it); it is not published as a separate dataref.
 * One `tesserocr` API instance is shared by both displays and used serially.
   That is fine at typical loop rates; it is not thread safe.
-* The screen/page-lookup mechanism (`screens.toml`, `PagesTab`) exists and is
-  tested but is deliberately not exposed in the GUI yet. Nor are aircraft
-  profiles: the `profiles` subcommand and the log lines are the interface
-  for now.
-* No aircraft profile ships for a real aircraft. The Phenom 300 / SR22
-  difference that motivated them was reported from a live display; no page of
-  either has been captured here, so writing one would be the guessing this
-  project keeps paying for.
+* `default.toml` has no MFD page. A default page applies to every aircraft,
+  and the stock X-Plane G1000's MFD keys have not been read off a live
+  display, so an aircraft without a profile gets no page lookup there. Its
+  PFD pages were read off the stock Cessna 172 and the TorqueSim SR22 (see
+  *Verified on Windows*), and off no other aircraft.
+* An update refreshes the pages it shipped in `default.toml` and `sr22.toml`
+  and nothing else in `profiles`: a kept `example.toml` stays the old one.
 * Profiles are not watched: a saved profile is noticed on the next identity
   read, about every five seconds, and only while X-Plane is up. A file
   caught half written loads as broken for one read (a warning), and the next
@@ -517,9 +521,11 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
 * Aircraft profiles, offline: loading, the matching rules (an `acf` match
   outranking an `icao` one, two at one rank selecting neither, a disabled
   profile never matching, unknown aircraft and no X-Plane falling back to the
-  default pages), `include_default_screens`, malformed files being skipped
-  with the rest still loading, and unknown sections being warned about
-  (`tests/test_profiles.py`). The identity reader against a stub of the Web
+  default pages), the search order (the aircraft's page when both fit, the
+  default's when none of the aircraft's does, nothing on a tie), `default.toml`
+  missing or broken, malformed files being skipped with the rest still
+  loading, and unknown sections being warned about
+  (`tests/test_profiles.py`, `tests/test_screens.py`). The identity reader against a stub of the Web
   API endpoints as documented, including a 404 for a dataref the plugin does
   not have, stale ids and a dead server (`tests/test_aircraft.py`). Switching
   at runtime with real `DisplayPipeline`s and real Tesseract over a synthetic
@@ -539,7 +545,7 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   requested is attached within 0.25 s by the quick looks; a capture failure
   other than an absent window is a WARNING with its reason, once per wait,
   and `find_window` raises `WindowNotFound` for the absent one; a profile
-  saved, created or deleted -- or an edited default pages file -- applies
+  saved, created or deleted -- `default.toml` included -- applies
   to the loaded aircraft at the next identity read; the identity read's
   backoff is dropped when X-Plane appears and when a display is captured
   (the reviewer's timeline: web server up at 40 s, profile applied at 75 s
@@ -551,6 +557,16 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   websocket-client keeps a half-read frame across `BlockingIOError` was read
   in its source (1.9.2, `frame_buffer.recv_strict`), not exercised against a
   real server.
+
+* An update bringing the shipped pages in a kept profile up to date
+  (`tests/test_config_migrate.py`): over the pages as each release shipped
+  them, with and without `[radios]` drawn in the window; edited, added,
+  renamed and deleted pages, deleted and replaced profiles, with and without a
+  record of what was last shipped; comments, a byte-order mark and line
+  endings. `config.toml` edited in place over the shipped example, a file an
+  older update wrote without comments, and one written by hand. `migrate-config` is run
+  in the folder layout the installer leaves, built by the test: the installer
+  that makes it is under *Not verified here*.
 
 * The NAV/COM tuning box, offline only (`tests/test_radios.py`, and its
   rows in `test_profiles.py`, `test_aircraft.py`, `test_main.py`,
@@ -568,8 +584,8 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   cache; `run --once` publishing Python ints, and a `WebApiPublisher` over a
   stubbed session writing them as bare JSON numbers and writing them again
   after `reset()`; the plugin registering both as writable Int datarefs
-  under the names the daemon uses; a `[radios]` table surviving a save from
-  the Settings form and an update's `migrate-config`; the log lines and
+  under the names the daemon uses; a `[radios]` table surviving a change made
+  in the window and an update's `migrate-config`; the log lines and
   `dump-radios` output read back by `gui/logparse` from the real producers.
 
   The numbers the defaults came from were measured, but from one JPEG
@@ -577,6 +593,10 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   tuning box* in `docs/PIPELINE.md` for them.
 
 ### The GUI, offline
+
+A record of the window as it was before its pages were redesigned: the tabs and
+buttons named here are the ones it had then. What holds of the window now is
+what its tests check (see [GUI.md](GUI.md), *The couplings*).
 
 On the same container, with Tk 8.6 under Xvfb and the synthetic frames as the
 frame source, the window was driven end to end and every step did what it
@@ -684,7 +704,9 @@ says:
 Run once, on 2026-12-09, on Windows 11 with X-Plane 12.4.4 (Steam), XPPython3
 4.7.1, the TorqueSim Cirrus SR22 (Cirrus Perspective G1000, `SR22.acf`) and
 the Aerobask Phenom 300 (`phenom300.acf`), pop-outs at 1280x960. What was
-*measured*, superseding the matching items under *Not verified here*:
+*measured*, superseding the matching items under *Not verified here* (the
+window's tabs and buttons are named as they were that day, before the
+redesign):
 
 * **The plugin**: 51 datarefs registered; `radio/com` and `/nav` writable
   Int, `aircraft/acf` read-only data. The Web API **reads** the plugin's byte
@@ -726,6 +748,30 @@ the Aerobask Phenom 300 (`phenom300.acf`), pop-outs at 1280x960. What was
   (every confident key in `match`) identified neither display and the new
   one both. ADF/DME, ANTI-ICE and ASSIST were missing from `labels.txt`;
   ADF/DME had been published as DME.
+* **The default pages, on two aircraft** (live, 1280x960, X-Plane 12.4.4; the
+  stock Cessna 172 G1000 and the TorqueSim SR22): every PFD page was read with
+  page lookup off, four frames each, with the transponder in each of its
+  modes, and the match keys chosen from that -- the ones that read at 91% or
+  better throughout *and* are on no other page. `pfd-main` is INSET/PFD,
+  `xpdr` VFR/CODE, `xpdr-code` BKSP/BACK, and the SR22's `mfd-engine`
+  ASSIST/FUEL. IDENT and ENGINE were dropped for being on several pages.
+  Cell 7 of the top level reads DME on the stock panel and ADF/DME on the
+  SR22, so it is in neither `match` nor `labels`. Replaying the 18 captured
+  frames through the shipped profiles identified the right page each time one
+  exists and got 144 of 146 cells right; the other two are BRG1 on the PFD
+  key's own menu, which no shipped page describes.
+* **The redesigned window** (live, 2026-12-12, the stock Cessna 172 G1000, by
+  mouse, sending switched off): the boards matched the panel; *Add* made the
+  profile from what the daemon reported and it was in use within 5 s; *Add
+  page* read each display, skipped CAUTION, flagged CDI, XPDR and TMR/REF, and
+  the saved page was written to the file; the strip page's picture came by
+  itself with the default position on the strip; a COM box drawn in one drag
+  answered row 1, which was right; *Follow output* and a resize by the corner
+  behaved. On the SR22 a run-down battery put the PFD in reversionary mode,
+  which adds ENGINE in cell 1, and `pfd-main` still matched.
+* **Sharpening matters less than the pages.** On the same frames with lookup
+  off, the shipped `upscale` 4.0 and ladder got 8 cells wrong, and 3.0 with
+  `[[0, 0], [1.6, 1.0]]` got 4. With the shipped pages both got the same 2.
 * **The GUI on Windows**: `pythonw.exe` exists in uv's venv; Stop closed the
   pipe and the log ended `stopped: publisher, OCR and capture closed`, exit
   0; killing the GUI ended the daemon within a second; `gui --tray` started
@@ -787,20 +833,15 @@ live X-Plane* above for the ones since run:
   frequency, say, would only help, but a cyan element on the *other* row
   would read as unknown. No rectangle has been measured on a real pop-out,
   which is why none ships. `dump-radios` against a live capture is the check.
-* **The GUI's new tabs on Windows, and against a live sim.** The Aircraft
-  tab's **Ask X-Plane** is `profiles --live`, which has only ever been run
-  against a stub of the Web API. The NAV/COM editor has only seen synthetic
-  frames, whose boxes are drawn in plausible colours, so neither a box drawn
-  on a real pop-out nor the verdict on one has been seen. The stippled tint
-  over the selected half is a Tk canvas `stipple`, which works under X11;
-  whether Tk on Windows draws a stippled rectangle as a stipple, solid, or
-  not at all has not been checked -- the verdict sentence says the row either
-  way. The tooltip's `·` separator is passed to `Shell_NotifyIconW` as a
-  WCHAR string by pystray, which should show it; nobody has hovered over it.
+* **Parts of the window against a live sim.** The pages were driven live (see
+  *The redesigned window* above), but not with sending switched on, not from
+  an installed copy, and not the real tray icon, the login entry, *Open file*
+  or monitors at different scalings.
 * **The dark title bar and the window icon.** `gui/titlebar.py`'s
-  `DwmSetWindowAttribute` and `SetWindowPos` calls have never run: the tests
-  check which attributes are asked for, with which values, on which handle,
-  and that a refusal is logged, all against a fake. The attribute numbers come
+  `DwmSetWindowAttribute` and `SetWindowPos` calls are made by every window the
+  suite opens on Windows, but nothing reads the result back: the tests check
+  which attributes are asked for, with which values, on which handle, and that
+  a refusal is logged, all against a fake. The attribute numbers come
   from Microsoft's `DWMWINDOWATTRIBUTE` reference and community reports, not
   from a Windows anyone here has used -- in particular the fallback to 19 on
   Windows 10 before 20H1, and whether the frame repaints without a resize. The
@@ -879,6 +920,12 @@ live X-Plane* above for the ones since run:
   would have reached the buffer's limit, or what X-Plane does then, was not
   measured -- the replies are now read because reading them is cheap and
   says when a write was refused, not because a failure was seen.
+* **The installer's handling of the profiles, in the installer.** It puts this
+  version's in `profiles.new`, keeps `profiles.shipped`, and puts the user's
+  folder back unmixed. Those statements were run on their own under Windows
+  PowerShell 5.1, twice over a scratch folder made from a real install's
+  profiles, and `migrate-config` after each; `install.ps1` as a whole parses
+  there and has not been run since.
 * **The installer keeping the profiles folder.** `install.ps1` now copies
   `profiles` aside and back with `-Recurse`; no PowerShell was available in
   this container to even parse it, and the merge of a kept folder over the
@@ -916,37 +963,23 @@ live X-Plane* above for the ones since run:
   are about PilotsDeck's own read path, which nothing here can run. What *is*
   checked offline is that 16 is wide enough: `tests/test_plugin.py` walks every
   label in `labels.txt` through `encode_field` at the plugin's `FIELD_WIDTH`.
-* **The GUI on Windows.** It is Tk with the sv-ttk dark theme and was
-  exercised under Xvfb on Linux, but nothing here has opened it on Windows --
-  so neither the theme under the installer's Tk 9 on Windows, nor the font
-  choices (`theme.apply` prefers Segoe UI, Cascadia Mono or Consolas, and
-  Segoe UI Symbol for the menu's icons), nor how the menu's icon glyphs
-  render there, has been seen. `pythonw.exe` launching
-  it without a console, and `os.startfile` behind the "Open folder" buttons,
-  have never run. Neither has Stop there -- see the next item.
-* **Stop on Windows.** Stop closes the daemon's stdin pipe first and sends
-  `CTRL_BREAK_EVENT` only if that has not worked within four seconds (see
-  *Stopping the daemon* in [GUI.md](GUI.md)). Why the pipe comes first is
-  read from the Win32 documentation, not measured: the GUI under
-  `pythonw.exe` has no console, `GenerateConsoleCtrlEvent` reaches only
-  processes sharing the caller's console, and the daemon is started with
-  `CREATE_NO_WINDOW` into one of its own -- so the signal most likely never
-  arrives, and before the pipe Stop and Quit most likely fell through to
-  `terminate()` with the daemon's `finally` skipped. Unexercised on Windows:
-  that a `pythonw.exe` parent's `subprocess.PIPE` reaches the console
-  `python.exe` child as a readable stdin; that `os.read` on it returns end of
-  file (rather than raising, which is also handled) when the GUI closes it;
-  that the pipe's write end is not inherited by the one-shot children the
-  GUI starts alongside (CPython restricts inheritance to the standard handles
-  it passes, which is what should make it so); and that a GUI killed from
-  Task Manager has its handles closed so the daemon sees end of file. The
-  same orphan case is a test on Linux.
-* **Running in the background on Windows** -- none of it has run there:
+* **The window on other Windows machines.** It has been opened, resized and
+  measured on one Windows 11 machine (see *Drawing it* in [GUI.md](GUI.md)).
+  Windows 10, and the fonts `theme.apply` falls back to when Segoe UI, Cascadia
+  Mono and Segoe UI Symbol are missing, have not been seen.
+* **Stop on Windows, when the window dies.** Closing the daemon's stdin is
+  tested on Windows with a real daemon (`tests/test_gui_runner.py`), and that
+  the fallback, `CTRL_BREAK_EVENT`, does not reach a child started with no
+  console was measured there. The orphan case -- the parent killed, the
+  operating system closing the pipe -- is a test on Linux only; on Windows it
+  was seen once, by hand, in the run above.
+* **Running in the background on Windows**, beyond what the run above saw
+  (hidden at `--tray`, the balloon, the second launch):
   * **pystray's win32 icon**: that it appears, that a left click opens the
     window and a right click shows the menu, that the menu rebuilt from the
     Tk thread (`Icon.menu = ...`, which creates an HMENU on that thread while
-    pystray's thread shows it) behaves, that the tooltip and colour follow the
-    Monitor tab, and that the balloon notifications show. pystray's own source
+    pystray's thread shows it) behaves, that the tooltip follows the
+    Monitor page, and that the balloon notifications show. pystray's own source
     says its icon is re-added when Explorer restarts (`WM_TASKBARCREATED`) and
     that `Shell_NotifyIcon` failures are silent -- read, not run. So is
     the reason `PystrayBackend` treats `Icon.run` returning without `stop()`
@@ -974,9 +1007,6 @@ live X-Plane* above for the ones since run:
   * **Focus.** Bringing the window forward from the tray or from a second
     launch uses `deiconify`/`lift`/`focus_force`; Windows' foreground-lock
     rules may leave it behind other windows, flashing on the taskbar.
-  * **Stop from the tray, or at Quit, with the daemon unattended.** That is
-    the stdin-pipe Stop described under *Stop on Windows* above, unverified
-    there for the same reasons.
 * **That Tk is present in the venv the installer builds.** uv's
   python-build-standalone Windows builds do ship the tcl/tk files; this has
   not been confirmed on Windows here, so both the installer and

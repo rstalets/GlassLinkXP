@@ -1,9 +1,9 @@
-"""The Settings form has to describe every setting the daemon has.
+"""Every setting the daemon has is described, and the few the window shows are
+on the page the description says.
 
-A setting added to config.py and forgotten in the GUI would simply not appear
-in the window, and there would be nothing to notice: no error, no blank field,
-just an option nobody using the GUI can reach. So the coverage is asserted
-rather than eyeballed.
+A setting added to config.py and forgotten here would be in no documentation
+at all, with nothing to notice. So the coverage is asserted rather than
+eyeballed.
 """
 
 from dataclasses import fields
@@ -23,27 +23,27 @@ SECTIONS = tuple((section, cls) for section, (cls, _table)
 
 
 @pytest.mark.parametrize("section,cls", SECTIONS, ids=[s for s, _ in SECTIONS])
-def test_every_config_field_is_in_the_form_or_excluded_on_purpose(section, cls):
+def test_every_config_field_is_described_or_left_out_on_purpose(section, cls):
     described = {setting.key for setting in schema.BY_SECTION[section].settings}
     excluded = {
-        key.split(".", 1)[1] for key in schema.NOT_IN_THE_FORM
+        key.split(".", 1)[1] for key in schema.NOT_DESCRIBED
         if key.startswith(cls.__name__ + ".")
     }
     missing = {f.name for f in fields(cls)} - described - excluded
     assert not missing, (
-        f"{cls.__name__} has settings the GUI does not show: {sorted(missing)}. "
-        f"Add them to schema.{section.upper()}, or to NOT_IN_THE_FORM with a reason."
+        f"{cls.__name__} has settings nothing describes: {sorted(missing)}. "
+        f"Add them to schema.{section.upper()}, or to NOT_DESCRIBED with a reason."
     )
 
 
 @pytest.mark.parametrize("section,cls", SECTIONS, ids=[s for s, _ in SECTIONS])
-def test_the_form_does_not_describe_settings_that_do_not_exist(section, cls):
+def test_no_setting_is_described_that_does_not_exist(section, cls):
     described = {setting.key for setting in schema.BY_SECTION[section].settings}
     assert described <= {f.name for f in fields(cls)}
 
 
 def test_every_exclusion_names_a_real_field():
-    for key, reason in schema.NOT_IN_THE_FORM.items():
+    for key, reason in schema.NOT_DESCRIBED.items():
         class_name, field_name = key.split(".", 1)
         cls = getattr(daemon_config, class_name)
         assert field_name in {f.name for f in fields(cls)}, key
@@ -51,7 +51,6 @@ def test_every_exclusion_names_a_real_field():
 
 
 def test_every_setting_is_explained():
-    """The help text is the point of the form -- a bare label is not enough."""
     for group in schema.GROUPS:
         assert group.blurb
         for setting in group.settings:
@@ -93,11 +92,7 @@ DOC = Path(__file__).resolve().parents[1] / "docs" / "CONFIGURATION.md"
 
 
 def test_the_reference_documentation_is_up_to_date():
-    """docs/CONFIGURATION.md is generated from this schema, not written.
-
-    config.toml carries no comments -- the GUI rewrites the whole file when
-    the form is saved -- so that document is where the reasoning for every
-    setting lives, and it has to be regenerated when the schema changes:
+    """docs/CONFIGURATION.md is generated from this schema, not written:
 
         python -m glasslinkxp.gui.schema > docs/CONFIGURATION.md
     """
@@ -132,59 +127,17 @@ def test_every_group_describes_a_real_config_table():
     assert set(schema.SECTION_CLASSES) == {g.section for g in schema.GROUPS}
 
 
-# -- and the form has to actually render them ------------------------------
-#
-# The coverage above says every setting is *described*. It does not say the
-# group holding it is ever put on a page, and those are different failures
-# with the same symptom: a setting nobody using the GUI can reach. The form
-# used to name each group in the body of `refresh`, so a group added to
-# GROUPS and forgotten there was fully documented, passed every test above,
-# and appeared nowhere in the window -- which is how [window_management]
-# arrived, and it was caught by looking at a screenshot. The layout is now a
-# table, and this is what reads it.
+def test_the_reference_says_where_the_window_shows_a_setting():
+    text = schema.as_markdown()
+    assert text.count("In the window: Settings.") == sum(
+        setting.shown == schema.SETTINGS for group in schema.GROUPS for setting in group.settings)
 
 
-def test_every_group_of_settings_is_rendered_somewhere_in_the_form():
-    tabs = pytest.importorskip("glasslinkxp.gui.tabs")
-
-    placed = {group for _page, group, _path in tabs.SETTINGS_PAGES}
-    placed |= set(tabs.PER_DISPLAY_GROUPS)
-    missing = [group.title for group in schema.GROUPS if group not in placed]
-    assert not missing, (
-        f"these groups are in schema.GROUPS but on no page of the form: {missing}. "
-        "Add them to tabs.SETTINGS_PAGES, or to tabs.PER_DISPLAY_GROUPS if they are "
-        "rendered once per display."
-    )
-
-
-def test_the_form_does_not_render_a_group_twice():
-    tabs = pytest.importorskip("glasslinkxp.gui.tabs")
-
-    groups = [group for _page, group, _path in tabs.SETTINGS_PAGES]
-    assert len(groups) == len(set(groups))
-    assert not set(groups) & set(tabs.PER_DISPLAY_GROUPS)
-
-
-def test_every_group_is_placed_on_a_page_that_exists():
-    tabs = pytest.importorskip("glasslinkxp.gui.tabs")
-
-    unknown = {page for page, _group, _path in tabs.SETTINGS_PAGES
-               if page not in tabs.SETTINGS_PAGE_NAMES}
-    assert not unknown, f"no such Settings page: {sorted(unknown)}"
-
-
-def test_each_group_reads_from_the_toml_table_it_documents():
-    """The path into the document has to be the section the schema names.
-
-    Pointed at the wrong table, a group renders perfectly and edits something
-    else -- or nothing, silently creating a section the daemon never reads.
-    """
-    tabs = pytest.importorskip("glasslinkxp.gui.tabs")
-
-    for _page, group, path in tabs.SETTINGS_PAGES:
-        assert path == (group.section,), (
-            f"{group.title} is read from {path} but documents [{group.section}]"
-        )
+def test_nothing_about_ocr_or_colour_is_in_the_window():
+    """Decided: the shipped values read every display seen so far, and the
+    tools for changing them are on the command line."""
+    for group in (schema.OCR, schema.COLOR):
+        assert not any(setting.shown for setting in group.settings)
 
 
 def test_the_migration_keeps_exactly_the_settings_the_example_omits():
@@ -193,7 +146,7 @@ def test_the_migration_keeps_exactly_the_settings_the_example_omits():
     The example leaves out the settings whose default is a file inside the
     package, so an update would otherwise delete them from a config and then
     write them back. The two lists are in different layers -- one is the
-    daemon's, one is the form's -- so this is what keeps them equal.
+    daemon's, one is the window's -- so this is what keeps them equal.
     """
     from glasslinkxp.configmigrate import KEPT_THOUGH_ABSENT
 

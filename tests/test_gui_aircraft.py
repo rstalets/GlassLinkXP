@@ -1,338 +1,623 @@
-"""The Aircraft tab: the profiles, which one is in use, and editing one.
+"""The Aircraft page: the profiles as a form, and the softkey page editor.
 
 Needs a display (skips without one):  xvfb-run -a python -m pytest tests/test_gui_aircraft.py
 
-Where the tab reads something a command printed -- ``profiles`` naming the
-loaded aircraft, ``screen-template``'s block -- the input is that command's
-real output, run here, never a sample typed in.
+Which aircraft is loaded reaches the page through the daemon's own log lines,
+so these take them from the real tracker. What the page writes is read back
+with the daemon's own loader.
 """
 
 from pathlib import Path
 
-import cv2
 import pytest
+from test_gui_app import asked, said, window  # noqa: F401 - a fixture
+from test_gui_logparse import _profile_log_lines
 
-from glasslinkxp import synth
-from glasslinkxp.gui import prefs, tabs
-from glasslinkxp.gui.runner import Line
-from glasslinkxp.main import main
-from glasslinkxp.profiles import load_profile
+from glasslinkxp.gui import commands
+from glasslinkxp.gui.runner import Finished, Line
+from glasslinkxp.profiles import AircraftIdentity, load_default, load_profile, load_profiles
+from glasslinkxp.screens import MATCH_CELLS
 
-tk = pytest.importorskip("tkinter")
-
-EXAMPLE = Path(__file__).resolve().parents[1] / "src" / "profiles" / "example.toml"
+SHIPPED = Path(__file__).resolve().parents[1] / "src" / "profiles"
 
 
 @pytest.fixture
-def aircraft(tmp_path, monkeypatch):
-    from glasslinkxp.gui.app import build
-
-    monkeypatch.setattr(prefs, "prefs_path", lambda: tmp_path / "gui.json")
-    monkeypatch.setattr(prefs, "project_root", lambda: tmp_path)
-    config = tmp_path / "config.toml"
-    config.write_text('[app]\nprofiles_dir = "planes"\n', encoding="utf-8")
-    folder = tmp_path / "planes"
+def aircraft(window, tmp_path):  # noqa: F811
+    folder = tmp_path / "profiles"
     folder.mkdir()
-    (folder / "example.toml").write_text(EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
-    (folder / "broken.toml").write_text("[aircraft]\nname = 'no match rule'\n",
-                                        encoding="utf-8")
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:  # pragma: no cover - depends on the machine
-        pytest.skip(f"no display available for Tk ({exc})")
-    root.withdraw()
-    app = build(root, config, monitor=False)
-    tab = tabs.tab_widget(app, "AircraftTab")
-    yield app, tab, folder
-    root.destroy()
+    for name in ("default", "example", "sr22"):
+        (folder / f"{name}.toml").write_bytes((SHIPPED / f"{name}.toml").read_bytes())
+    app = window(page="aircraft", size="1200x860")
+    return app, app.page("aircraft"), folder
 
 
-def _printed(capsys, argv):
-    main(argv)
-    return capsys.readouterr().out.splitlines()
+def _fly(app, tmp_path, icao, acf, keys=("phenom300",)):
+    """The running daemon says which aircraft is loaded."""
+    where = tmp_path / f"said-{icao}"
+    where.mkdir()
+    (line,) = _profile_log_lines(where, [AircraftIdentity(icao, acf)], profile_keys=keys)
+    app.page("monitor")._set_running(True)
+    app.page("monitor").on_event(Line(line))
 
 
-def test_the_list_is_what_the_daemon_would_load(aircraft):
-    _app, tab, _folder = aircraft
-    assert set(tab.tree.get_children()) == {"example", "broken"}
-    assert tab.tree.set("example", "on") == "no"
-    assert tab.tree.set("example", "icao") == "EXAMPLE"
-    assert tab.tree.set("example", "radios") == "default"
-    assert "error" in tab.tree.item("broken", "tags")
+def _entries(page):
+    return page.list.entries()
 
 
-def test_choosing_a_broken_profile_opens_it_and_says_why_it_does_not_load(aircraft):
-    _app, tab, _folder = aircraft
-    tab.tree.selection_set("broken")
-    tab.app.root.update()
-    assert "no match rule" in tab.text.get("1.0", "end")
-    assert "Will not load" in tab.check_label.cget("text")
+# -- the list -----------------------------------------------------------------
 
 
-def test_a_profile_is_made_from_a_typed_icao_and_acf(aircraft):
-    _app, tab, folder = aircraft
-    tab.icao.set("E55P")
-    tab.acf.set("Phenom300.acf")
-    tab.create()
-    path = folder / "phenom300.toml"
-    profile = load_profile(path, ["pfd", "mfd"])
-    assert profile.icao == ("E55P",) and profile.acf == ("Phenom300.acf",)
-    assert tab._key == "phenom300"
-    assert "phenom300" in tab.tree.get_children()
-    assert tab.text.get("1.0", "end-1c") == path.read_text(encoding="utf-8")
+def test_default_comes_first_then_the_aircraft_then_adding_one(aircraft):
+    _app, page, folder = aircraft
+    entries = _entries(page)
+    assert list(entries) == ["default", "sr22", "<new>"], "the example is for writing by hand"
+    assert entries["sr22"][0] == load_profile(folder / "sr22.toml").name
+    assert page.chosen == "default"
 
 
-def test_making_a_second_one_for_the_same_aircraft_does_not_overwrite_the_first(aircraft):
-    _app, tab, folder = aircraft
-    tab.icao.set("E55P")
-    tab.create()
-    (folder / "e55p.toml").write_text((folder / "e55p.toml").read_text() + "# mine\n")
-    tab.create()
-    assert (folder / "e55p.toml").read_text().endswith("# mine\n")
-    assert (folder / "e55p-2.toml").is_file()
+def test_the_loaded_aircraft_is_marked_and_shown_first(aircraft, tmp_path):
+    app, page, _folder = aircraft
+    app.page("monitor")._set_running(True)
+    app.daemon_status.feed("12:00:00 INFO    glasslinkxp.aircraft: "
+                           + _selected("SR22", "SR22.acf", "sr22"))
+    app.notify_daemon_status()
+    assert _entries(page)["sr22"][1] == "Loaded now"
+    assert page.chosen == "sr22"
+    assert app.aircraft_pill.cget("text") == _entries(page)["sr22"][0]
+    page.choose("default")
+    app.notify_daemon_status()
+    assert page.chosen == "default", "a choice is not overruled"
+    app.page("monitor")._set_running(False)
+    assert _entries(page)["sr22"][1] == ""
 
 
-def test_ask_x_plane_fills_in_what_profiles_prints(aircraft, capsys, tmp_path):
-    """``profiles --live`` prints the same line as ``--icao/--acf``, from the
-    same function; the line is produced here by the real command."""
-    _app, tab, _folder = aircraft
-    lines = _printed(capsys, ["-c", str(tmp_path / "config.toml"), "profiles",
-                              "--icao", "SR22", "--acf", "Cirrus SR22 (G1000).acf"])
-    tab._asked(1, lines)
-    assert (tab.icao.get(), tab.acf.get()) == ("SR22", "Cirrus SR22 (G1000).acf")
-    assert "no profile matches it yet" in tab.app.status._text.get()
+def _selected(icao, acf, key):
+    from glasslinkxp.aircraft import AIRCRAFT_PROFILE
+
+    return AIRCRAFT_PROFILE % (icao, acf, key)
 
 
-def test_ask_x_plane_says_so_when_nothing_answered(aircraft):
-    _app, tab, _folder = aircraft
-    tab._asked(1, ["X-Plane did not answer at http://localhost:8086"])
-    assert tab.icao.get() == ""
-    assert "did not say" in tab.app.status._text.get()
-
-
-def test_a_recorded_page_goes_into_the_editor_not_the_file(aircraft, capsys, tmp_path):
-    app, tab, folder = aircraft
-    tab.icao.set("SR22")
-    tab.create()
+def test_a_profile_changed_by_hand_is_taken_up_by_itself(aircraft):
+    app, page, folder = aircraft
+    page.choose("sr22")
     path = folder / "sr22.toml"
-    on_disk = path.read_text(encoding="utf-8")
-    frame = tmp_path / "pfd.png"
-    cv2.imwrite(str(frame), synth.render_menu("pfd_top"))
-    lines = _printed(capsys, ["-c", str(tmp_path / "config.toml"), "screen-template",
-                              "--image", str(frame), "--display", "pfd", "--name", "pfd-top"])
-    tab._recorded(0, lines)
-    assert path.read_text(encoding="utf-8") == on_disk
-    assert tab.unsaved()
-    assert 'name = "pfd-top"' in tab.text.get("1.0", "end")
-    assert "1 page(s)" in tab.check_label.cget("text")
-    tab.save()
-    (page,) = load_profile(path, ["pfd", "mfd"]).screens
-    assert page.name == "pfd-top" and page.display == "pfd"
-    assert "within a few seconds" in app.status._text.get()
+    path.write_text(path.read_text(encoding="utf-8").replace("Cirrus SR22 (TorqueSim)", "Mine"),
+                    encoding="utf-8")
+    app.watch_files()
+    assert _entries(page)["sr22"][0] == "Mine"
+    assert page.form.name.get() == "Mine"
 
 
-def test_saving_text_that_will_not_load_asks_first(aircraft, monkeypatch):
-    _app, tab, folder = aircraft
-    tab.tree.selection_set("example")
-    tab.app.root.update()
-    tab.text.delete("1.0", "end")
-    tab.text.insert("1.0", '[aircraft]\nname = "nothing to match"\n')
-    asked = []
-    monkeypatch.setattr("tkinter.messagebox.askokcancel",
-                        lambda *a, **k: (asked.append(a[1]), False)[1])
-    tab.save()
-    assert asked and "skip" in asked[0]
-    assert (folder / "example.toml").read_text() == EXAMPLE.read_text()
+def test_a_file_that_will_not_load_says_why_and_offers_only_the_file(aircraft, monkeypatch):
+    from glasslinkxp.gui import aircraftpage
+
+    app, page, folder = aircraft
+    (folder / "broken.toml").write_text('[aircraft]\nname = "x"\n', encoding="utf-8")
+    app.watch_files()
+    assert _entries(page)["broken"] == ("broken.toml", "Will not load")
+    page.choose("broken")
+    assert page.broken.winfo_manager() and not page.form.winfo_manager()
+    assert "no icao" in page.broken.reason.cget("text")
+    opened = []
+    monkeypatch.setattr(aircraftpage, "open_file", lambda path: opened.append(path) or "")
+    page.broken.open_button.invoke()
+    assert opened == [folder / "broken.toml"]
+    # Mended in the editor, it is an ordinary profile again.
+    (folder / "broken.toml").write_text('[aircraft]\nicao = "X"\n', encoding="utf-8")
+    app.watch_files()
+    assert page.form.winfo_manager() and page.chosen == "broken"
 
 
-def test_switching_a_profile_on_keeps_its_comments(aircraft):
-    _app, tab, folder = aircraft
-    tab.tree.selection_set("example")
-    tab.app.root.update()
-    assert tab.toggle_button.cget("text") == "Switch on"
-    tab.toggle_enabled()
-    after = (folder / "example.toml").read_text(encoding="utf-8")
-    assert after == EXAMPLE.read_text(encoding="utf-8").replace("\nenabled = false\n",
-                                                                "\nenabled = true\n")
-    assert tab.tree.set("example", "on") == "yes"
-    assert tab.toggle_button.cget("text") == "Switch off"
+def test_a_broken_default_is_listed_as_broken(aircraft):
+    app, page, folder = aircraft
+    (folder / "default.toml").write_text("[[screen]\n", encoding="utf-8")
+    app.watch_files()
+    page.choose("default")
+    assert page.broken.winfo_manager()
 
 
-def test_the_profile_the_running_daemon_chose_is_marked(aircraft, tmp_path):
-    """Read from run's own log line, through the Monitor tab that owns the output."""
-    from test_gui_logparse import _profile_log_lines
-
-    from glasslinkxp.profiles import AircraftIdentity
-
-    app, tab, _folder = aircraft
-    (tmp_path / "elsewhere").mkdir()
-    (line,) = _profile_log_lines(tmp_path / "elsewhere", [AircraftIdentity("E55P", "x.acf")],
-                                 profile_keys=("example",))
-    run = tabs.tab_widget(app, "RunTab")
-    run._set_running(True)
-    run.on_event(Line(line))
-    assert tab.live_text.get() == "E55P (x.acf): profile 'example'"
-    assert tab.tree.item("example", "text") == tabs.ACTIVE_MARK + "example"
-    assert "active" in tab.tree.item("example", "tags")
-    run._set_running(False)
-    assert tab.tree.item("example", "text") == "example"
-    assert "not running" in tab.live_text.get()
+# -- the form ------------------------------------------------------------------
 
 
-def test_draw_its_boxes_opens_the_nav_com_tab_on_that_profile(aircraft):
-    app, tab, _folder = aircraft
-    tab.tree.selection_set("example")
-    app.root.update()
-    tab._to_radios()
-    radios = tabs.tab_widget(app, "RadiosTab")
-    assert app.pages.current_index() == tabs.tab_index("RadiosTab")
-    assert radios.target_key() == "example"
-
-
-# -- the file under the editor ---------------------------------------------------
-
-
-def _edit(tab, key, note="# my note\n"):
-    tab.tree.selection_set(key)
-    tab.app.root.update()
-    tab.text.insert("end", note)
-    assert tab.unsaved()
-
-
-def _boxes_saved_from_the_nav_com_tab(app, key, monkeypatch, asked):
-    """Record a page, draw its NAV/COM boxes, Save there -- as reported."""
-    radios = tabs.tab_widget(app, "RadiosTab")
-    radios.check = lambda: None
-    radios.select_target(key)
-    radios._regions[("pfd", "com")] = (0.70, 0.01, 0.15, 0.09)
-    monkeypatch.setattr("tkinter.messagebox.askokcancel",
-                        lambda *a, **k: (asked.append(a[1]), True)[1])
-    radios.save()
-    monkeypatch.undo()
-
-
-def test_saving_the_editor_over_boxes_the_nav_com_tab_saved_asks_first(aircraft, monkeypatch):
-    """The editor's text is the whole file: saved without a check, it wiped
-    the [radios] the NAV/COM tab had just written to the same profile."""
-    app, tab, folder = aircraft
-    path = folder / "example.toml"
-    _edit(tab, "example")
-    asked = []
-    _boxes_saved_from_the_nav_com_tab(app, "example", monkeypatch, asked)
-    assert asked and "unsaved edits to example.toml" in asked[0], \
-        "the NAV/COM tab warns before writing a file the editor has edits to"
-    with_boxes = path.read_text(encoding="utf-8")
-    assert load_profile(path, ["pfd", "mfd"]).radios
-
-    answers = []
-    monkeypatch.setattr("tkinter.messagebox.askyesnocancel",
-                        lambda *a, **k: (answers.append(a[1]), None)[1])
-    tab.save()  # Cancel
-    assert answers and "changed on disk" in answers[0]
-    assert path.read_text(encoding="utf-8") == with_boxes
-    assert tab.unsaved(), "the edits are still here"
-
-    monkeypatch.setattr("tkinter.messagebox.askyesnocancel", lambda *a, **k: False)
-    tab.save()  # No: reload
-    assert path.read_text(encoding="utf-8") == with_boxes
-    assert tab.text.get("1.0", "end-1c") == with_boxes and not tab.unsaved()
-
-
-def test_overwriting_a_file_changed_on_disk_is_a_choice(aircraft, monkeypatch):
-    app, tab, folder = aircraft
-    path = folder / "example.toml"
-    _edit(tab, "example")
-    path.write_text(path.read_text(encoding="utf-8") + "# from elsewhere\n", encoding="utf-8")
-    monkeypatch.setattr("tkinter.messagebox.askyesnocancel", lambda *a, **k: True)
-    tab.save()
+def test_each_field_applies_when_it_is_left(aircraft):
+    app, page, folder = aircraft
+    page.choose("sr22")
+    path = folder / "sr22.toml"
+    before = path.read_text(encoding="utf-8")
+    page.form.name.on_commit("My SR22")
+    page.form.acf.on_commit("SR22.acf, Cirrus")
+    page.form.icao.on_commit("SR22, S22T")
+    profile = load_profile(path)
+    assert (profile.name, profile.acf, profile.icao) == (
+        "My SR22", ("SR22.acf", "Cirrus"), ("SR22", "S22T"))
     after = path.read_text(encoding="utf-8")
-    assert "# my note" in after and "# from elsewhere" not in after
+    assert len([1 for a, b in zip(before.splitlines(), after.splitlines()) if a != b]) == 3
+    assert _entries(page)["sr22"][0] == "My SR22"
 
 
-def test_an_unchanged_file_saves_without_asking(aircraft, monkeypatch):
-    _app, tab, folder = aircraft
-    _edit(tab, "example")
-    monkeypatch.setattr("tkinter.messagebox.askyesnocancel",
-                        lambda *a, **k: pytest.fail("nothing changed on disk"))
-    tab.save()
-    assert (folder / "example.toml").read_text(encoding="utf-8").endswith("# my note\n")
+def test_the_switch_turns_the_profile_off(aircraft):
+    _app, page, folder = aircraft
+    page.choose("sr22")
+    page.form.use.set(False)
+    page.form._set_use()
+    assert load_profile(folder / "sr22.toml").enabled is False
+    assert _entries(page)["sr22"][1] == "Off"
 
 
-def test_a_profile_renamed_while_open_is_said_and_not_looked_up_again(aircraft, monkeypatch):
-    """Save used to look the file up again by key: a KeyError after a rename
-    and Reload, swallowed under pythonw.exe, so Save silently did nothing."""
-    app, tab, folder = aircraft
-    _edit(tab, "example")
-    path = folder / "example.toml"
-    path.rename(folder / "renamed.toml")
-    tab.refresh()  # the Reload button
-    assert "no longer exists" in tab.path_text.get()
-    assert "no longer exists" in app.status._text.get()
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: False)
-    tab.save()
-    assert not path.exists()
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
-    tab.save()
-    assert path.read_text(encoding="utf-8").endswith("# my note\n"), \
-        "written back where it was opened, and only when asked"
+def test_a_profile_cannot_be_left_matching_nothing(aircraft):
+    app, page, folder = aircraft
+    page.choose("sr22")
+    page.form._set_fits(icao="")
+    page.form._set_fits(acf="")
+    assert load_profile(folder / "sr22.toml").acf == ("SR22.acf",)
+    assert page.form.acf.get() == "SR22.acf", "put back"
+    assert "needs" in said(app)
 
 
-def test_a_change_of_profiles_folder_does_not_retarget_the_editor(aircraft, monkeypatch,
-                                                                    tmp_path):
-    """After the folder changed, the same key named a different file -- and
-    Save wrote the editor's text over it."""
-    app, tab, folder = aircraft
-    _edit(tab, "example")
-    other = tmp_path / "other"
-    other.mkdir()
-    theirs = other / "example.toml"
-    theirs.write_text(EXAMPLE.read_text(encoding="utf-8") + "# theirs\n", encoding="utf-8")
-    app.document["app"]["profiles_dir"] = "other"
-    app.notify_config_changed()
-    assert "not in the profiles folder" in tab.path_text.get()
-    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
-    tab.save()
-    assert theirs.read_text(encoding="utf-8").endswith("# theirs\n")
-    assert (folder / "example.toml").read_text(encoding="utf-8").endswith("# my note\n")
+def test_the_pages_are_shown_under_their_display_with_their_identifying_keys(aircraft):
+    _app, page, folder = aircraft
+    page.choose("default")
+    screens = load_default(folder).screens
+    shown = {row.name: row for _title, rows in page.form.pages._groups for row in rows}
+    assert list(shown) == [s.name for s in screens]
+    for screen in screens:
+        assert shown[screen.name].match == frozenset(screen.match)
+        assert dict(shown[screen.name].labels) == {**screen.labels, **screen.match}
+    assert not page.form.identity.winfo_manager(), "Default is for every aircraft"
 
 
-def test_creating_a_profile_asks_before_discarding_unsaved_edits(aircraft, monkeypatch):
-    _app, tab, folder = aircraft
-    _edit(tab, "example")
-    asked = []
-    monkeypatch.setattr("tkinter.messagebox.askyesno",
-                        lambda *a, **k: (asked.append(a[1]), False)[1])
-    tab.icao.set("E55P")
-    tab.create()
-    assert asked and "Discard" in asked[0]
-    assert not (folder / "e55p.toml").exists()
-    assert tab._key == "example" and "# my note" in tab.text.get("1.0", "end")
-
-    monkeypatch.setattr("tkinter.messagebox.askyesno", lambda *a, **k: True)
-    tab.create()
-    assert (folder / "e55p.toml").is_file() and tab._key == "e55p"
-
-
-def test_a_recorded_page_goes_to_the_profile_it_was_recorded_for(aircraft, monkeypatch,
-                                                                  capsys, tmp_path):
-    """screen-template is asynchronous: it used to land in whichever profile
-    happened to be open when it finished."""
-    app, tab, _folder = aircraft
-    tab.tree.selection_set("example")
+def test_clicking_a_page_opens_it(aircraft):
+    app, page, _folder = aircraft
+    page.choose("sr22")
     app.root.update()
-    finished = []
-    monkeypatch.setattr(app, "run_task",
-                        lambda spec, values, pane, on_finish: finished.append(on_finish))
-    tab.page_name.set("pfd-top")
-    tab.record_page()
-    tab.tree.selection_set("broken")
+    top, bottom, name = page.form.pages._spans[0]
+    page.form.pages.event_generate("<Button-1>", x=40, y=int((top + bottom) / 2))
+    assert page._view is page.page_editor
+    assert page.page_editor.name.get() == name
+
+
+def test_the_boxes_are_described(aircraft):
+    app, page, folder = aircraft
+    page.choose("sr22")
+    assert page.form.radios.cget("text") == "COM on the PFD, NAV on the MFD"
+    page.choose("default")
+    assert page.form.radios.cget("text") == "None"
+
+
+PHENOM = '[aircraft]\nname = "Phenom 300"\nicao = ["E55P"]\nacf = ["Phenom300"]\n'
+
+
+def _type(app, field, text):
+    app.root.focus_force()
+    field.focus_force()
     app.root.update()
-    assert tab._key == "broken"
-    before = tab.text.get("1.0", "end-1c")
-    frame = tmp_path / "pfd.png"
-    cv2.imwrite(str(frame), synth.render_menu("pfd_top"))
-    lines = _printed(capsys, ["-c", str(tmp_path / "config.toml"), "screen-template",
-                              "--image", str(frame), "--display", "pfd", "--name", "pfd-top"])
-    finished[0](0, lines)
-    assert tab.text.get("1.0", "end-1c") == before
-    assert "not added" in app.status._text.get()
+    field.delete(0, "end")
+    field.insert(0, text)
+
+
+@pytest.fixture
+def two(aircraft):
+    app, page, folder = aircraft
+    (folder / "phenom.toml").write_text(PHENOM, encoding="utf-8")
+    app.watch_files()
+    page.choose("phenom")
+    return app, page, folder
+
+
+def test_what_is_typed_for_one_aircraft_never_reaches_another(two):
+    """Typed, and then the other clicked in the list: which does not take the
+    focus, so the box still had it."""
+    app, page, folder = two
+    other = (folder / "sr22.toml").read_bytes()
+    _type(app, page.form.acf, "Phenom300E")
+    page.list._rows["sr22"][1].event_generate("<Button-1>", x=3, y=3)
+    app.root.update()
+    assert page.chosen == "sr22" and page.form.acf.get() == "SR22.acf"
+    page.form.acf.event_generate("<Return>")
+    app.root.update()
+    assert (folder / "sr22.toml").read_bytes() == other
+    assert load_profile(folder / "phenom.toml").acf == ("Phenom300E",), "where it was meant for"
+
+
+def test_nor_when_the_page_turns_to_the_loaded_aircraft_by_itself(two):
+    app, page, folder = two
+    other = (folder / "sr22.toml").read_bytes()
+    page._picked = False
+    _type(app, page.form.name, "My Phenom")
+    _type(app, page.form.acf, "Phenom300E")
+    app.page("monitor")._set_running(True)
+    app.page("monitor").on_event(Line("12:00:00 INFO    glasslinkxp.aircraft: "
+                                      + _selected("SR22", "SR22.acf", "sr22")))
+    app.root.update()
+    assert page.chosen == "sr22" and page.form.name.get() != "My Phenom"
+    assert (folder / "sr22.toml").read_bytes() == other
+    profile = load_profile(folder / "phenom.toml")
+    assert (profile.name, profile.acf) == ("My Phenom", ("Phenom300E",))
+
+
+def test_what_is_typed_applies_before_an_editor_opens(two):
+    app, page, folder = two
+    _type(app, page.form.name, "My Phenom")
+    page.open_radios()
+    assert load_profile(folder / "phenom.toml").name == "My Phenom"
+
+
+def test_an_editor_stays_with_its_aircraft_when_another_is_loaded(two):
+    """The duplicate-name check, and the file, are the one it was opened for."""
+    app, page, folder = two
+    page._picked = False
+    page.open_page(None)
+    _fill(page.page_editor, "mfd-main", {1: "A", 2: "B"}, (1, 2))
+    app.page("monitor")._set_running(True)
+    app.page("monitor").on_event(Line("12:00:00 INFO    glasslinkxp.aircraft: "
+                                      + _selected("SR22", "SR22.acf", "sr22")))
+    app.notify_profiles_changed()
+    assert page.page_editor.problem() == "", "the SR22 has one of that name; this one does not"
+    page.page_editor.save()
+    assert [s.name for s in load_profile(folder / "phenom.toml").screens] == ["mfd-main"]
+    assert page.chosen == "phenom"
+
+
+def test_a_profile_may_have_boxes_on_a_display_that_is_not_used(aircraft):
+    """The daemon checks it against every display there is."""
+    app, page, folder = aircraft
+    app.save_settings({("display", "mfd", "enabled"): False})
+    assert "sr22" in _entries(page) and _entries(page)["sr22"][1] != "Will not load"
+    page.choose("sr22")
+    page.form.name.on_commit("Still here")
+    assert load_profile(folder / "sr22.toml").name == "Still here"
+
+
+def test_with_no_display_in_use_a_page_can_still_be_edited(aircraft):
+    app, page, _folder = aircraft
+    app.save_settings({("display", key, "enabled"): False for key in ("pfd", "mfd")})
+    for key in app.pages.pages:
+        app.show_page(key)
+    app.show_page("aircraft")
+    page.choose("default")
+    page.open_page(None)
+    assert page.page_editor.screen().display == "pfd"
+    assert app.poll_failures == 0, app.last_poll_error
+
+
+# -- adding and deleting ---------------------------------------------------------
+
+
+def test_the_loaded_aircraft_can_be_added_with_one_click(aircraft, tmp_path):
+    app, page, folder = aircraft
+    _fly(app, tmp_path, "C172", "Cessna 172 (G1000).acf")
+    assert page.banner.winfo_manager()
+    assert page.add_button.cget("text") == "Add Cessna 172 (G1000)"
+    page.add_button.invoke()
+    (added,) = [p for p in load_profiles(folder).profiles if "C172" in p.icao]
+    assert added.acf == ("Cessna 172 (G1000).acf",) and added.enabled
+    assert page.chosen == added.key
+    # The daemon has not picked it up yet, and still says there is none.
+    page.status_changed()
+    assert not page.banner.winfo_manager(), "a second click would make a pair that tie"
+
+
+def test_nothing_is_offered_when_it_has_one_or_had_one_turned_off(aircraft, tmp_path):
+    app, page, _folder = aircraft
+    page.choose("sr22")
+    page.form.use.set(False)
+    page.form._set_use()
+    _fly(app, tmp_path, "SR22", "SR22.acf")
+    assert not page.banner.winfo_manager()
+
+
+def test_two_profiles_that_tie_are_named(aircraft, tmp_path):
+    app, page, _folder = aircraft
+    _fly(app, tmp_path, "E55P", "Phenom300.acf", keys=("phenom-a", "phenom-b"))
+    text = page.banner_text.cget("text")
+    assert "phenom-a" in text and "phenom-b" in text
+    assert not page.add_button.winfo_manager()
+
+
+def test_an_aircraft_that_is_not_loaded_is_added_by_name(aircraft):
+    app, page, folder = aircraft
+    page.choose("<new>")
+    page.new_form.add()
+    assert "file name or its type code" in said(app)
+    page.new_form.icao.insert(0, "E55P")
+    page.new_form.add()
+    assert load_profile(folder / "e55p.toml").icao == ("E55P",)
+    assert page.chosen == "e55p" and page.form.winfo_manager()
+
+
+def test_an_aircraft_called_default_does_not_become_the_default(aircraft):
+    _app, page, folder = aircraft
+    before = (folder / "default.toml").read_bytes()
+    page.add("Default.acf", "")
+    assert (folder / "default.toml").read_bytes() == before
+    assert "Default.acf" in {acf for p in load_profiles(folder).profiles for acf in p.acf}
+
+
+def test_deleting_asks_and_keeps_the_file(aircraft, monkeypatch):
+    _app, page, folder = aircraft
+    answer = [False]
+    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: answer[0])
+    text = (folder / "sr22.toml").read_bytes()
+    page.choose("sr22")
+    page.ask_delete()
+    assert (folder / "sr22.toml").exists()
+    answer[0] = True
+    page.ask_delete()
+    assert not (folder / "sr22.toml").exists()
+    assert (folder / "sr22.toml.deleted").read_bytes() == text
+    assert "sr22" not in _entries(page) and page.chosen == "default"
+    # The next one of that name is saved, and saved again.
+    page.add("SR22.acf", "")
+    page.form.name.on_commit("Another")
+    assert (folder / "sr22.toml.deleted").read_bytes() == text
+
+
+# -- a softkey page ----------------------------------------------------------------
+
+
+def _fill(editor, name, labels, marked):
+    editor.name.put(name)
+    for cell, text in labels.items():
+        editor.fields[cell].put(text)
+        editor._typed(cell)
+    for cell in marked:
+        editor.toggle(cell)
+
+
+def test_an_edit_is_saved_to_that_page_alone(aircraft):
+    _app, page, folder = aircraft
+    path = folder / "sr22.toml"
+    before = load_profile(path)
+    page.choose("sr22")
+    target = before.screens[1]
+    page.open_page(target.name)
+    editor = page.page_editor
+    assert editor.screen() == type(target)(
+        target.name, target.display, target.match, {**target.labels, **target.match})
+    assert editor.delete_link.winfo_manager()
+    empty = next(cell for cell in range(1, 13) if cell not in editor.screen().labels)
+    editor.fields[empty].put("engine")
+    editor._typed(empty)
+    editor.save()
+    after = load_profile(path)
+    assert after.screens[1].labels[empty] == "ENGINE", "as the G1000 writes it"
+    assert after.screens[1].match == target.match
+    assert after.screens[0] == before.screens[0] and after.radios == before.radios
+    assert page._view is page.overview
+
+
+def test_a_key_left_empty_is_one_that_is_never_corrected(aircraft):
+    _app, page, folder = aircraft
+    page.choose("sr22")
+    page.open_page(None)
+    _fill(page.page_editor, "mine", {1: "A", 2: "B", 5: "C"}, (1, 2))
+    page.page_editor.save()
+    page.open_page("mine")
+    page.page_editor.fields[5].put("")
+    page.page_editor._typed(5)
+    page.page_editor.save()
+    saved = next(s for s in load_profile(folder / "sr22.toml").screens if s.name == "mine")
+    assert saved.labels == {1: "A", 2: "B"}
+
+
+def test_a_page_can_be_added_to_default_with_no_file_there(aircraft):
+    app, page, folder = aircraft
+    (folder / "default.toml").unlink()
+    app.watch_files()
+    page.choose("default")
+    page.open_page(None)
+    _fill(page.page_editor, "mine", {1: "A", 2: "B"}, (1, 2))
+    page.page_editor.save()
+    (screen,) = load_default(folder).screens
+    assert screen.name == "mine"
+
+
+def test_the_keys_that_identify_it_are_limited_and_said(aircraft):
+    _app, page, _folder = aircraft
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    assert editor.note.cget("text") == editor.HINT
+    assert editor.save_button.instate(["disabled"])
+    _fill(editor, "mine", {cell: f"K{cell}" for cell in range(1, 13)}, ())
+    assert editor.save_button.instate(["disabled"]), "nothing identifies it"
+    editor.toggle(1)
+    assert editor.save_button.instate(["!disabled"]) and "One key" in editor.note.cget("text")
+    editor.toggle(2)
+    assert editor.note.cget("text") == editor.HINT
+    for cell in range(3, MATCH_CELLS + 2):
+        editor.toggle(cell)
+    assert editor.save_button.instate(["disabled"])
+    assert str(MATCH_CELLS) in editor.note.cget("text")
+
+
+def test_an_empty_key_cannot_identify_a_page(aircraft):
+    _app, page, _folder = aircraft
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    editor.toggle(4)
+    assert editor.screen().match == {}
+    _fill(editor, "mine", {4: "A"}, (4,))
+    editor.fields[4].put("")
+    editor._typed(4)
+    assert editor.marks[4].cget("text") == editor.UNMARKED
+
+
+def test_a_label_too_long_for_the_stream_deck_is_refused(aircraft):
+    _app, page, _folder = aircraft
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    _fill(editor, "mine", {1: "ABCDEFGHIJKLMNOP", 2: "B"}, (1, 2))
+    assert "too long" in editor.note.cget("text")
+    assert editor.save_button.instate(["disabled"])
+
+
+def test_keys_another_page_has_too_are_pointed_out(aircraft):
+    _app, page, folder = aircraft
+    other = load_default(folder).screens[-1]
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    editor.display.choose(other.display)
+    _fill(editor, "mine", {cell: text for cell, text in other.match.items()}, tuple(other.match))
+    assert other.name in editor.note.cget("text") and "also has" in editor.note.cget("text")
+    assert editor.save_button.instate(["!disabled"]), "an aircraft's page may well replace it"
+
+
+def test_deleting_a_page_asks_and_takes_only_that_one(aircraft, monkeypatch):
+    _app, page, folder = aircraft
+    before = load_profile(folder / "sr22.toml").screens
+    monkeypatch.setattr("tkinter.messagebox.askokcancel", lambda *a, **k: True)
+    page.choose("sr22")
+    page.open_page(before[0].name)
+    page.page_editor.ask_delete()
+    assert load_profile(folder / "sr22.toml").screens == before[1:]
+
+
+def test_leaving_a_changed_page_asks_and_an_unchanged_one_does_not(aircraft, monkeypatch):
+    _app, page, _folder = aircraft
+    asks = []
+    monkeypatch.setattr("tkinter.messagebox.askokcancel",
+                        lambda *a, **k: asks.append(1) and False)
+    page.choose("sr22")
+    page.open_page(page.screens()[0].name)
+    page.page_editor.cancel()
+    assert asks == [] and page._view is page.overview
+    page.open_page(None)
+    page.page_editor.cancel()
+    assert asks == [], "a new page with nothing in it"
+    page.open_page(page.screens()[0].name)
+    page.page_editor.toggle(next(iter(page.page_editor.screen().match)))
+    page.page_editor.cancel()
+    assert asks == [1] and page._view is page.page_editor
+
+
+def test_a_label_the_vocabulary_lacks_is_added_when_its_page_is_saved(aircraft, tmp_path):
+    from glasslinkxp.config import load_config
+    from glasslinkxp.ocr import parse_labels
+
+    app, page, _folder = aircraft
+    page.choose("sr22")
+    page.open_page(None)
+    _fill(page.page_editor, "mine", {1: "INSET", 2: "ZZ TOP"}, (1, 2))
+    page.page_editor.save()
+    labels = Path(load_config(app.config_path).ocr.labels_file).read_text(encoding="utf-8")
+    assert "ZZ TOP" in parse_labels(labels) and parse_labels(labels).count("INSET") == 1
+
+
+# -- reading the display --------------------------------------------------------------
+
+
+def test_a_new_page_starts_from_what_is_on_the_display(aircraft, monkeypatch, tmp_path, capsys):
+    """Through the real command: its argv from the page, its output to it."""
+    import cv2
+
+    from glasslinkxp import synth
+    from glasslinkxp.gui import logparse
+    from glasslinkxp.main import main
+
+    app, page, _folder = aircraft
+    started = asked(app, monkeypatch)
+    frame = tmp_path / "frame.png"
+    cv2.imwrite(str(frame), synth.render_menu("pfd_menu"))
+    app.image_source.set(str(frame))
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    assert "Reading the PFD" in editor.note.cget("text")
+    assert str(editor.fields[1].cget("state")) == "disabled"
+    (argv,) = started
+    assert argv[argv.index("--display") + 1] == "pfd"
+
+    assert main(argv) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for line in lines:
+        app._task_event(Line(line))
+    app._task_event(Finished(0))
+    read = logparse.parse_page(lines)
+    assert editor.screen().labels == read.labels
+    assert set(editor.screen().match) == set(read.match)
+    assert str(editor.fields[1].cget("state")) == "normal"
+
+
+def test_choosing_the_other_display_reads_it_unless_something_was_typed(aircraft, monkeypatch):
+    """A new page opened on the PFD and switched to the MFD kept the PFD's
+    keys, and would have been saved as an MFD page made of them."""
+    from glasslinkxp.gui.logparse import PageReading
+
+    app, page, _folder = aircraft
+    monkeypatch.setattr(app, "displays_live", lambda: True)
+    asked_for = []
+    monkeypatch.setattr(app, "run_task", lambda _spec, values, _done: asked_for.append(
+        values["display"]))
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    stale = editor._reading
+    editor.display.choose("mfd")
+    assert asked_for == ["pfd", "mfd"]
+
+    editor._read_done(stale, PageReading(
+        labels={2: "INSET", 4: "PFD"}, match=frozenset({2}), shaky={}))
+    assert editor.screen().labels == {}
+    assert str(editor.fields[1].cget("state")) == "disabled"
+
+    editor._read_done(editor._reading, PageReading(
+        labels={1: "ENGINE", 3: "MAP"}, match=frozenset({3}), shaky={}))
+    assert editor.screen().labels == {1: "ENGINE", 3: "MAP"}
+    editor.fields[5].put("TOPO")
+    editor.display.choose("pfd")
+    assert asked_for == ["pfd", "mfd"]
+    assert editor.screen().labels[5] == "TOPO"
+
+
+def test_a_key_read_unsurely_is_amber_until_it_is_looked_at(aircraft):
+    from glasslinkxp.gui import theme
+    from glasslinkxp.gui.logparse import PageReading
+
+    _app, page, _folder = aircraft
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    editor._read_done(editor._reading, PageReading(
+        {1: "A", 2: "B", 3: "S"}, frozenset({1, 2}), {3: 15}))
+    assert editor.fields[3].cget("highlightbackground") == theme.WARN
+    assert "amber" in editor.note.cget("text")
+    editor.fields[3].put("5")
+    editor._typed(3)
+    assert editor.fields[3].cget("highlightbackground") != theme.WARN
+    assert editor.note.cget("text") == editor.HINT
+
+
+def test_a_reading_that_comes_after_the_editor_was_left_changes_nothing(aircraft, monkeypatch):
+    from glasslinkxp.gui.logparse import PageReading
+
+    app, page, _folder = aircraft
+    asked(app, monkeypatch)
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    editor.read()
+    ticket = editor._reading
+    editor.cancel()
+    page.open_page(page.screens()[0].name)
+    shown = editor.screen()
+    editor._read_done(ticket, PageReading({1: "Z"}, frozenset(), {}))
+    assert editor.screen() == shown
+
+
+def test_a_display_that_cannot_be_read_leaves_the_keys_to_be_typed(aircraft, monkeypatch):
+    app, page, _folder = aircraft
+    asked(app, monkeypatch)
+    page.choose("sr22")
+    page.open_page(None)
+    editor = page.page_editor
+    assert not editor.read_button.winfo_manager(), "X-Plane is not there to read"
+    editor.read()
+    app._task_event(Line("12:00:00 ERROR   glasslinkxp: no visible window"))
+    app._task_event(Finished(2))
+    assert str(editor.fields[1].cget("state")) == "normal"
+    assert said(app) == "no visible window"
+    assert commands.SCREEN_TEMPLATE.busy not in said(app)

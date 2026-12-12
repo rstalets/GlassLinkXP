@@ -317,6 +317,26 @@ def test_apply_screen_reports_a_match_and_what_it_replaced():
     assert results[0].raw == "2", "the OCR answer stays visible for debugging"
 
 
+def test_the_lookup_line_says_which_profile_the_page_came_from():
+    """Two profiles can each have a page that fits the strip, and which one
+    answered is the first question when a correction is wrong."""
+    from glasslinkxp.screens import Screen, ScreenLibrary, Tier
+
+    def outcome(match):
+        own = Screen(name="own", display="pfd", match=match, labels={1: "X"})
+        shared = Screen(name="xpdr", display="pfd", match={9: "IDENT"}, labels={1: "0"})
+        library = ScreenLibrary.from_tiers(
+            [Tier("profile 'sr22'", (own,)), Tier("default profile", (shared,))])
+        results = [
+            CellResult(index=0, text="2", raw="2", confidence=54.0, match_score=1.0),
+            CellResult(index=8, text="IDENT", raw="IDENT", confidence=95.0, match_score=1.0),
+        ]
+        return _pipeline(screens=library)._apply_screen(results)
+
+    assert outcome({9: "IDENT"}).startswith("matched 'own' (profile 'sr22') on cells [9]; ")
+    assert outcome({9: "NRST"}).startswith("matched 'xpdr' (default profile) on cells [9]; ")
+
+
 def test_apply_screen_says_why_no_page_matched():
     from glasslinkxp.screens import Screen, ScreenLibrary
 

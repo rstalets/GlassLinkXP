@@ -89,6 +89,7 @@ def test_an_icon_that_will_not_load_costs_the_icon_not_the_window(caplog):
     assert "window icon" in caplog.text
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows takes the .ico")
 def test_elsewhere_the_window_carries_the_png_rather_than_tks_feather(tmp_path, monkeypatch):
     tk = pytest.importorskip("tkinter")
     from glasslinkxp.gui import prefs

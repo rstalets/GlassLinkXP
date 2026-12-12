@@ -10,10 +10,10 @@ to find out where the softkey strip is, and then to edit a TOML file by hand
 to say what they found, is asking a great deal.
 
 So this is a window over the same commands. It does not reimplement any of
-them: every button spawns the CLI and shows what it said, which means the GUI
-cannot drift into doing something subtly different from what the documentation
-describes, and a problem reproduced in the GUI can be reproduced on the
-command line -- the exact command is printed above each run's output.
+them: what it does, it does by running the CLI, so it cannot drift into doing
+something subtly different from what the documentation describes, and a problem
+seen in the window can be reproduced on the command line -- the exact command
+is in the output.
 """
 
 from __future__ import annotations
@@ -77,9 +77,8 @@ def launch(config_path: str | Path | None = None, tray: bool = False) -> int:
 
     if tray:
         # A login entry has no working directory of its own -- the desktop
-        # shortcut sets one, the Run key cannot -- and the "Open folder"
-        # buttons resolve the folders the children write relative to it. So
-        # resolve -c first, then stand where the shortcut would have.
+        # shortcut sets one, the Run key cannot. So resolve -c first, then
+        # stand where the shortcut would have.
         if config_path:
             config_path = Path(config_path).resolve()
         try:
@@ -92,9 +91,10 @@ def launch(config_path: str | Path | None = None, tray: bool = False) -> int:
         print(f"GlassLinkXP: no notification-area icon -- {why_not}.", file=sys.stderr)
     # Before the first window: notifications and the taskbar button say
     # "GlassLinkXP" rather than "Python" (see appid.py).
-    from . import appid
+    from . import appid, painting
 
     appid.register()
+    painting.follow_display_scaling()
     app = None
     try:
         root = tk.Tk()

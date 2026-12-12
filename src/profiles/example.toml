@@ -8,8 +8,8 @@
 # for the SR22 "corrects" the Phenom's SYSTEM to ENGINE. Put each aircraft's
 # pages in its own profile and that cannot happen.
 #
-# The window's Aircraft tab does steps 1 to 4 for you (Ask X-Plane, Create,
-# Record a page, Validate), and its NAV/COM tab draws the [radios] boxes. By
+# The window's Aircraft page does all of this for you: it adds a profile for the
+# loaded aircraft, reads its softkey pages in, and draws the NAV/COM boxes. By
 # hand, to make one for your aircraft:
 #   1. Copy this file in this folder, named after the aircraft
 #      (e.g. phenom300.toml -- the name is what the log calls it).
@@ -32,14 +32,17 @@
 # which means "this aircraft has no boxes to watch". A profile without one
 # uses config.toml's.
 #
+# Where a page is looked for: in this aircraft's profile first, and in
+# default.toml, beside this file, when no page here matches the keys on screen.
+# So write only the pages that differ from the default ones; a page of yours
+# that matches the screen always wins over one in default.toml.
+#
 # Which profile applies:
-#   * none matches (or X-Plane is not running) -> the default pages, from
-#     ocr.screens_file, exactly as if there were no profiles at all;
-#   * one matches -> its pages REPLACE the default pages (or are added to them,
-#     with include_default_screens = true, its own page winning a name clash);
+#   * none matches (or X-Plane is not running) -> default.toml only;
+#   * one matches -> its pages, then default.toml's;
 #   * an `acf` match beats an `icao` match -- the ICAO code is shared by every
 #     variant of a type, the file name tells them apart;
-#   * two profiles matching equally well -> neither: the default pages, and a
+#   * two profiles matching equally well -> neither: default.toml only, and a
 #     warning naming both. Make one of them more specific.
 
 [aircraft]
@@ -53,12 +56,10 @@ icao = ["EXAMPLE"]
 # this version or later -- an older one cannot report the file name, and then
 # only `icao` is used.
 acf = ["example-aircraft-that-does-not-exist"]
-# true: keep the default pages too, and add these to them.
-include_default_screens = false
 # Delete this line in your own copy. A profile is on unless it says otherwise.
 enabled = false
 
-# The aircraft's softkey pages, in exactly the screens.toml format:
+# The aircraft's softkey pages, in the same format as default.toml's:
 #   match   cells that must all read exactly this, confidently, to identify
 #           the page. Two or three keys that read cleanly and never change
 #           while the page is up -- not the whole page: every one has to read

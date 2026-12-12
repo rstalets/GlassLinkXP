@@ -1,8 +1,10 @@
 """Identifying a softkey page from its confident labels."""
 
+import tomllib
+
 import pytest
 
-from glasslinkxp.screens import Screen, ScreenError, ScreenLibrary, load_screens
+from glasslinkxp.screens import Screen, ScreenError, ScreenLibrary, Tier, parse_screens
 
 XPDR = Screen(
     name="xpdr-code",
@@ -54,82 +56,117 @@ def test_empty_library_identifies_nothing():
     assert ScreenLibrary().identify("pfd", LIVE_LABELS, LIVE_CONF, 85.0) is None
 
 
+# -- tiers: the order pages are searched in ----------------------------------
+
+
+def _tiers(*tiers):
+    return ScreenLibrary.from_tiers([Tier(name, tuple(pages)) for name, pages in tiers])
+
+
+def test_a_later_tier_is_searched_only_when_an_earlier_one_has_no_match():
+    own = Screen(name="own", display="pfd", match={9: "IDENT"}, labels={1: "X"})
+    both = _tiers(("first", [own]), ("second", [XPDR]))
+    assert both.identify("pfd", LIVE_LABELS, LIVE_CONF, 85.0) is own, \
+        "the second is the more specific page, and is not asked"
+    assert both.identify("pfd", LIVE_LABELS, {**LIVE_CONF, 9: 40.0}, 85.0) is None
+    missed = _tiers(("first", [Screen("own", "pfd", {9: "NRST"})]), ("second", [XPDR]))
+    assert missed.identify("pfd", LIVE_LABELS, LIVE_CONF, 85.0) is XPDR
+
+
+def test_a_tie_stops_the_search():
+    a = Screen(name="a", display="pfd", match={9: "IDENT"})
+    b = Screen(name="b", display="pfd", match={10: "BKSP"})
+    assert _tiers(("first", [a, b]), ("second", [XPDR])).identify(
+        "pfd", LIVE_LABELS, LIVE_CONF, 85.0) is None
+
+
+def test_an_empty_tier_is_passed_over():
+    assert _tiers(("first", []), ("second", [XPDR])).identify(
+        "pfd", LIVE_LABELS, LIVE_CONF, 85.0) is XPDR
+
+
+def test_a_page_knows_which_tier_it_came_from():
+    """By identity: the same page written in both files is two pages."""
+    from dataclasses import replace
+
+    twin = replace(XPDR)
+    both = _tiers(("profile 'sr22'", [twin]), ("default profile", [XPDR]))
+    assert both.tier_of(twin) == "profile 'sr22'"
+    assert both.tier_of(XPDR) == "default profile"
+    assert both.screens == [twin, XPDR] and len(both) == 2
+    assert ScreenLibrary([XPDR]).tier_of(XPDR) == "", "one unnamed list has no tier to name"
+
+
 # -- loading ---------------------------------------------------------------
 
 
-def _write(tmp_path, text):
-    path = tmp_path / "screens.toml"
-    path.write_text(text, encoding="utf-8")
-    return path
+def _parse(text):
+    return parse_screens(tomllib.loads(text), "p.toml")
 
 
-def test_loads_a_definition(tmp_path):
-    path = _write(tmp_path, """
+def test_loads_a_definition():
+    text = ("""
 [[screen]]
 name = "xpdr-code"
 display = "pfd"
 match = { 9 = "IDENT", 10 = "BKSP" }
 labels = { 1 = "0", 2 = "1" }
 """)
-    screens = load_screens(path)
+    screens = _parse(text)
     assert len(screens) == 1
     assert screens[0].match == {9: "IDENT", 10: "BKSP"}
     assert screens[0].labels == {1: "0", 2: "1"}
 
 
-def test_labels_are_upper_cased_so_config_casing_does_not_matter(tmp_path):
-    path = _write(tmp_path, """
+def test_labels_are_upper_cased_so_config_casing_does_not_matter():
+    text = ("""
 [[screen]]
 name = "x"
 display = "pfd"
 match = { 9 = "ident" }
 labels = { 1 = "back" }
 """)
-    screens = load_screens(path)
+    screens = _parse(text)
     assert screens[0].match[9] == "IDENT"
     assert screens[0].labels[1] == "BACK"
 
 
-def test_a_page_with_no_match_cells_is_rejected(tmp_path):
+def test_a_page_with_no_match_cells_is_rejected():
     """It would match every strip and overwrite all of them."""
-    path = _write(tmp_path, """
+    text = ("""
 [[screen]]
 name = "greedy"
 display = "pfd"
 labels = { 1 = "0" }
 """)
     with pytest.raises(ScreenError, match="no match cells"):
-        load_screens(path)
+        _parse(text)
 
 
-def test_a_page_without_a_name_is_rejected(tmp_path):
-    path = _write(tmp_path, '[[screen]]\ndisplay = "pfd"\nmatch = { 9 = "IDENT" }\n')
+def test_a_page_without_a_name_is_rejected():
+    text = ('[[screen]]\ndisplay = "pfd"\nmatch = { 9 = "IDENT" }\n')
     with pytest.raises(ScreenError, match="needs a name"):
-        load_screens(path)
+        _parse(text)
 
 
-def test_a_non_numeric_cell_is_rejected(tmp_path):
-    path = _write(tmp_path, """
+def test_a_non_numeric_cell_is_rejected():
+    text = ("""
 [[screen]]
 name = "x"
 display = "pfd"
 match = { nine = "IDENT" }
 """)
     with pytest.raises(ScreenError, match="not a cell number"):
-        load_screens(path)
+        _parse(text)
 
 
-def test_missing_file_is_not_an_error(tmp_path):
-    assert load_screens(tmp_path / "absent.toml") == []
-    assert load_screens(None) == []
+def test_the_shipped_default_pages_load_and_find_the_live_keypad():
+    from glasslinkxp.config import PACKAGE_DIR
+    from glasslinkxp.profiles import default_library
 
-
-def test_the_shipped_definitions_load():
-    from glasslinkxp.config import OcrConfig
-
-    library = ScreenLibrary.load(OcrConfig().screens_file)
-    assert len(library) >= 1
-    assert library.identify("pfd", LIVE_LABELS, LIVE_CONF, 85.0) is not None
+    library = default_library(PACKAGE_DIR.parent / "profiles")
+    page = library.identify("pfd", LIVE_LABELS, LIVE_CONF, 85.0)
+    assert page is not None and page.name == "xpdr-code"
 
 
 # -- recording a page: which cells identify it -----------------------------------
@@ -182,6 +219,36 @@ def test_a_known_label_outranks_a_more_confident_raw_reading():
     cells = [_cell(1, "ENGINE", 90.0), _cell(2, "ANTI-ICE", 96.0, match_score=0.0),
              _cell(6, "ASSIST", 95.0, match_score=0.0), _cell(11, "FUEL", 91.0)]
     assert choose_match_cells(cells, 85.0, count=2) == {1: "ENGINE", 11: "FUEL"}
+
+
+def test_a_key_another_page_has_in_the_same_cell_is_passed_over():
+    """BACK reads best on the transponder page and is on the keypad's too, so
+    it says nothing about which of the two is showing."""
+    from glasslinkxp.screens import choose_match_cells
+
+    keypad = Screen(name="xpdr-code", display="pfd", match={10: "BKSP"},
+                    labels={9: "IDENT", 10: "BKSP", 11: "BACK"})
+    xpdr = [_cell(7, "VFR", 96.0), _cell(8, "CODE", 91.0), _cell(9, "IDENT", 93.0),
+            _cell(11, "BACK", 97.0)]
+    assert choose_match_cells(xpdr, 85.0, others=[keypad]) == {7: "VFR", 8: "CODE"}
+
+
+def test_the_declutter_key_is_passed_over_because_its_label_steps():
+    """The stock MFD's top level: DCLTR read at 90% and becomes DCLTR-1 when
+    pressed, which would lose the page."""
+    from glasslinkxp.screens import choose_match_cells
+
+    mfd = [_cell(1, "ENGINE", 96.0), _cell(3, "MAP", 95.0), _cell(10, "DCLTR", 99.0)]
+    assert choose_match_cells(mfd, 85.0) == {1: "ENGINE", 3: "MAP"}
+
+
+def test_shared_keys_are_used_when_there_are_not_two_of_its_own():
+    from glasslinkxp.screens import choose_match_cells
+
+    other = Screen(name="other", display="pfd", match={11: "BACK"},
+                   labels={9: "IDENT", 11: "BACK"})
+    cells = [_cell(7, "VFR", 90.0), _cell(9, "IDENT", 93.0), _cell(11, "BACK", 97.0)]
+    assert choose_match_cells(cells, 85.0, count=2, others=[other]) == {7: "VFR", 11: "BACK"}
 
 
 def test_nothing_below_the_floor_or_blank_is_chosen():

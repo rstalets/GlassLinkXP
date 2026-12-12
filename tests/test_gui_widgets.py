@@ -1,131 +1,140 @@
-"""ImageView / _load_scaled: the piece that decides whether the Cells tab
-shows the true pixels Tesseract received or a smoothed-down guess at them.
+"""The window's own widgets, apart from any page.
 
-Needs a display, and skips without one:
-    xvfb-run -a python -m pytest tests/test_gui_widgets.py
+Needs a display (skips without one):  xvfb-run -a python -m pytest tests/test_gui_widgets.py
 """
 
-from __future__ import annotations
-
-import numpy as np
 import pytest
 
-tk = pytest.importorskip("tkinter")
+from glasslinkxp.gui import theme, widgets
+from glasslinkxp.version import NO_VERSION
 
-from glasslinkxp.gui.widgets import ImageView, StatusBar, _load_scaled  # noqa: E402
-from glasslinkxp.version import NO_VERSION, __version__, display_version  # noqa: E402
+tk = pytest.importorskip("tkinter")
 
 
 @pytest.fixture
 def root():
     try:
-        r = tk.Tk()
+        root = tk.Tk()
     except tk.TclError as exc:  # pragma: no cover - depends on the machine
         pytest.skip(f"no display available for Tk ({exc})")
-    r.withdraw()
-    yield r
-    r.destroy()
+    theme.apply(root)
+    root.geometry("600x300+0+0")
+    yield root
+    root.destroy()
 
 
-def _write_binary_png(path, width, height):
-    import cv2
-
-    image = np.full((height, width), 255, dtype=np.uint8)
-    image[height // 3: 2 * height // 3, width // 3: 2 * width // 3] = 0
-    cv2.imwrite(str(path), image)
-    return image.shape[1], image.shape[0]
+# -- the status bar ----------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------
-# _load_scaled
-# ---------------------------------------------------------------------------
-
-
-def test_load_scaled_shrinks_a_big_image_into_a_small_box(root, tmp_path):
-    path = tmp_path / "big.png"
-    w, h = _write_binary_png(path, 320, 152)
-    image = _load_scaled(path, 100, 60, allow_shrink=True)
-    assert image.width() < w and image.height() < h
-
-
-def test_load_scaled_with_shrink_disallowed_keeps_native_size(root, tmp_path):
-    """This is the whole point of allow_shrink=False: a box far smaller than
-    the picture must not come back LANCZOS-smoothed to fit it -- the offline
-    corpus's hardest bug (a closed counter filled in during thresholding) was
-    only found once someone saw a picture of the preprocessed cell, and a
-    blurred one would have hidden it just as well as none at all."""
-    path = tmp_path / "big.png"
-    w, h = _write_binary_png(path, 320, 152)
-    image = _load_scaled(path, 100, 60, allow_shrink=False)
-    assert (image.width(), image.height()) == (w, h)
-
-
-def test_load_scaled_still_upscales_by_whole_numbers_when_shrink_is_disallowed(root, tmp_path):
-    """allow_shrink only removes the *shrink* branch; a small picture in a
-    generous box is still enlarged the same way as everywhere else in the
-    GUI, because that direction never introduces pixels Tesseract did not
-    see."""
-    path = tmp_path / "small.png"
-    w, h = _write_binary_png(path, 20, 10)
-    factor = int(min(100 / w, 60 / h))
-    image = _load_scaled(path, 100, 60, allow_shrink=False)
-    assert image.width() == w * factor and image.height() == h * factor
-
-
-# ---------------------------------------------------------------------------
-# ImageView
-# ---------------------------------------------------------------------------
-
-
-def test_imageview_default_shrinks_to_its_box(root, tmp_path):
-    path = tmp_path / "big.png"
-    _write_binary_png(path, 320, 152)
-    view = ImageView(root)
-    view.configure(width=100, height=60)
-    view.pack_propagate(False)
-    view.pack()
-    view.show(path)
-    root.update_idletasks()
-    view._render()
-    assert view._image.width() <= 100
-
-
-def test_imageview_with_shrink_disallowed_never_blurs_a_cell_smaller_than_its_box(root, tmp_path):
-    path = tmp_path / "big.png"
-    w, h = _write_binary_png(path, 320, 152)
-    view = ImageView(root, allow_shrink=False)
-    view.configure(width=100, height=60)
-    view.pack_propagate(False)
-    view.pack()
-    view.show(path)
-    root.update_idletasks()
-    view._render()
-    assert (view._image.width(), view._image.height()) == (w, h)
-
-
-# ---------------------------------------------------------------------------
-# the status bar's corner
-# ---------------------------------------------------------------------------
-
-def test_the_status_bar_shows_which_build_this_is(root):
-    """A screenshot carries no log, and a screenshot is how the window gets
-    reported. Same string the CLI logs, from the same file."""
-    bar = StatusBar(root)
-    assert bar.version.cget("text") == display_version(__version__)
-
-
-def test_a_long_status_message_does_not_push_the_version_off(root):
-    """The version is packed first for this reason: a widget packed after one
-    with expand=True gets what that one left over, which is nothing."""
-    bar = StatusBar(root)
+def test_a_long_message_does_not_push_the_version_off(root):
+    bar = widgets.StatusBar(root, version="1.2.3")
     bar.pack(fill="x")
-    bar.set("something went wrong: " + "and then some more detail " * 20, "error")
-    root.update_idletasks()
-    assert bar.version.winfo_reqwidth() > 0
-    assert bar.version.winfo_reqwidth() == StatusBar(root).version.winfo_reqwidth()
+    bar.set("a very long message " * 40)
+    root.update()
+    assert bar.version.cget("text") == "1.2.3"
+    assert bar.version.winfo_x() + bar.version.winfo_width() == bar.winfo_width()
 
 
-def test_a_build_with_no_version_file_says_so_in_the_corner(root):
-    """`vNO_VERSION` would read like something somebody tagged."""
-    bar = StatusBar(root, version=display_version(NO_VERSION))
-    assert bar.version.cget("text") == NO_VERSION
+def test_a_build_with_no_version_says_so(root, monkeypatch):
+    monkeypatch.setattr(widgets, "display_version", lambda: NO_VERSION)
+    assert widgets.StatusBar(root).version.cget("text") == NO_VERSION
+
+
+# -- softkeys --------------------------------------------------------------------
+
+
+def test_a_row_is_drawn_in_one_size_the_largest_that_fits_it_all(root):
+    fitter = widgets.Fitter(root, theme.KEY_FONTS)
+    biggest, smaller = theme.KEY_FONTS[:2]
+    row = ["FLIGHT PLAN", "MAP", ""]
+    assert fitter.font(row, fitter.width(biggest, "FLIGHT PLAN")) == biggest
+    room = fitter.width(biggest, "FLIGHT")
+    assert fitter.font(row, room) == biggest, "two words can go on two lines"
+    assert fitter.fit(biggest, "FLIGHT PLAN", room) == "FLIGHT\nPLAN"
+    room = fitter.width(smaller, "PROCEDURE")
+    font = fitter.font([*row, "PROCEDURE"], room)
+    assert font != biggest and fitter.fit(font, "PROCEDURE", room) == "PROCEDURE"
+    last = theme.KEY_FONTS[-1]
+    cut = fitter.fit(last, "PROCEDURE", fitter.width(last, "PROC…"))
+    assert cut.endswith("…") and fitter.width(last, cut) <= fitter.width(last, "PROC…")
+
+
+def test_the_whole_board_is_in_one_face_and_size(root):
+    strip = widgets.KeyStrip(root)
+    strip.pack(fill="x")
+    for labels in (["MAP"] * 12, ["MAP"] * 11 + ["PROCEDURE"], ["MAP"] * 12):
+        strip.show(labels, [0] * 12)
+        root.update()
+        assert len({strip.itemcget(text, "font") for _box, text in strip._items}) == 1
+
+
+def test_the_keys_share_the_width_and_keep_their_labels_over_a_resize(root):
+    strip = widgets.KeyStrip(root)
+    strip.pack(fill="x")
+    strip.show(["FLIGHT PLAN"] * 12, [0] * 12)
+    for width in (1400, 500):
+        root.geometry(f"{width}x300")
+        root.update()
+        boxes = [strip.coords(box) for box, _text in strip._items]
+        assert boxes[0][0] == 0 and boxes[-1][2] == pytest.approx(width - 1, abs=1)
+        sizes = {round(box[2] - box[0]) for box in boxes}
+        assert max(sizes) - min(sizes) <= 1
+    assert strip.shown() == [("FLIGHT PLAN", 0)] * 12
+
+
+# -- a field ---------------------------------------------------------------------
+
+
+def test_a_field_speaks_up_once_and_only_if_it_changed(root):
+    heard = []
+    field = widgets.Field(root, on_commit=heard.append)
+    field.put("a")
+    field.commit()
+    assert heard == []
+    field.insert("end", "b ")
+    field.commit()
+    field.commit()
+    assert heard == ["ab"]
+
+
+def test_a_field_being_typed_in_is_not_overwritten(root):
+    field = widgets.Field(root)
+    field.pack()
+    field.put("saved")
+    root.focus_force()
+    field.focus_force()
+    root.update()
+    field.insert("end", " and more")
+    field.show("from the file")
+    assert field.get() == "saved and more"
+    field.put("from the file")
+    assert field.get() == "from the file"
+
+
+# -- scrolling -----------------------------------------------------------------
+
+
+def test_a_frame_scrolls_only_as_far_as_there_is_something_to_see(root):
+    frame = widgets.ScrollFrame(root)
+    frame.pack(fill="both", expand=True)
+    inside = tk.Frame(frame.body, height=1000, width=10)
+    inside.pack()
+    root.update()
+    assert frame._bar.needed
+    frame.scroll_to(10_000)
+    root.update()
+    assert frame.body.winfo_y() == 300 - 1000
+    inside.configure(height=200)
+    root.update()
+    assert frame.body.winfo_y() == 0 and not frame._bar.needed
+
+
+def test_the_scrollbar_drags_the_frame(root):
+    frame = widgets.ScrollFrame(root)
+    frame.pack(fill="both", expand=True)
+    tk.Frame(frame.body, height=1200, width=10).pack()
+    root.update()
+    frame._bar.event_generate("<Button-1>", x=4, y=5)
+    frame._bar.event_generate("<B1-Motion>", x=4, y=155)
+    root.update()
+    assert frame.body.winfo_y() == pytest.approx(-600, abs=8)

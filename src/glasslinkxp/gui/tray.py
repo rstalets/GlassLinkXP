@@ -3,7 +3,7 @@ thread boundary it sits behind.
 
 No Tk in here, and no pystray at import time. The icon is a *view* of two
 things the window already knows -- whether the daemon is running, and what
-the Monitor tab last made of its output -- and a *remote control* for three
+the Monitor page last made of its output -- and a *remote control* for three
 things the window already does: show itself, Start/Stop, and quit. So the
 decisions (which menu, which tooltip, whether closing hides or
 quits, what a background launch does first) are plain functions here and are
@@ -20,8 +20,8 @@ that queue on the Tk thread, exactly as it drains the children's output. The
 same queue carries the single-instance guard's "show yourself" from a second
 launch, which arrives on yet another thread.
 
-**Start is the Monitor tab's own.** The tray does not build an argv; it asks
-the app to start through the Monitor tab's ``start()``, which is the same
+**Start is the Monitor page's own.** The tray does not build an argv; it asks
+the app to start through the Monitor page's ``start()``, which is the same
 method opening the window and a restart call, so the tray cannot drift into
 starting the daemon differently from the window.
 """
@@ -77,9 +77,9 @@ TOOLTIP_MAX = 127
 class TrayState:
     """Everything the icon shows, as one immutable snapshot."""
 
-    #: The daemon is running (as the Monitor tab believes it: see RunTab._running).
+    #: The daemon is running (as the Monitor page believes it: see MonitorPage._running).
     running: bool = False
-    #: The Monitor tab's own state line, e.g. "No frames from mfd". Optional: an
+    #: The Monitor page's own state line, e.g. "No frames from MFD". Optional: an
     #: empty string just means "nothing more to say than running/stopped".
     detail: str = ""
     #: The frame source is a PNG or a folder, not the live pop-outs. Worth

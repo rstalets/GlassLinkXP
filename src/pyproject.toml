@@ -11,12 +11,11 @@ dependencies = [
     # One WebSocket message per cycle instead of one HTTP PATCH per changed
     # cell. Pure-Python wheel, no build step.
     "websocket-client>=1.7,<2",
-    # The GUI writes config.toml; tomllib reads TOML and does not write it.
+    # Only the tests use this now, to write TOML.
     "tomli-w>=1.0,<2",
-    # ...and tomli-w writes no comments, which is right for config.toml (the
-    # GUI's form owns that file) and wrong for an aircraft profile, which is
-    # a hand-written, commented file the GUI only adds a [radios] table to.
-    # tomlkit edits a document in place and keeps everything it did not touch.
+    # The window edits config.toml and the aircraft profiles, and an update
+    # edits config.toml: files people write by hand and comment. This changes
+    # a document in place and keeps everything it was not asked to touch.
     "tomlkit>=0.12,<0.14",
     # The window's dark theme (Sun Valley, Windows 11 style) over the ttk
     # widgets the GUI already uses. Pure Python plus Tcl and images, no build
@@ -110,5 +109,5 @@ build-backend = "setuptools.build_meta"
 packages = ["glasslinkxp", "glasslinkxp.gui"]
 
 [tool.setuptools.package-data]
-glasslinkxp = ["labels.txt", "screens.toml", "VERSION"]
+glasslinkxp = ["labels.txt", "VERSION"]
 "glasslinkxp.gui" = ["glasslinkxp.ico", "glasslinkxp.png"]

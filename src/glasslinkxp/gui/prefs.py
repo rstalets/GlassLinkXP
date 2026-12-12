@@ -2,7 +2,7 @@
 
 Deliberately not stored in ``config.toml``: that file is the daemon's, it is
 the thing the user copies between machines and pastes into a bug report, and
-which tab the window was last on has no business in it.
+which page the window was last on has no business in it.
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ DEFAULTS: dict[str, Any] = {
     #: the labels and sends X-Plane nothing.
     "publish": True,
     "window": "",
-    "tab": 0,
+    #: The page it was last on (``tabs.PAGES``).
+    "page": "monitor",
     #: The hamburger: whether the menu was folded to its icons.
     "menu_collapsed": False,
     #: Whether the displays after the first one take their strip position

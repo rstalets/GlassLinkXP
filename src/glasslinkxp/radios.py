@@ -43,8 +43,8 @@ here has seen a live frame. ``dump-radios`` prints exactly the numbers these
 settings should be checked against.
 
 The log lines are the format constants below. They are a contract:
-``gui/logparse.parse_radio_line`` and ``parse_radio_detail`` read them back,
-and ``tests/test_gui_logparse.py`` produces its input by running this module.
+``gui/logparse.parse_radio_line`` reads the first two back, and
+``tests/test_gui_logparse.py`` produces its input by running this module.
 """
 
 from __future__ import annotations

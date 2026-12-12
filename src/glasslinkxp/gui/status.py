@@ -4,9 +4,9 @@ The daemon reports its state in log lines -- waiting for X-Plane, a window
 captured or lost, a display starved of frames, which aircraft profile is in
 use, which NAV/COM row is selected -- and ``logparse`` reads each of them
 back. This is where those readings are *kept*: one object, fed every line
-the daemon writes, that the Monitor, Setup, Aircraft and NAV/COM pages,
-the header and the tray icon all describe the daemon from. So they cannot disagree, and
-none of them parses anything itself.
+the daemon writes, that the pages, the header and the tray icon all describe
+the daemon from. So they cannot disagree, and none of them parses anything
+itself.
 
 No Tk in here: every rule about what to show is tested without a display
 (``tests/test_gui_status.py``), fed the lines the real producers log.
@@ -20,19 +20,20 @@ Two rules worth knowing:
 * **Waiting for X-Plane hides the rest.** While the sim is not there the last
   aircraft and radio rows are history, not state, so the short summaries the
   tray uses leave them out rather than show them as if current, the radio
-  rows and the last labels are forgotten, and the Monitor tab's NAV/COM
+  rows and the last labels are forgotten, and the Monitor page's NAV/COM
   text and label board go blank (:attr:`DaemonStatus.waiting_for_xplane`).
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from ..config import RADIO_BOXES
 from . import logparse
 from .logparse import CaptureState, ProfileLine, RadioLine
 
-#: ``DaemonStatus.level`` values: the Monitor tab colours its state line by
+#: ``DaemonStatus.level`` values: the Monitor page colours its state line by
 #: them, and the header pill and the tray tooltip read them.
 STOPPED = "stopped"
 WAITING = "waiting"
@@ -56,8 +57,8 @@ class DaemonStatus:
     #: box -> the last answer logged for it. A box with no entry has never
     #: had an answer: not configured, or not read yet.
     radios: dict[str, RadioLine] = field(default_factory=dict)
-    #: display -> the labels last read off it. What the Setup page judges the
-    #: strip position by.
+    #: display -> the labels last read off it. What the strip position is
+    #: judged by.
     rows: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     # -- lifecycle -------------------------------------------------------------
@@ -93,7 +94,7 @@ class DaemonStatus:
     def feed(self, line: str) -> bool:
         """Take one line of the daemon's output. True if anything shown changed.
 
-        A label row is not handled here -- the Monitor tab parses those for its
+        A label row is not handled here -- the Monitor page parses those for its
         board and tells this about them through :meth:`saw_frames`, so a row
         is not parsed twice on every frame.
         """
@@ -134,7 +135,7 @@ class DaemonStatus:
                 # Every window went with the sim; what the displays were doing
                 # before is not what they are doing now -- nor which row the
                 # radios were on, which was read off those windows. Seen live:
-                # the Monitor tab still said "COM 1 (pfd), NAV 1 (mfd)" with
+                # the Monitor page still said "COM 1 (pfd), NAV 1 (mfd)" with
                 # X-Plane quit. The daemon logs each box afresh on re-attach.
                 self.windows = {}
                 self.starved = set()
@@ -169,36 +170,39 @@ class DaemonStatus:
         return RUNNING
 
     def state_line(self) -> str:
-        """The Monitor tab's one-line state, which is also the tray's first word."""
+        """The Monitor page's one-line state, which is also the tray's first word."""
         if not self.running:
             return "Stopped"
         if self.waiting_for_xplane:
             return "Waiting for X-Plane"
         if self.starved:
-            return f"No frames from {', '.join(sorted(self.starved))}"
+            return f"No frames from {' or '.join(k.upper() for k in sorted(self.starved))}"
         waiting = self._waiting_windows()
         if waiting:
             noun = "window" if len(waiting) == 1 else "windows"
-            return f"Waiting for the {', '.join(waiting)} {noun}"
+            return f"Waiting for the {' and '.join(k.upper() for k in waiting)} {noun}"
         if self.xplane == logparse.XPLANE_FOUND and not self.windows:
             return "X-Plane found"
         return "Running"
 
-    def aircraft_text(self) -> str:
-        """Which aircraft, and which pages apply to it, in a few words."""
+    def aircraft_text(self, names: Mapping[str, str] = {}) -> str:  # noqa: B006 - read only
+        """The aircraft as its profile names it, else as X-Plane does. ``names``
+        is profile key -> name."""
         line = self.profile
-        if not self.running or line is None:
-            return "-"
-        if line.outcome == logparse.PROFILE_UNKNOWN:
-            return "unknown: default pages"
-        who = line.icao or "?"
-        if line.acf:
-            who += f" ({line.acf})"
+        if (not self.running or line is None or self.waiting_for_xplane
+                or line.outcome == logparse.PROFILE_UNKNOWN):
+            return ""
         if line.outcome == logparse.PROFILE_SELECTED:
-            return f"{who}: profile '{line.profile}'"
-        if line.outcome == logparse.PROFILE_AMBIGUOUS:
-            return f"{who}: profiles tie, default pages"
-        return f"{who}: no profile, default pages"
+            return names.get(line.profile or "", line.profile or "")
+        return " · ".join(part for part in (line.icao, line.acf) if part)
+
+    def unprofiled(self) -> ProfileLine | None:
+        """The loaded aircraft, when it has no profile of its own."""
+        line = self.profile
+        if (self.running and line is not None and not self.waiting_for_xplane
+                and line.outcome == logparse.PROFILE_DEFAULT and (line.icao or line.acf)):
+            return line
+        return None
 
     def aircraft_short(self) -> str:
         """The aircraft in a word or two, for the tray; "" when not worth saying."""
@@ -227,16 +231,9 @@ class DaemonStatus:
         return " ".join(parts)
 
     def radio_text(self) -> str:
-        """Each box's row and the display it was read from, for the Monitor tab."""
+        """Which row each box is on, for the Monitor page; "" before any answer."""
         if not self.running or self.waiting_for_xplane:
-            return "-"
-        parts = []
-        for box in RADIO_BOXES:
-            line = self.radios.get(box)
-            if line is None:
-                continue
-            if line.row:
-                parts.append(f"{box.upper()} {line.row} ({line.display})")
-            else:
-                parts.append(f"{box.upper()} unknown")
-        return ", ".join(parts) or "no box read yet"
+            return ""
+        return " · ".join(
+            f"{box.upper()} {self.radios[box].row or 'not clear'}"
+            for box in RADIO_BOXES if box in self.radios)

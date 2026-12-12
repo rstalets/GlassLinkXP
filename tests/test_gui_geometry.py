@@ -148,15 +148,6 @@ def test_an_unknown_edge_is_a_programming_error():
         geo.nudge_edge(StripGeometry(), "diagonal", 1, *FRAME)
 
 
-def test_padding_nudges_and_stops_short_of_swallowing_the_cell():
-    g = StripGeometry()
-    assert geo.nudge_padding(g, "x", 1).cell_pad_x == pytest.approx(g.cell_pad_x + 0.01)
-    for _ in range(500):
-        g = geo.nudge_padding(g, "x", 1)
-    assert g.cell_pad_x <= geo.MAX_PAD
-    g.validate()
-
-
 def test_moving_the_whole_strip_keeps_its_size():
     moved = geo.move(StripGeometry(), 10, -4, *FRAME)
     before = geo.strip_pixels(StripGeometry(), *FRAME)
@@ -255,13 +246,11 @@ def test_inside_knows_where_the_box_is():
 
 
 def test_every_step_of_a_calibration_still_agrees_with_split_cells():
-    """Draw, nudge every edge, pad -- and the cells are still the real ones."""
+    """Draw, nudge every edge -- and the cells are still the real ones."""
     width, height = FRAME
     g = geo.geometry_from_pixels(StripGeometry(), 60, 725, 1219, 781, width, height)
     for edge in ("left", "top", "right", "bottom"):
         g = geo.nudge_edge(g, edge, 2, width, height)
-    g = geo.nudge_padding(g, "x", 1)
-    g = geo.nudge_padding(g, "y", -1)
     g.validate()
 
     rects = cell_rects((height, width, 3), g)

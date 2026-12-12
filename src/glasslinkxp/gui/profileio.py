@@ -1,35 +1,28 @@
-"""Aircraft profiles on behalf of the window: find them, list them, make a new
-one, check one, and change one without losing what its author wrote in it.
+"""Profile files on behalf of the window: list them, check one, and change one
+without losing what its author wrote in it.
 
 No Tk in here, so all of it is tested without a display.
 
 **Reading is the daemon's own code.** Listing a folder is
 ``profiles.load_profiles`` and checking a file is ``profiles.parse_profile``
--- in this process, because ``profiles.py`` imports nothing heavier than the
-config and screens modules (no cv2, no Tesseract: the rule that the window
-never runs the pipeline is about the pipeline, not about reading a TOML file).
-So the Aircraft tab cannot accept a profile the daemon would refuse, or list
-one it would skip, and the folder is resolved by the daemon's own
-``config.profiles_directory``.
+or ``parse_default`` -- in this process, because ``profiles.py`` imports
+nothing heavier than the config and screens modules. So the Aircraft page
+cannot accept a profile the daemon would refuse, or list one it would skip.
 
-**Writing keeps the comments.** config.toml is rewritten whole by ``tomli-w``
-on purpose -- the Settings form owns that file and says so in its header. A
-profile is the opposite: a file somebody writes by hand, with notes in it
-about which page is which, that the window only ever changes in two small
-ways (``enabled``, and the ``[radios]`` table). Both go through ``tomlkit``,
-which edits a parsed document in place and writes back everything it was not
-asked to touch exactly as it was. ``tests/test_gui_profileio.py`` holds that
-to the byte over the shipped, heavily commented example.
+**Writing keeps everything else.** A profile is a file people write by hand
+and keep notes in. Each function here takes the whole text and gives back the
+whole text with one thing changed, through ``tomlkit`` for a table and by
+whole lines for a page, and every page edit is compared with what was asked
+for before it is returned.
 """
 
 from __future__ import annotations
 
-import logging
 import re
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from ..config import (
     ConfigError,
@@ -39,8 +32,9 @@ from ..config import (
     profiles_directory,
     radios_document,
 )
-from ..profiles import LOG as PROFILES_LOG
-from ..profiles import Profile, ProfileError, ProfileSet, load_profiles, parse_profile
+from ..profiles import DEFAULT_PROFILE, DefaultProfile, Profile, ProfileError, ProfileSet
+from ..profiles import is_default_profile, load_profiles, parse_default, parse_profile
+from ..screens import MATCH_CELLS, Screen
 
 #: How many decimal places a rectangle is written with. Six is a millionth of
 #: the window -- a thousandth of a pixel on any pop-out there is -- so the
@@ -79,51 +73,17 @@ def path_for(directory: Path, key: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Check:
-    """What the daemon would make of one profile's text."""
-
-    profile: Profile | None
-    #: Why it would be skipped, or "".
-    error: str = ""
-    #: What it would warn about and then ignore (an unknown section, a
-    #: misspelt key) -- worth showing, because ignored is not the same as read.
-    warnings: tuple[str, ...] = ()
-
-    @property
-    def ok(self) -> bool:
-        return self.profile is not None
-
-
-class _Collect(logging.Handler):
-    def __init__(self) -> None:
-        super().__init__(level=logging.WARNING)
-        self.messages: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.messages.append(record.getMessage())
-
-
-def check_text(text: str, path: Path, displays: Iterable[str] | None = None) -> Check:
+def check_text(text: str, path: Path,
+               displays: Iterable[str] | None = None) -> Profile | DefaultProfile:
     """Parse ``text`` as the profile at ``path`` would be parsed by the daemon.
-
-    The warnings ``parse_profile`` logs are caught and handed back rather than
-    left in a log nobody reads: a section the daemon ignores is the thing
-    somebody pressing Validate most needs to hear about.
-    """
+    Raises ProfileError with the reason it would be skipped."""
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        return Check(None, f"{Path(path).name}: {exc}")
-    handler = _Collect()
-    PROFILES_LOG.addHandler(handler)
-    try:
-        profile = parse_profile(raw, Path(path), displays)
-    except ProfileError as exc:
-        return Check(None, str(exc), tuple(handler.messages))
-    finally:
-        PROFILES_LOG.removeHandler(handler)
-    return Check(profile, "", tuple(handler.messages))
+        raise ProfileError(f"{Path(path).name}: {exc}") from exc
+    if is_default_profile(path):
+        return parse_default(raw, Path(path))
+    return parse_profile(raw, Path(path), displays)
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +101,8 @@ def suggest_key(icao: str, acf: str, existing: Iterable[str] = ()) -> str:
     """
     stem = Path(acf.strip()).stem if acf.strip() else icao.strip()
     base = re.sub(r"[^a-z0-9]+", "-", stem.casefold()).strip("-") or "aircraft"
-    taken = {key.casefold() for key in existing}
+    # default.toml is the pages every aircraft shares, never one aircraft's.
+    taken = {key.casefold() for key in existing} | {Path(DEFAULT_PROFILE).stem}
     key, number = base, 2
     while key.casefold() in taken:
         key = f"{base}-{number}"
@@ -156,46 +117,35 @@ def _toml(value: Any) -> str:
 
 
 def new_profile_text(icao: str, acf: str, name: str = "") -> str:
-    """The text of a new profile for one aircraft, commented like the example.
+    """The text of a new profile for one aircraft.
 
     Raises ProfileError if it names neither an ICAO code nor an .acf name,
-    because such a profile can never match anything -- the daemon refuses it
-    for the same reason, and a file the window just made that the daemon then
-    skips would be a poor start.
+    because such a profile can never match anything.
     """
     icao, acf, name = icao.strip(), acf.strip(), name.strip()
     if not icao and not acf:
-        raise ProfileError("give an ICAO code, an .acf file name, or both")
-    title = name or acf or icao
-    lines = [
-        f"# Aircraft profile for {title}, made by the GlassLinkXP window.",
-        "#",
-        "# A running daemon re-reads this folder within a few seconds of a file in it",
-        "# changing, and reads it whenever it starts: saving is all it takes.",
+        raise ProfileError("give the aircraft's file name, its type code, or both")
+    title = name or Path(acf).stem or icao
+    return "\n".join([
+        f"# Aircraft profile for {title}, made in the GlassLinkXP window. It is",
+        "# re-read within a few seconds of a change.",
         "",
         "[aircraft]",
         f"name = {_toml(title)}",
-        "# The type code X-Plane reports (sim/aircraft/view/acf_ICAO): exact, any of",
-        "# the list, ignoring case. Every variant of a type shares it.",
+        "# The type code X-Plane reports: exact, ignoring case. Every variant of a",
+        "# type shares it.",
         f"icao = {_toml([icao] if icao else [])}",
-        "# Part of the .acf file name, ignoring case. An acf match beats an icao",
-        "# match, so this is what tells two variants of one type apart.",
+        "# Part of the .acf file name, ignoring case. It beats a type code match, so",
+        "# it is what tells two variants of one type apart.",
         f"acf = {_toml([acf] if acf else [])}",
-        "# false: only the pages below are used for this aircraft, so nothing is",
-        "# \"corrected\" to a page from another aircraft. true adds the default pages",
-        "# (ocr.screens_file) as well, this file's own winning a name clash.",
-        "include_default_screens = false",
         "",
-        "# This aircraft's softkey pages, in the screens.toml format. The Aircraft",
-        "# tab's \"Record a page\" reads one off the display and adds it here (or run",
-        "# `glasslinkxp screen-template --display mfd --name mfd-main`).",
-        "",
-        "# Where this aircraft draws its NAV and COM boxes goes in a [radios] table,",
-        "# which the NAV/COM tab writes. Without one, config.toml's [radios] applies;",
-        "# with an empty one, this aircraft has no boxes to watch.",
-        "",
-    ]
-    return "\n".join(lines)
+    ])
+
+
+def new_default_text() -> str:
+    """``default.toml`` for a folder that has none, ready for its first page."""
+    return ("# Softkey pages that are the same in every aircraft. They are looked in when\n"
+            "# no page in the loaded aircraft's own profile matches.\n")
 
 
 # ---------------------------------------------------------------------------
@@ -213,36 +163,24 @@ def _parse(text: str):
         raise ProfileError(f"the file is not valid TOML: {exc}") from exc
 
 
-def set_enabled(text: str, enabled: bool) -> str:
-    """``text`` with ``[aircraft] enabled`` set, and nothing else changed."""
+def set_aircraft(text: str, **values: Any) -> str:
+    """``text`` with keys of ``[aircraft]`` set -- ``name``, ``icao``, ``acf``,
+    ``enabled`` -- and nothing else changed."""
     import tomlkit  # noqa: PLC0415
 
     document = _parse(text)
     aircraft = document.get("aircraft")
     if not isinstance(aircraft, dict):
-        raise ProfileError("there is no [aircraft] table to switch on or off")
-    aircraft["enabled"] = enabled
+        raise ProfileError("there is no [aircraft] table to change")
+    for key, value in values.items():
+        if aircraft.get(key) != value:
+            aircraft[key] = value
     return tomlkit.dumps(document)
 
 
-def radios_of(text: str) -> tuple[RadioRegion, ...] | None:
-    """The boxes a profile's text gives, or None when it has no ``[radios]``.
-
-    None and empty are different answers, as they are to the daemon: None
-    means config.toml's boxes apply to this aircraft, empty means it has none.
-    Not checked against the configured displays -- the editor shows what the
-    file says, and the daemon's own check runs when the file is validated.
-    """
-    try:
-        raw = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
-        raise ProfileError(f"the file is not valid TOML: {exc}") from exc
-    if "radios" not in raw:
-        return None
-    try:
-        return parse_radios(raw["radios"], None)
-    except ConfigError as exc:
-        raise ProfileError(str(exc)) from exc
+def names(text: str) -> list[str]:
+    """What somebody typed in an "applies to" box, split at its commas."""
+    return [part.strip() for part in text.split(",") if part.strip()]
 
 
 def _rect(rect: Mapping[str, float]):
@@ -254,53 +192,192 @@ def _rect(rect: Mapping[str, float]):
     return table
 
 
+def radios_of(text: str) -> tuple[RadioRegion, ...] | None:
+    """The boxes a profile's text gives, or None when it has no ``[radios]``:
+    None means Default's apply to this aircraft, empty means it has none."""
+    raw = _loads(text)
+    if "radios" not in raw:
+        return None
+    try:
+        return parse_radios(raw["radios"], None)
+    except ConfigError as exc:
+        raise ProfileError(str(exc)) from exc
+
+
 def set_radios(text: str, regions: Iterable[RadioRegion] | None) -> str:
     """``text`` with its ``[radios]`` made to hold exactly ``regions``.
 
-    ``None`` removes the table, so config.toml's boxes apply to the aircraft;
-    an empty iterable leaves an empty ``[radios]``, which says it has none.
-    Everything outside ``[radios]`` is written back untouched, comments
-    included -- and inside it, only the rectangles that changed are replaced,
-    so a note beside a box that did not move stays beside it.
+    ``None`` removes it, so Default's boxes apply to the aircraft; an empty
+    iterable leaves an empty ``[radios]``, which says it has none. Done by whole
+    lines: a table's lines end at its last key, and the notes after it, which
+    are about whatever comes next, are not touched. Only the rectangles that
+    changed are rewritten, and the result is compared with what was asked for.
     """
+    before = _loads(text)
+    held = before.get("radios")
+    wanted = None if regions is None else _kept_where_equal(radios_document(regions), held)
+    if wanted == held:
+        return text
+    lines = text.split("\n")
+    spans = _radio_spans(lines)
+    if "radios" in before and not spans:
+        edited = _set_radios_inline(text, wanted)
+    else:
+        edited = _tidy("\n".join(
+            _edit_boxes(lines, spans, held, wanted) if wanted and _plain(lines, spans)
+            else _replace_tables(lines, spans, wanted)))
+    expected = {key: value for key, value in before.items() if key != "radios"}
+    if wanted is not None:
+        expected["radios"] = wanted
+    if _loads(edited) != expected:
+        raise ProfileError("its NAV/COM boxes are laid out in a way the window cannot edit")
+    return edited
+
+
+def _loads(text: str) -> dict[str, Any]:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ProfileError(f"the file is not valid TOML: {exc}") from exc
+
+
+def _rounded(rect: Mapping[str, float]) -> dict[str, float]:
+    return {key: round(float(value), RECT_DECIMALS) for key, value in rect.items()}
+
+
+def _kept_where_equal(wanted: Mapping[str, Any], held: Any) -> dict[str, Any]:
+    """``wanted`` as it is written, except that a box the file already has to
+    within a rounding stays as the file has it."""
+    out: dict[str, Any] = {}
+    for display, boxes in wanted.items():
+        for box, rect in boxes.items():
+            old = held.get(display) if isinstance(held, Mapping) else None
+            old = old.get(box) if isinstance(old, Mapping) else None
+            same = isinstance(old, Mapping) and set(old) == set(rect) \
+                and _rounded(old) == _rounded(rect)
+            out.setdefault(display, {})[box] = old if same else _rounded(rect)
+    return out
+
+
+_BOX = re.compile(r"^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)\{[^{}]*\}(\s*(?:#.*)?)$")
+_BARE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _radio_spans(lines: Sequence[str]) -> list[tuple[int, int, str]]:
+    """Each ``[radios...]`` table: its first line, the line after its last, and
+    its name without ``radios.``."""
+    spans = []
+    for start, line in enumerate(lines):
+        header = _TABLE.match(line)
+        name = header.group(1).strip() if header else ""
+        if name == "radios" or name.startswith("radios."):
+            spans.append((start, _end_of_table(lines, start), name[len("radios."):]))
+    return spans
+
+
+def _plain(lines: Sequence[str], spans: Sequence[tuple[int, int, str]]) -> bool:
+    """Whether the boxes are written one to a line under ``[radios.<display>]``."""
+    return all(
+        _BARE.match(name) and all(
+            not line.strip() or line.lstrip().startswith("#") or _BOX.match(line)
+            for line in lines[start + 1:end])
+        for start, end, name in spans)
+
+
+def _box_line(box: str, rect: Mapping[str, float]) -> str:
+    return f"{box} = {_rect(rect).as_string()}"
+
+
+def _edit_boxes(lines: Sequence[str], spans: Sequence[tuple[int, int, str]],
+                held: Any, wanted: Mapping[str, Any]) -> list[str]:
+    """The boxes that differ, changed in place; a display's table goes when its
+    last box does."""
+    out = list(lines)
+    last = spans[-1][1] if spans else None
+    new = {d: boxes for d, boxes in wanted.items() if d not in {name for *_s, name in spans}}
+    if new:
+        block = _tables(new)
+        if last is None:
+            out = [*_without_trailing_blanks(out), "", *block, ""]
+        else:
+            out[last:last] = ["", *block]
+    for start, end, display in reversed(spans):
+        boxes = wanted.get(display)
+        if boxes is None:
+            _cut(out, start, end)
+            continue
+        kept, seen = [], set()
+        for line in out[start + 1:end]:
+            match = _BOX.match(line)
+            if match is None:
+                kept.append(line)
+                continue
+            box = match.group(2)
+            if box in boxes:
+                seen.add(box)
+                same = boxes[box] == held[display][box]
+                kept.append(line if same else
+                            f"{match.group(1)}{box}{match.group(3)}"
+                            f"{_rect(boxes[box]).as_string()}{match.group(4)}")
+        kept += [_box_line(box, rect) for box, rect in boxes.items() if box not in seen]
+        out[start + 1:end] = kept
+    return out
+
+
+def _replace_tables(lines: Sequence[str], spans: Sequence[tuple[int, int, str]],
+                    wanted: Mapping[str, Any] | None) -> list[str]:
+    """Every ``[radios]`` table taken out, and ``wanted`` written once where the
+    first was."""
+    out = list(lines)
+    block = [] if wanted is None else _tables(wanted) if wanted else ["[radios]"]
+    if not spans:
+        return [*_without_trailing_blanks(out), "", *block, ""]
+    for index, (start, end, _name) in reversed(list(enumerate(spans))):
+        if index == 0 and block:
+            out[start:end] = block
+        else:
+            _cut(out, start, end)
+    return out
+
+
+def _cut(lines: list[str], start: int, end: int) -> None:
+    """Take out a table and the blank lines after it."""
+    while end < len(lines) - 1 and not lines[end].strip():
+        end += 1
+    del lines[start:end]
+
+
+def _without_trailing_blanks(lines: Sequence[str]) -> list[str]:
+    out = list(lines)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def _tables(boxes: Mapping[str, Any]) -> list[str]:
+    import json  # noqa: PLC0415 - a JSON string is a TOML basic string
+
+    out: list[str] = []
+    for display, rects in boxes.items():
+        name = display if _BARE.match(display) else json.dumps(display)
+        out += ["", f"[radios.{name}]", *(_box_line(b, r) for b, r in rects.items())]
+    return out[1:]
+
+
+def _set_radios_inline(text: str, wanted: Mapping[str, Any] | None) -> str:
+    """For boxes written without a header of their own: ``radios.pfd.com = ...``,
+    or one ``radios = { ... }``."""
     import tomlkit  # noqa: PLC0415
 
     document = _parse(text)
-    if regions is None:
-        if "radios" in document:
-            del document["radios"]
-        return _tidy(tomlkit.dumps(document))
-
-    wanted = radios_document(regions)
-    if not wanted:
-        # An empty table has to be written as one, with its own header: a
-        # [radios] holding nothing but implied by [radios.pfd] headers would
-        # vanish from the file when they go, and absent means something else.
-        if "radios" in document:
-            del document["radios"]
-        document.add("radios", tomlkit.table())
-        return _tidy(tomlkit.dumps(document))
-
-    if "radios" not in document:
-        document.add("radios", tomlkit.table(is_super_table=True))
-    radios = document["radios"]
-    for display in list(radios.keys()):
-        boxes = radios[display]
-        if display not in wanted or not isinstance(boxes, dict):
-            del radios[display]
-            continue
-        for box in list(boxes.keys()):
-            if box not in wanted[display]:
-                del boxes[box]
-    for display, boxes in wanted.items():
-        if display not in radios:
-            radios[display] = tomlkit.table()
-        for box, rect in boxes.items():
-            current = radios[display].get(box)
-            rounded = {k: round(float(v), RECT_DECIMALS) for k, v in rect.items()}
-            if isinstance(current, dict) and {k: current.get(k) for k in rounded} == rounded:
-                continue
-            radios[display][box] = _rect(rect)
+    del document["radios"]
+    if wanted is not None:
+        table = tomlkit.table(is_super_table=bool(wanted))
+        for display, boxes in wanted.items():
+            table[display] = tomlkit.table()
+            for box, rect in boxes.items():
+                table[display][box] = _rect(rect)
+        document.add("radios", table)
     return _tidy(tomlkit.dumps(document))
 
 
@@ -309,3 +386,217 @@ def _tidy(text: str) -> str:
     before a table it removes, so taking [radios] out and putting it back
     would otherwise grow the file a line at a time."""
     return text.rstrip("\n") + "\n"
+
+
+# ---------------------------------------------------------------------------
+# softkey pages
+# ---------------------------------------------------------------------------
+
+_TABLE = re.compile(r"^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(?:#.*)?$")
+_PAGE = re.compile(r"^\s*\[\[\s*screen\s*\]\]")
+
+
+def _end_of_table(lines: Sequence[str], start: int, inside: str = "\0") -> int:
+    """The line after the last key of the table whose header is line ``start``,
+    counting tables named ``inside...`` as part of it."""
+    end = start + 1
+    while end < len(lines):
+        header = _TABLE.match(lines[end])
+        if header and not header.group(1).startswith(inside):
+            break
+        end += 1
+    # What follows a table's last key is about whatever comes next.
+    while end > start + 1 and (not lines[end - 1].strip()
+                               or lines[end - 1].lstrip().startswith("#")):
+        end -= 1
+    return end
+
+
+def page_spans(lines: Sequence[str]) -> list[tuple[int, int]]:
+    """Where each ``[[screen]]`` block is, as (first line, line after the last).
+
+    Found by header lines, so the rest of the file can come out byte for byte.
+    A scan can be fooled, so each block is parsed on its own and compared with
+    what the whole file says; a difference raises rather than editing the
+    wrong lines.
+    """
+    unusual = ProfileError("its pages are laid out in a way the window cannot edit")
+    try:
+        entries = tomllib.loads("\n".join(lines)).get("screen", [])
+    except tomllib.TOMLDecodeError as exc:
+        raise ProfileError(f"the file is not valid TOML: {exc}") from exc
+    starts = [i for i, line in enumerate(lines) if _PAGE.match(line)]
+    if not isinstance(entries, list) or len(starts) != len(entries):
+        raise unusual
+    spans = []
+    for start, entry in zip(starts, entries):
+        end = _end_of_table(lines, start, inside="screen.")
+        try:
+            alone = tomllib.loads("\n".join(lines[start:end]))
+        except tomllib.TOMLDecodeError:
+            raise unusual from None
+        if alone != {"screen": [entry]}:
+            raise unusual
+        spans.append((start, end))
+    return spans
+
+
+def _cells(cells: Mapping[int, str]):
+    import tomlkit  # noqa: PLC0415
+
+    table = tomlkit.inline_table()
+    for cell, label in sorted(cells.items()):
+        table[str(cell)] = label
+    return table
+
+
+def _entry(page: Screen) -> dict[str, Any]:
+    return {"name": page.name, "display": page.display,
+            "match": {str(k): v for k, v in page.match.items()},
+            "labels": {str(k): v for k, v in page.labels.items()}}
+
+
+def _page_lines(page: Screen) -> list[str]:
+    return ["[[screen]]", f"name = {_toml(page.name)}", f"display = {_toml(page.display)}",
+            f"match = {_cells(page.match).as_string()}",
+            f"labels = {_cells(page.labels).as_string()}"]
+
+
+def _find(entries: Sequence[Mapping[str, Any]], name: str) -> int:
+    for index, entry in enumerate(entries):
+        if str(entry.get("name", "")).strip() == name:
+            return index
+    raise ProfileError(f"the page {name!r} is no longer in the file")
+
+
+def put_page(text: str, page: Screen, replacing: str | None = None) -> str:
+    """``text`` with ``page`` in it: in place of the one named ``replacing``,
+    whose other keys and notes are kept, or after the last page."""
+    import tomlkit  # noqa: PLC0415
+
+    lines = text.split("\n")
+    spans = page_spans(lines)
+    before = tomllib.loads(text)
+    entries = before.get("screen", [])
+    if replacing is not None:
+        index = _find(entries, replacing)
+        start, end = spans[index]
+        block = tomlkit.parse("\n".join(lines[start:end]))
+        table = block["screen"][0]
+        wanted = {**entries[index], **_entry(page)}
+        for key, value in _entry(page).items():
+            if dict(table.get(key) or {}) != value if isinstance(value, dict) \
+                    else table.get(key) != value:
+                table[key] = _cells({int(k): v for k, v in value.items()}) \
+                    if isinstance(value, dict) else value
+        after = [*entries[:index], wanted, *entries[index + 1:]]
+        lines[start:end] = tomlkit.dumps(block).rstrip("\n").split("\n")
+    else:
+        after = [*entries, _entry(page)]
+        # The end of the file, unless a table stands between there and the last
+        # page: pages are kept together.
+        last = spans[-1][1] if spans else 0
+        if spans and any(_TABLE.match(line) for line in lines[last:]):
+            lines[last:last] = ["", *_page_lines(page)]
+        else:
+            while lines and not lines[-1].strip():
+                lines.pop()
+            lines += ["", *_page_lines(page), ""]
+    return _checked(lines, {**before, "screen": after})
+
+
+def remove_page(text: str, name: str) -> str:
+    """``text`` without the page called ``name``, nor the note right above it."""
+    lines = text.split("\n")
+    spans = page_spans(lines)
+    before = tomllib.loads(text)
+    entries = before.get("screen", [])
+    index = _find(entries, name)
+    start, end = spans[index]
+    while start and lines[start - 1].lstrip().startswith("#"):
+        start -= 1
+    while end < len(lines) - 1 and not lines[end].strip():
+        end += 1
+    del lines[start:end]
+    after = [*entries[:index], *entries[index + 1:]]
+    wanted = {**before, "screen": after}
+    if not after:
+        del wanted["screen"]
+    return _checked(lines, wanted)
+
+
+def _checked(lines: list[str], wanted: Mapping[str, Any]) -> str:
+    text = _tidy("\n".join(lines))
+    try:
+        got = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        got = None
+    if got != wanted:
+        raise ProfileError("its pages are laid out in a way the window cannot edit")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# judging a page before it is saved
+# ---------------------------------------------------------------------------
+
+def longest_label(field_width: int) -> int:
+    """How many bytes a label can have: ``publish.encode_field`` ends it with a zero."""
+    return field_width - 1
+
+
+def page_problem(page: Screen, others: Iterable[Screen] = (), field_width: int = 16) -> str:
+    """Why ``page`` should not be saved, in a sentence for the window; "" if fine.
+
+    ``others`` are the rest of the pages in the same file.
+    """
+    others = list(others)
+    if not page.name:
+        return "Give the page a name."
+    if any(other.name == page.name for other in others):
+        return f"There is already a page called {page.name}."
+    if not page.labels:
+        return "Fill in at least one key."
+    limit = longest_label(field_width)
+    long = [label for label in page.labels.values() if len(label.encode("utf-8")) > limit]
+    if long:
+        return f"{long[0]} is too long: a label can have {limit} characters."
+    if not page.match:
+        return "Mark the keys that identify this page."
+    if len(page.match) > MATCH_CELLS:
+        return f"Mark {MATCH_CELLS} identifying keys at most."
+    for other in others:
+        if other.display == page.display and other.match == page.match:
+            return f"{other.name} is identified by the same keys. Mark different ones."
+    return ""
+
+
+def lookalikes(page: Screen, others: Iterable[Screen]) -> list[str]:
+    """Pages on the same display that also show every one of ``page``'s
+    identifying keys, so that it could be taken for them."""
+    if not page.match:
+        return []
+    return [other.name for other in others
+            if other.display == page.display and other.name != page.name
+            and all({**other.labels, **other.match}.get(cell) == label
+                    for cell, label in page.match.items())]
+
+
+# ---------------------------------------------------------------------------
+# files
+# ---------------------------------------------------------------------------
+
+
+def put_away(path: Path) -> Path:
+    """Take a profile out of use by renaming it ``<name>.toml.deleted``, keeping
+    any earlier one. Returns where it went.
+
+    Not ``.bak``: that is what the next save of a file with the same name is
+    kept under, and would be written over this.
+    """
+    target, number = path.with_name(f"{path.name}.deleted"), 2
+    while target.exists():
+        target = path.with_name(f"{path.name}.{number}.deleted")
+        number += 1
+    path.rename(target)
+    return target

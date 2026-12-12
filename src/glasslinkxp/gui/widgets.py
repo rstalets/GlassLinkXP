@@ -1,29 +1,24 @@
 """Reusable Tk widgets for the GUI.
 
-Nothing in here knows anything about the daemon; it is the presentation half,
-kept separate so ``tabs.py`` reads as "what this tab does" rather than as
-several hundred lines of grid() calls.
+Nothing in here knows anything about the daemon. Whatever stretches with the
+window is plain Tk or drawn on a canvas, for the reason ``theme.py`` gives.
 """
 
 from __future__ import annotations
 
 import tkinter as tk
-from pathlib import Path
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from tkinter import font as tkfont
 from tkinter import ttk
-from dataclasses import dataclass
-from typing import Callable, Sequence
 
 from ..color import BLACK, RED, WHITE, YELLOW
 from ..version import display_version
 from . import theme
+from .theme import px
 
-# ---------------------------------------------------------------------------
-# palette
-# ---------------------------------------------------------------------------
-
-#: Severity colours for the output pane and the status bar, on the dark
-#: theme's background (``theme.py``).
+#: Severity colours for the log and the status bar.
 LEVEL_COLORS = {
     "error": theme.ERROR,
     "warning": theme.WARN,
@@ -31,13 +26,11 @@ LEVEL_COLORS = {
     "debug": "#8a8a8a",
     "plain": theme.TEXT,
     "command": theme.ACCENT,
-    "note": "#b5b5b5",
 }
 
-#: How a softkey cell is drawn for each published background value. These are
-#: the GUI's own colours -- readable on a monitor -- not a claim about what
-#: X-Plane draws; the daemon publishes which of the four states a cell is in,
-#: and this is the GUI showing that state back.
+#: How a softkey is drawn for each published background value. These are the
+#: window's own colours -- readable on a monitor -- not a claim about what
+#: X-Plane draws.
 CELL_COLORS = {
     BLACK: ("#060606", "#f1f1f1"),
     WHITE: ("#e9eef3", "#0a0d12"),
@@ -46,269 +39,579 @@ CELL_COLORS = {
 }
 CELL_IDLE = ("#161616", "#5c5c5c")
 
-HELP_COLOR = theme.MUTED
-WARN_COLOR = theme.WARN
-
 
 # ---------------------------------------------------------------------------
 # containers
 # ---------------------------------------------------------------------------
 
 
-class ScrollableFrame(ttk.Frame):
-    """A frame that scrolls vertically, for forms taller than the window."""
+class Scrollbar(tk.Canvas):
+    """A thin scrollbar, drawn only when there is something to scroll."""
 
-    def __init__(self, parent: tk.Misc, **kwargs) -> None:
-        super().__init__(parent, **kwargs)
-        self._canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0,
-                                 background=theme.BG)
-        self._scroll = ttk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
-        self.body = ttk.Frame(self._canvas)
-        self._window = self._canvas.create_window((0, 0), window=self.body, anchor="nw")
-        self._canvas.configure(yscrollcommand=self._scroll.set)
-        self._canvas.pack(side="left", fill="both", expand=True)
-        self._scroll.pack(side="right", fill="y")
-        self.body.bind("<Configure>", self._on_body)
-        self._canvas.bind("<Configure>", self._on_canvas)
-        # Bound on enter/leave rather than globally: a bind_all for the wheel
-        # would steal scrolling from every other widget in the window.
-        self._canvas.bind("<Enter>", lambda _e: self._bind_wheel())
-        self._canvas.bind("<Leave>", lambda _e: self._unbind_wheel())
+    WIDTH = 10
 
-    def _on_body(self, _event: tk.Event) -> None:
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+    def __init__(self, parent: tk.Misc, command: Callable[..., None],
+                 background: str = theme.BG) -> None:
+        super().__init__(parent, width=px(self.WIDTH), highlightthickness=0,
+                         background=background)
+        self._command = command
+        self._range = (0.0, 1.0)
+        self._thumb = self.create_rectangle(-1, -1, -1, -1, fill="#4a4a4a", outline="")
+        self._grab = 0.0
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._drag)
 
-    def _on_canvas(self, event: tk.Event) -> None:
-        self._canvas.itemconfigure(self._window, width=event.width)
+    def set(self, low: str | float, high: str | float) -> None:
+        wanted = (float(low), float(high))
+        if wanted != self._range:
+            self._range = wanted
+            self._draw()
 
-    def _bind_wheel(self) -> None:
-        self._canvas.bind_all("<MouseWheel>", self._wheel)
-        self._canvas.bind_all("<Button-4>", self._wheel)
-        self._canvas.bind_all("<Button-5>", self._wheel)
+    @property
+    def needed(self) -> bool:
+        return self._range[1] - self._range[0] < 0.9999
 
-    def _unbind_wheel(self) -> None:
-        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self._canvas.unbind_all(sequence)
+    def _draw(self) -> None:
+        if not self.needed:
+            self.coords(self._thumb, -1, -1, -1, -1)
+            return
+        low, high = self._range
+        height, width = self.winfo_height(), self.winfo_width()
+        self.coords(self._thumb, px(3), low * height, width - px(2),
+                    max(low * height + px(24), high * height))
+
+    def _press(self, event: tk.Event) -> None:
+        low, high = self._range
+        at = event.y / max(1, self.winfo_height())
+        self._grab = at - low if low <= at <= high else (high - low) / 2
+        self._drag(event)
+
+    def _drag(self, event: tk.Event) -> None:
+        # The same call a ttk scrollbar makes, so a Text takes it as it is.
+        if self.needed:
+            at = event.y / max(1, self.winfo_height())
+            self._command("moveto", max(0.0, at - self._grab))
+
+
+class ScrollFrame(tk.Frame):
+    """A frame that scrolls vertically when its :attr:`body` is taller than it.
+
+    The body is placed and moved, not embedded in a canvas: a canvas would
+    paint the whole area once more on every step of a resize.
+    """
+
+    STEP = 48
+
+    def __init__(self, parent: tk.Misc, background: str = theme.BG) -> None:
+        super().__init__(parent, background=background, width=1, height=1)
+        self.body = tk.Frame(self, background=background)
+        self._bar = Scrollbar(self, self._scrolled, background)
+        self._top = 0
+        gutter = px(Scrollbar.WIDTH)
+        self.body.place(x=0, y=0, relwidth=1.0, width=-gutter)
+        self._bar.place(relx=1.0, x=-gutter, y=0, width=gutter, relheight=1.0)
+        for widget in (self, self.body):
+            widget.bind("<Configure>", self._fit)
+        # On enter and leave rather than always: a wheel bound for the whole
+        # window would steal it from every other widget.
+        self.bind("<Enter>", lambda _e: self.bind_all("<MouseWheel>", self._wheel))
+        self.bind("<Leave>", lambda _e: self.unbind_all("<MouseWheel>"))
+
+    def _fit(self, _event: tk.Event | None = None) -> None:
+        self.scroll_to(self._top)
+
+    def scroll_to(self, top: float) -> None:
+        """Show the body from ``top`` pixels down, as far as there is any."""
+        whole, seen = max(1, self.body.winfo_height()), self.winfo_height()
+        top = int(max(0, min(top, whole - seen)))
+        if top != self._top:
+            self._top = top
+            self.body.place_configure(y=-top)
+        self._bar.set(top / whole, min(1.0, (top + seen) / whole))
+
+    def _scrolled(self, _moveto: str, fraction: float) -> None:
+        self.scroll_to(fraction * self.body.winfo_height())
 
     def _wheel(self, event: tk.Event) -> None:
-        if getattr(event, "num", None) == 4:
-            delta = -1
-        elif getattr(event, "num", None) == 5:
-            delta = 1
-        else:
-            delta = -1 if event.delta > 0 else 1
-        self._canvas.yview_scroll(delta, "units")
+        if self._bar.needed:
+            self.scroll_to(self._top + (-1 if event.delta > 0 else 1) * px(self.STEP))
+
+
+def label(parent: tk.Misc, text: str = "", *, font: str = theme.BODY_FONT,
+          color: str = theme.TEXT, **options) -> tk.Label:
+    """Text on its parent's own ground. Plain Tk: Sun Valley sets a palette that
+    overrules the colours a ttk label's style gives it."""
+    return tk.Label(parent, text=text, font=font, foreground=color, borderwidth=0,
+                    padx=0, pady=0, background=parent.cget("background"), **options)
+
+
+def heading(parent: tk.Misc, text: str) -> tk.Label:
+    return label(parent, text, font=theme.HEADING_FONT)
+
+
+def panel(parent: tk.Misc, title: str = "") -> tk.Frame:
+    """A group of controls on a raised ground, packed, its heading above it."""
+    if title:
+        heading(parent, title).pack(anchor="w", pady=(px(2), px(8)))
+    frame = tk.Frame(parent, background=theme.PANEL, padx=px(18), pady=px(12))
+    frame.pack(fill="x", pady=(0, px(18)))
+    return frame
 
 
 # ---------------------------------------------------------------------------
-# output
+# the log
 # ---------------------------------------------------------------------------
 
 
-class OutputPane(ttk.Frame):
-    """A read-only, colour-tagged log view with a bounded backlog."""
+class Log:
+    """What the daemon and the other commands have said, newest last, bounded.
 
-    def __init__(self, parent: tk.Misc, height: int = 14, max_lines: int = 4000) -> None:
-        super().__init__(parent)
-        self.max_lines = max_lines
-        bar = ttk.Frame(self)
-        bar.pack(fill="x")
-        self.follow = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text="Follow output", variable=self.follow).pack(side="left")
-        ttk.Button(bar, text="Clear", width=8, command=self.clear).pack(side="right")
-        ttk.Button(bar, text="Copy all", width=9, command=self.copy).pack(side="right", padx=4)
+    Kept whether or not anybody is looking; :class:`LogView` draws it only
+    while it is on screen.
+    """
 
-        holder = ttk.Frame(self)
-        holder.pack(fill="both", expand=True)
-        self.text = tk.Text(
-            holder, height=height, wrap="none", state="disabled",
-            font=tkfont.nametofont("TkFixedFont"), background=theme.WELL,
-            foreground=theme.TEXT, relief="flat", borderwidth=0, padx=10, pady=8,
-        )
-        y = ttk.Scrollbar(holder, orient="vertical", command=self.text.yview)
-        x = ttk.Scrollbar(self, orient="horizontal", command=self.text.xview)
-        self.text.configure(yscrollcommand=y.set, xscrollcommand=x.set)
-        self.text.pack(side="left", fill="both", expand=True)
-        y.pack(side="right", fill="y")
-        x.pack(fill="x")
-        for name, colour in LEVEL_COLORS.items():
-            self.text.tag_configure(name, foreground=colour)
-        self.text.tag_configure("command", font=self._bold())
-
-    def _bold(self) -> tkfont.Font:
-        bold = tkfont.Font(font=tkfont.nametofont("TkFixedFont"))
-        bold.configure(weight="bold")
-        return bold
+    def __init__(self, max_lines: int = 4000) -> None:
+        self.lines: deque[tuple[str, str]] = deque(maxlen=max_lines)
+        #: How many lines have ever been added.
+        self.total = 0
 
     def append(self, line: str, tag: str = "plain") -> None:
+        self.lines.append((line, tag))
+        self.total += 1
+
+    def clear(self) -> None:
+        self.lines.clear()
+
+    def text(self) -> str:
+        return "\n".join(line for line, _tag in self.lines)
+
+
+class LogView(tk.Frame):
+    """The log on screen. Catches up when shown, then a few times a second."""
+
+    EVERY_MS = 150
+
+    def __init__(self, parent: tk.Misc, log: Log) -> None:
+        super().__init__(parent, background=theme.WELL)
+        self.log = log
+        self._drawn = 0
+        self._timer: str | None = None
+        #: Whether the newest line is kept in view. Somebody who scrolls up is
+        #: left where they are.
+        self._following = True
+        self.text = tk.Text(self, height=4, width=20, wrap="none", state="disabled",
+                            font=theme.LOG_FONT, background=theme.WELL, foreground=theme.TEXT,
+                            relief="flat", borderwidth=0, padx=px(12), pady=px(6))
+        scroll = Scrollbar(self, self.text.yview, theme.WELL)
+        self.text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        for name, colour in LEVEL_COLORS.items():
+            self.text.tag_configure(name, foreground=colour)
+        self.bind("<Map>", self._shown)
+        self.bind("<Unmap>", lambda _e: self._stop())
+        # A change of height moves the end out of view, and is not scrolling.
+        self.text.bind("<Configure>", lambda _e: self.after_idle(self._keep_up), add="+")
+
+    def _shown(self, _event: tk.Event) -> None:
+        self._tick()
+        self._following = True
+        # Not before it has been given its height: there is no end to be at.
+        self.after_idle(self._keep_up)
+
+    def _keep_up(self) -> None:
+        if self._following:
+            self.text.see("end")
+
+    def _stop(self) -> None:
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+            self._timer = None
+
+    def _tick(self) -> None:
+        self._stop()
+        self._following = self.text.yview()[1] > 0.999
+        self.catch_up()
+        self._timer = self.after(self.EVERY_MS, self._tick)
+
+    def catch_up(self) -> None:
+        new = min(self.log.total - self._drawn, len(self.log.lines))
+        if new <= 0:
+            return
         self.text.configure(state="normal")
-        self.text.insert("end", line + "\n", tag)
-        # A daemon left running all evening would otherwise grow this widget
-        # without limit; Tk keeps the whole backlog in memory and redraws get
-        # slower with it.
-        excess = int(self.text.index("end-1c").split(".")[0]) - self.max_lines
+        for line, tag in list(self.log.lines)[-new:]:
+            self.text.insert("end", line + "\n", tag)
+        # Tk keeps every line in memory and slows down with them.
+        excess = int(self.text.index("end-1c").split(".")[0]) - 1 - len(self.log.lines)
         if excess > 0:
             self.text.delete("1.0", f"{excess + 1}.0")
         self.text.configure(state="disabled")
-        if self.follow.get():
-            self.text.see("end")
+        self._drawn = self.log.total
+        self._keep_up()
 
     def clear(self) -> None:
+        self.log.clear()
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
         self.text.configure(state="disabled")
-
-    def contents(self) -> str:
-        return self.text.get("1.0", "end-1c")
+        self._drawn = self.log.total
 
     def copy(self) -> None:
         self.clipboard_clear()
-        self.clipboard_append(self.contents())
+        self.clipboard_append(self.log.text())
 
 
 # ---------------------------------------------------------------------------
-# images
+# softkeys
 # ---------------------------------------------------------------------------
 
 
-class ImageView(ttk.Frame):
-    """Shows a PNG, scaled to fit, with a message when there is nothing to show.
+class Fitter:
+    """Chooses how a row of labels is drawn: all in one size, the largest at
+    which every one of them fits its key, two words on two lines if need be."""
 
-    Pillow is already a dependency of this project (the synthetic frames are
-    rendered with it), so it is used for smooth scaling when present. Tk's own
-    PhotoImage can only scale by whole-number factors, which is enough to keep
-    the tab working if Pillow was built without its Tk bridge.
+    def __init__(self, widget: tk.Misc, fonts: Sequence[str]) -> None:
+        self.names = tuple(fonts)
+        self._fonts = {name: tkfont.nametofont(name, root=widget) for name in fonts}
+        self._widths: dict[tuple[str, str], int] = {}
+
+    def width(self, font: str, text: str) -> int:
+        key = (font, text)
+        if key not in self._widths:
+            self._widths[key] = self._fonts[font].measure(text)
+        return self._widths[key]
+
+    def _lines(self, font: str, text: str, room: float) -> str | None:
+        if self.width(font, text) <= room:
+            return text
+        words = text.split(" ")
+        if len(words) == 2 and all(self.width(font, word) <= room for word in words):
+            return "\n".join(words)
+        return None
+
+    def font(self, labels: Iterable[str], room: float) -> str:
+        labels = [label for label in labels if label]
+        return next((name for name in self.names
+                     if all(self._lines(name, label, room) for label in labels)),
+                    self.names[-1])
+
+    def fit(self, font: str, text: str, room: float) -> str:
+        """``text`` as drawn in ``font``: cut short only if nothing else fits."""
+        whole = self._lines(font, text, room)
+        if whole is not None:
+            return whole
+        while len(text) > 1 and self.width(font, text + "…") > room:
+            text = text[:-1]
+        return text + "…"
+
+
+class KeyStrip(tk.Canvas):
+    """The softkeys of one display, as the daemon last reported them.
+
+    One canvas rather than twelve labels: a resize moves its items instead of
+    twelve native windows, which measured seven times cheaper. Only a key that
+    changed is repainted.
     """
 
-    def __init__(
-        self, parent: tk.Misc, placeholder: str = "Nothing to show yet", allow_shrink: bool = True,
-    ) -> None:
-        super().__init__(parent)
-        self.placeholder = placeholder
-        #: False for a view whose whole point is showing the true pixels
-        #: Tesseract received (the Cells tab's prep preview): shrinking that
-        #: below native size is a second, LANCZOS-smoothed version of the
-        #: closed-counter bug this tab exists to catch, so it is shown at
-        #: native size or an integer multiple even if that overflows the box.
-        self.allow_shrink = allow_shrink
-        self._path: Path | None = None
-        self._image = None  # a reference Tk does not keep for us
-        self.label = ttk.Label(self, anchor="center", justify="center",
-                               text=placeholder, foreground=HELP_COLOR)
-        self.label.pack(fill="both", expand=True)
-        self._pending: str | None = None
-        self.bind("<Configure>", self._on_resize)
+    GAP = 3
 
-    def show(self, path: str | Path | None) -> None:
-        self._path = Path(path) if path else None
-        self._render()
-
-    def _on_resize(self, _event: tk.Event) -> None:
-        # Debounced: a drag of the window edge fires this continuously, and
-        # rescaling a 1280x800 frame on every pixel makes the drag stutter.
-        if self._pending is not None:
-            self.after_cancel(self._pending)
-        self._pending = self.after(120, self._render)
-
-    def _render(self) -> None:
-        self._pending = None
-        if self._path is None or not self._path.is_file():
-            self._image = None
-            self.label.configure(image="", text=self.placeholder)
-            return
-        width = max(self.winfo_width() - 8, 64)
-        height = max(self.winfo_height() - 8, 64)
-        try:
-            self._image = _load_scaled(self._path, width, height, allow_shrink=self.allow_shrink)
-        except Exception as exc:  # noqa: BLE001 - a bad PNG is a message, not a crash
-            self._image = None
-            self.label.configure(image="", text=f"could not show {self._path.name}: {exc}")
-            return
-        self.label.configure(image=self._image, text="")
-
-
-def _load_scaled(path: Path, width: int, height: int, allow_shrink: bool = True):
-    try:
-        from PIL import Image, ImageTk  # noqa: PLC0415 - optional at import time
-    except ImportError:
-        image = tk.PhotoImage(file=str(path))
-        if not allow_shrink:
-            return image
-        factor = max(1, -(-image.width() // max(width, 1)), -(-image.height() // max(height, 1)))
-        return image.subsample(factor) if factor > 1 else image
-    with Image.open(path) as source:
-        source.load()
-        scale = min(width / source.width, height / source.height)
-        # Only ever shrunk, or enlarged by a whole number: a cell image
-        # smoothed up by 1.7x would show interpolation artefacts that are not
-        # in the pixels Tesseract was given, which is precisely the confusion
-        # this tab exists to remove. A view with allow_shrink=False forgoes
-        # the shrink branch entirely -- native size or an integer multiple,
-        # even if that means overflowing whatever box it is asked to fit,
-        # because a smoothed-down view of a strictly binary image is not the
-        # picture this tab exists to show.
-        if allow_shrink and scale < 1.0:
-            size = (max(1, int(source.width * scale)), max(1, int(source.height * scale)))
-            resized = source.resize(size, Image.LANCZOS)
-        elif scale >= 2.0:
-            factor = int(scale)
-            resized = source.resize(
-                (source.width * factor, source.height * factor), Image.NEAREST
-            )
-        else:
-            resized = source.copy()
-        return ImageTk.PhotoImage(resized)
-
-
-# ---------------------------------------------------------------------------
-# the softkey board
-# ---------------------------------------------------------------------------
-
-
-class LabelBoard(ttk.Frame):
-    """The twelve softkeys of one display, as the daemon last reported them."""
-
-    def __init__(self, parent: tk.Misc, display: str, cells: int = 12) -> None:
-        super().__init__(parent)
-        self.display = display
+    def __init__(self, parent: tk.Misc, cells: int = 12) -> None:
+        super().__init__(parent, width=1, height=px(48), highlightthickness=0,
+                         background=theme.BG)
         self.cells = cells
-        self._boxes: list[tk.Label] = []
-        ttk.Label(self, text=display.upper(), style="Small.TLabel").pack(anchor="w",
-                                                                         pady=(0, 4))
-        grid = ttk.Frame(self)
-        grid.pack(fill="both", expand=True)
-        for index in range(cells):
-            grid.columnconfigure(index, weight=1, uniform="cell")
-            box = tk.Label(
-                grid, text="", height=2, borderwidth=0, highlightthickness=1,
-                highlightbackground=theme.BORDER, highlightcolor=theme.BORDER,
-                background=CELL_IDLE[0], foreground=CELL_IDLE[1],
-                font=theme.KEY_FONT, wraplength=90,
-            )
-            box.grid(row=0, column=index, sticky="nsew", padx=3)
-            self._boxes.append(box)
+        self._fitter = Fitter(self, theme.KEY_FONTS)
+        self._font = theme.KEY_FONTS[0]
+        self._shown: list[tuple[str, int | None]] = [("", None)] * cells
+        self._items = [(
+            self.create_rectangle(0, 0, 0, 0, fill=CELL_IDLE[0], outline=theme.BORDER),
+            self.create_text(0, 0, text="", fill=CELL_IDLE[1], font=self._font,
+                             justify="center"),
+        ) for _ in range(cells)]
+        self._laid_out = (0, 0)
+        self.bind("<Configure>", self._layout)
 
-    def update_cells(self, labels: tuple[str, ...], backgrounds: tuple[int, ...]) -> None:
-        for index, box in enumerate(self._boxes):
-            text = labels[index] if index < len(labels) else ""
-            background = backgrounds[index] if index < len(backgrounds) else BLACK
-            colours = CELL_COLORS.get(background, CELL_COLORS[BLACK])
-            box.configure(text=text, background=colours[0], foreground=colours[1],
-                          highlightbackground=colours[0] if background != BLACK
-                          else theme.BORDER)
+    def _layout(self, event: tk.Event) -> None:
+        if (event.width, event.height) == self._laid_out:
+            return
+        self._laid_out = (event.width, event.height)
+        gap = px(self.GAP)
+        each = (event.width + gap) / self.cells
+        for index, (box, text) in enumerate(self._items):
+            left = index * each
+            self.coords(box, left, 0, left + each - gap - 1, event.height - 1)
+            self.coords(text, left + (each - gap) / 2, event.height / 2)
+        self._write(range(self.cells))
 
-    def set_idle(self, message: str = "") -> None:
-        """Every cell to the idle colour, all showing the same thing.
+    def _write(self, changed: Iterable[int]) -> None:
+        room = max(1, self._laid_out[0] / self.cells - px(7))
+        font = self._fitter.font((text for text, _ground in self._shown), room)
+        if font != self._font:
+            self._font, changed = font, range(self.cells)
+        for index in changed:
+            self.itemconfigure(self._items[index][1], font=font,
+                               text=self._fitter.fit(font, self._shown[index][0], room))
 
-        All of them: the message is the board saying it has no data, and it
-        used to be put on cell 1 only -- the loop blanked `message` after the
-        first box -- so "--" on one key beside eleven empty ones read as one
-        label having been read successfully, which is the opposite of what it
-        meant.
-        """
-        for box in self._boxes:
-            box.configure(text=message, background=CELL_IDLE[0], foreground=CELL_IDLE[1],
-                          highlightbackground=theme.BORDER)
+    def _set(self, keys: Sequence[tuple[str, int | None]]) -> None:
+        changed = [index for index, key in enumerate(keys) if key != self._shown[index]]
+        self._shown = list(keys)
+        for index in changed:
+            self._colour(index)
+        if changed:
+            self._write(changed)
+
+    def _colour(self, index: int) -> None:
+        background = self._shown[index][1]
+        fill, ink = CELL_IDLE if background is None else CELL_COLORS.get(
+            background, CELL_COLORS[BLACK])
+        box, label = self._items[index]
+        self.itemconfigure(box, fill=fill,
+                           outline=theme.BORDER if background in (None, BLACK) else fill)
+        self.itemconfigure(label, fill=ink)
+
+    def show(self, labels: Sequence[str], backgrounds: Sequence[int]) -> None:
+        self._set([(labels[index] if index < len(labels) else "",
+                    backgrounds[index] if index < len(backgrounds) else BLACK)
+                   for index in range(self.cells)])
+
+    def set_idle(self) -> None:
+        """Nothing is being read: every key empty, in the idle colour."""
+        self._set([("", None)] * self.cells)
+
+    def shown(self) -> list[tuple[str, int | None]]:
+        """(label, background) of each key; background None while idle."""
+        return list(self._shown)
+
+    def drawn(self, cell: int) -> tuple[str, str, str]:
+        """(text, fill, ink) on screen for key ``cell``, counted from 1."""
+        box, label = self._items[cell - 1]
+        return (self.itemcget(label, "text"), self.itemcget(box, "fill"),
+                self.itemcget(label, "fill"))
+
+
+@dataclass(frozen=True)
+class PageRow:
+    """One softkey page in a :class:`PageList`."""
+
+    name: str
+    labels: Mapping[int, str]
+    #: The keys that identify it, drawn brighter.
+    match: frozenset[int] = frozenset()
+
+
+class PageList(tk.Canvas):
+    """Softkey pages, each a name over its twelve keys, under a heading for
+    each display. A click on one opens it."""
+
+    NAME, KEYS, PAD, HEADING = 22, 28, 8, 24
+
+    def __init__(self, parent: tk.Misc, on_open: Callable[[str], None]) -> None:
+        super().__init__(parent, width=1, height=1, highlightthickness=0, background=theme.BG)
+        self.on_open = on_open
+        self._fitter = Fitter(self, theme.KEY_SMALL_FONTS)
+        self._groups: list[tuple[str, list[PageRow]]] = []
+        #: (top, bottom, name) of each row, for the mouse.
+        self._spans: list[tuple[int, int, str]] = []
+        self._hover = ""
+        self._width = 0
+        self.bind("<Configure>", self._resized)
+        self.bind("<Motion>", lambda e: self._point(self.row_at(e.y)))
+        self.bind("<Leave>", lambda _e: self._point(""))
+        self.bind("<Button-1>", self._click)
+
+    def show(self, groups: Iterable[tuple[str, list[PageRow]]]) -> None:
+        groups = list(groups)
+        if groups != self._groups:
+            self._groups = groups
+            self._draw()
+
+    def _resized(self, event: tk.Event) -> None:
+        if event.width != self._width:
+            self._width = event.width
+            self._draw()
+
+    def row_at(self, y: float) -> str:
+        return next((name for top, bottom, name in self._spans if top <= y < bottom), "")
+
+    def _click(self, event: tk.Event) -> None:
+        name = self.row_at(event.y)
+        if name:
+            self.on_open(name)
+
+    def _point(self, name: str) -> None:
+        if name == self._hover:
+            return
+        self._hover = name
+        self.configure(cursor="hand2" if name else "")
+        self.itemconfigure("row", fill=theme.BG)
+        for top, _bottom, row in self._spans:
+            if name and row == name:
+                self.itemconfigure(f"row{top}", fill=theme.PANEL)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        self._spans, self._hover = [], ""
+        pad, y = px(self.PAD), 0
+        width = max(self._width, px(300))
+        each = (width - 2 * pad + 2) / 12
+        room = each - px(5)
+        # One size for every page in the list.
+        font = self._fitter.font(
+            (text for _title, rows in self._groups for row in rows
+             for text in row.labels.values()), room)
+        for title, rows in self._groups:
+            self.create_text(0, y + px(self.HEADING) // 2, anchor="w", text=title,
+                             fill=theme.MUTED, font=theme.SMALL_FONT)
+            y += px(self.HEADING)
+            for row in rows:
+                top = y + px(self.NAME) + px(4)
+                bottom = top + px(self.KEYS) + pad
+                self.create_rectangle(0, y, width, bottom, outline="", fill=theme.BG,
+                                      tags=("row", f"row{y}"))
+                self.create_text(pad, y + px(self.NAME) // 2 + px(3), anchor="w",
+                                 text=row.name, fill=theme.TEXT, font=theme.BODY_FONT)
+                for cell in range(1, 13):
+                    left = pad + (cell - 1) * each
+                    mark = cell in row.match
+                    self.create_rectangle(
+                        left, top, left + each - 3, top + px(self.KEYS),
+                        fill=CELL_COLORS[BLACK][0],
+                        outline=theme.ACCENT if mark else theme.BORDER)
+                    label = row.labels.get(cell, "")
+                    if label:
+                        self.create_text(
+                            left + (each - 3) / 2, top + px(self.KEYS) / 2,
+                            text=self._fitter.fit(font, label, room), font=font,
+                            justify="center", tags=("key",),
+                            fill=theme.TEXT if mark else "#b8b8b8")
+                self._spans.append((y, bottom, row.name))
+                y = bottom
+            y += pad
+        self.configure(height=max(1, y))
+
+
+# ---------------------------------------------------------------------------
+# controls
+# ---------------------------------------------------------------------------
+
+
+class Link(tk.Label):
+    """A few words that do something: the quiet alternative to a button."""
+
+    def __init__(self, parent: tk.Misc, text: str, command: Callable[[], None], *,
+                 color: str = theme.ACCENT, background: str = theme.BG) -> None:
+        super().__init__(parent, text=text, foreground=color, background=background,
+                         cursor="hand2", takefocus=1, borderwidth=0, padx=0, pady=0,
+                         font=theme.BODY_FONT)
+        self.command = command
+        plain = tkfont.Font(root=self, font=self.cget("font"))
+        under = tkfont.Font(root=self, font=self.cget("font"))
+        under.configure(underline=True)
+        self._fonts = (plain, under)
+        for event, index in (("<Enter>", 1), ("<Leave>", 0), ("<FocusIn>", 1), ("<FocusOut>", 0)):
+            self.bind(event, lambda _e, i=index: self.configure(font=self._fonts[i]))
+        for event in ("<Button-1>", "<Return>", "<space>"):
+            self.bind(event, lambda _e: self.command())
+
+
+class Segmented(tk.Frame):
+    """A row of choices, one of them on."""
+
+    def __init__(self, parent: tk.Misc, choices: Sequence[tuple[str, str]],
+                 on_change: Callable[[str], None] | None = None) -> None:
+        super().__init__(parent, background=theme.SURFACE, padx=px(2), pady=px(2))
+        self.on_change = on_change
+        self.value = ""
+        self._labels: dict[str, tk.Label] = {}
+        self.set_choices(choices)
+
+    def set_choices(self, choices: Sequence[tuple[str, str]]) -> None:
+        if [key for key, _text in choices] == list(self._labels):
+            return
+        for label in self._labels.values():
+            label.destroy()
+        self._labels = {}
+        for key, text in choices:
+            label = tk.Label(self, text=text, padx=px(12), pady=px(4), cursor="hand2",
+                             takefocus=1, borderwidth=0)
+            label.pack(side="left")
+            for event in ("<Button-1>", "<Return>", "<space>"):
+                label.bind(event, lambda _e, k=key: self.choose(k))
+            self._labels[key] = label
+        self.select(self.value if self.value in self._labels else next(iter(self._labels), ""))
+
+    def select(self, key: str) -> None:
+        """Show ``key`` as the choice, without telling anybody."""
+        self.value = key
+        for name, label in self._labels.items():
+            on = name == key
+            label.configure(background="#4a4a4a" if on else theme.SURFACE,
+                            foreground=theme.TEXT if on else theme.MUTED)
+
+    def choose(self, key: str) -> None:
+        if key != self.value:
+            self.select(key)
+            if self.on_change is not None:
+                self.on_change(key)
+
+
+class Field(tk.Entry):
+    """An entry box that says when it has been filled in: on Enter, or on
+    leaving it, and only if what it holds has changed."""
+
+    def __init__(self, parent: tk.Misc, width: int = 20,
+                 on_commit: Callable[[str], None] | None = None,
+                 on_edit: Callable[[str], None] | None = None, **options) -> None:
+        super().__init__(
+            parent, width=width, background=theme.SURFACE, foreground=theme.TEXT,
+            disabledbackground=theme.PANEL, disabledforeground=theme.MUTED,
+            insertbackground=theme.TEXT, selectbackground="#2f4f6f", selectforeground=theme.TEXT,
+            relief="flat", borderwidth=px(5), highlightthickness=1,
+            highlightbackground=theme.BORDER, highlightcolor=theme.ACCENT, **options)
+        self._committed = ""
+        self.on_commit = on_commit
+        self.on_edit = on_edit
+        self.bind("<Return>", lambda _e: self.commit())
+        self.bind("<FocusOut>", lambda _e: self.commit())
+        self.bind("<KeyRelease>", lambda _e: self.on_edit and self.on_edit(self.get()))
+
+    def show(self, text: str) -> None:
+        """Put ``text`` in the box as what is saved, unless it is being typed in."""
+        if self.pending and self.focus_get() is self:
+            return
+        self.put(text)
+
+    def put(self, text: str) -> None:
+        """Put ``text`` in the box as what is saved, whatever is there."""
+        self._committed = text
+        if self.get() != text:
+            state = self.cget("state")
+            self.configure(state="normal")
+            self.delete(0, "end")
+            self.insert(0, text)
+            self.configure(state=state)
+
+    @property
+    def pending(self) -> bool:
+        """Whether something is typed here that has not been applied."""
+        return self.get().strip() != self._committed
+
+    def commit(self) -> None:
+        if self.pending and self.on_commit is not None:
+            self._committed = self.get().strip()
+            self.on_commit(self._committed)
+
+    def flag(self, color: str | None) -> None:
+        """Outline the box in ``color``; None puts the ordinary outline back."""
+        self.configure(highlightbackground=color or theme.BORDER,
+                       highlightcolor=color or theme.ACCENT)
+
+
+def switch(parent: tk.Misc, text: str, variable: tk.Variable,
+           command: Callable[[], None] | None = None, *, on_panel: bool = False) -> ttk.Checkbutton:
+    return ttk.Checkbutton(
+        parent, text=text, variable=variable, command=command or (lambda: None),
+        style="Panel.Switch.TCheckbutton" if on_panel else "Switch.TCheckbutton")
 
 
 # ---------------------------------------------------------------------------
@@ -316,358 +619,199 @@ class LabelBoard(ttk.Frame):
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Section:
-    """One entry in the menu. A section holds one or more tabs."""
-
-    key: str
-    title: str
-    icon: str
-
-
-class NavMenu(tk.Frame):
+class NavMenu(tk.Canvas):
     """The menu down the left of the window, folded to icons by the hamburger.
 
-    Plain Tk rather than ttk buttons: each entry is an icon, a label and a
-    marker bar that change colour together, which a themed button's images
-    cannot do.
+    One canvas: every native widget in view is repainted on each step of a
+    resize, and this one is in view on every page.
     """
 
-    EXPANDED_WIDTH = 210
-    COLLAPSED_WIDTH = 56
+    EXPANDED_WIDTH, COLLAPSED_WIDTH, ROW = 190, 56, 41
 
-    def __init__(self, parent: tk.Misc, sections: Sequence[Section],
+    def __init__(self, parent: tk.Misc, entries: Sequence[tuple[str, str, str]],
                  on_select: Callable[[str], None]) -> None:
-        super().__init__(parent, background=theme.CHROME, width=self.EXPANDED_WIDTH)
-        self.pack_propagate(False)
+        """``entries`` are (key, title, icon)."""
+        super().__init__(parent, width=px(self.EXPANDED_WIDTH), height=1, cursor="hand2",
+                         highlightthickness=0, background=theme.CHROME)
         self.on_select = on_select
+        self.entries = list(entries)
         self.collapsed = False
         self.active = ""
-        self._items: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
-        for section in sections:
-            row = tk.Frame(self, background=theme.CHROME, cursor="hand2")
-            row.pack(fill="x", padx=6, pady=1)
-            marker = tk.Frame(row, background=theme.CHROME, width=3)
-            marker.pack(side="left", fill="y", pady=8)
-            icon = tk.Label(row, text=section.icon, font=theme.ICON_FONT, width=2,
-                            background=theme.CHROME, foreground=theme.TEXT)
-            icon.pack(side="left", padx=(8, 6), pady=7)
-            label = tk.Label(row, text=section.title, anchor="w",
-                             background=theme.CHROME, foreground=theme.TEXT)
-            label.pack(side="left", fill="x", expand=True)
-            for widget in (row, icon, label):
-                widget.bind("<Button-1>", lambda _e, key=section.key: self.on_select(key))
-                widget.bind("<Enter>", lambda _e, key=section.key: self._hover(key, True))
-                widget.bind("<Leave>", lambda _e, key=section.key: self._hover(key, False))
-            self._items[section.key] = (row, marker, icon, label)
+        self._hover = ""
+        for index, (key, title, icon) in enumerate(self.entries):
+            middle = px(self.ROW) * index + px(self.ROW) // 2
+            self.create_rectangle(0, 0, 0, 0, outline="", tags=(key, f"{key}.row"))
+            self.create_rectangle(px(6), middle - px(10), px(9), middle + px(10), outline="",
+                                  tags=(key, f"{key}.marker"))
+            self.create_text(px(26), middle, text=icon, fill=theme.TEXT, font=theme.ICON_FONT)
+            self.create_text(px(48), middle, text=title, fill=theme.TEXT, anchor="w",
+                             font=theme.BODY_FONT, tags=("title",))
+        self.bind("<Button-1>", lambda e: self._at(e) and self.on_select(self._at(e)))
+        self.bind("<Motion>", lambda e: self._point(self._at(e)))
+        self.bind("<Leave>", lambda _e: self._point(""))
+        self.set_collapsed(False)
 
-    def _paint(self, key: str, hover: bool = False) -> None:
-        row, marker, icon, label = self._items[key]
-        on = key == self.active
-        background = theme.SELECTED if on else theme.HOVER if hover else theme.CHROME
-        for widget in (row, icon, label):
-            widget.configure(background=background)
-        marker.configure(background=theme.ACCENT if on else background)
+    def _at(self, event: tk.Event) -> str:
+        index = event.y // px(self.ROW)
+        return self.entries[index][0] if 0 <= index < len(self.entries) else ""
 
-    def _hover(self, key: str, inside: bool) -> None:
-        self._paint(key, hover=inside)
+    def _point(self, key: str) -> None:
+        if key != self._hover:
+            self._hover = key
+            self._paint()
+
+    def _paint(self) -> None:
+        for key, _title, _icon in self.entries:
+            on = key == self.active
+            ground = theme.SELECTED if on else theme.HOVER if key == self._hover else theme.CHROME
+            self.itemconfigure(f"{key}.row", fill=ground)
+            self.itemconfigure(f"{key}.marker", fill=theme.ACCENT if on else ground)
 
     def set_active(self, key: str) -> None:
         self.active = key
-        for name in self._items:
-            self._paint(name)
+        self._paint()
 
     def set_collapsed(self, collapsed: bool) -> None:
         self.collapsed = collapsed
-        self.configure(width=self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
-        for _row, _marker, _icon, label in self._items.values():
-            if collapsed:
-                label.pack_forget()
-            else:
-                label.pack(side="left", fill="x", expand=True)
-
-    def titles(self) -> list[str]:
-        return [label.cget("text") for *_rest, label in self._items.values()]
+        width = px(self.COLLAPSED_WIDTH if collapsed else self.EXPANDED_WIDTH)
+        self.configure(width=width)
+        for index, (key, _title, _icon) in enumerate(self.entries):
+            self.coords(f"{key}.row", px(6), px(self.ROW) * index,
+                        width - px(6), px(self.ROW) * (index + 1) - px(2))
+        self.itemconfigure("title", state="hidden" if collapsed else "normal")
+        self._paint()
 
 
-class PageBook(ttk.Frame):
-    """The tabs, grouped into the menu's sections, one section on screen.
+class PageBook(tk.Frame):
+    """The pages, one on screen at a time, each with its title above it.
 
-    Every tab is a child of this frame and is packed into :attr:`body` when it
-    is shown. A section with more than one tab shows a row of toggle buttons
-    under its title to move between them; a section with one shows only the
-    title. Tabs are addressed by their position in the order they were added,
-    which is ``tabs.TAB_CLASSES`` order -- see ``tabs.tab_index``.
+    A page is a frame with a ``title``, told when it comes on screen
+    (``entered``) and when it goes (``left``).
     """
 
-    def __init__(self, parent: tk.Misc, sections: Sequence[Section],
-                 on_change: Callable[[], None] | None = None) -> None:
-        super().__init__(parent)
-        self.sections = {section.key: section for section in sections}
+    def __init__(self, parent: tk.Misc, on_change: Callable[[], None] | None = None) -> None:
+        super().__init__(parent, background=theme.BG)
         self.on_change = on_change
-        self._tabs: list[tuple[ttk.Frame, str, str]] = []
-        self._current = -1
-        self._choice = tk.IntVar(value=-1)
+        self.pages: dict[str, tk.Frame] = {}
+        self.current = ""
+        self._title = label(self, font=theme.TITLE_FONT)
+        self._title.pack(anchor="w", padx=px(28), pady=(px(16), px(12)))
 
-        header = ttk.Frame(self, padding=(24, 16, 24, 0))
-        header.pack(fill="x")
-        self.title = ttk.Label(header, text="", style="Title.TLabel")
-        self.title.pack(side="left")
-        self.switcher = ttk.Frame(header)
-        self.switcher.pack(side="right")
-        self.body = ttk.Frame(self, padding=(24, 12, 24, 16))
-        self.body.pack(fill="both", expand=True)
+    def add(self, key: str, page: tk.Frame) -> None:
+        self.pages[key] = page
 
-    def add(self, tab: ttk.Frame, section: str, title: str) -> None:
-        if section not in self.sections:
-            raise KeyError(f"no section {section!r}")
-        self._tabs.append((tab, section, title))
-
-    def tabs(self) -> list[ttk.Frame]:
-        return [tab for tab, _section, _title in self._tabs]
-
-    def title_of(self, index: int) -> str:
-        return self._tabs[index][2]
-
-    def section_of(self, index: int) -> str:
-        return self._tabs[index][1]
-
-    def current_index(self) -> int:
-        return self._current
-
-    def current(self) -> ttk.Frame | None:
-        return self._tabs[self._current][0] if self._current >= 0 else None
-
-    def first_of(self, section: str) -> int:
-        for index, (_tab, key, _title) in enumerate(self._tabs):
-            if key == section:
-                return index
-        raise KeyError(section)
-
-    def select(self, index: int) -> None:
-        if not 0 <= index < len(self._tabs) or index == self._current:
+    def show(self, key: str) -> None:
+        if key not in self.pages or key == self.current:
             return
-        previous = self.current()
+        previous = self.pages.get(self.current)
         if previous is not None:
             previous.pack_forget()
-        self._current = index
-        tab, section, _title = self._tabs[index]
-        tab.pack(in_=self.body, fill="both", expand=True)
-        self.title.configure(text=self.sections[section].title)
-        self._draw_switcher(section)
+            previous.left()
+        self.current = key
+        page = self.pages[key]
+        self._title.configure(text=page.title)
+        page.pack(fill="both", expand=True, padx=(px(28), px(18)), pady=(0, px(14)))
         if self.on_change is not None:
             self.on_change()
-
-    def _draw_switcher(self, section: str) -> None:
-        for child in self.switcher.winfo_children():
-            child.destroy()
-        members = [i for i, (_t, key, _title) in enumerate(self._tabs) if key == section]
-        self._choice.set(self._current)
-        if len(members) < 2:
-            return
-        for index in members:
-            ttk.Radiobutton(
-                self.switcher, text=self._tabs[index][2], value=index,
-                variable=self._choice, style="Toggle.TButton",
-                command=lambda i=index: self.select(i),
-            ).pack(side="left", padx=(4, 0))
+        page.entered()
 
 
 class Pill(tk.Label):
-    """A rounded-looking status chip for the header: a dot and a few words."""
+    """A status chip for the header: a dot and a few words."""
 
-    DOT = "\u25cf"
+    DOT = "●"
 
     def __init__(self, parent: tk.Misc) -> None:
         super().__init__(parent, text="", background=theme.SURFACE, foreground=theme.TEXT,
-                         padx=12, pady=3, borderwidth=0, highlightthickness=1,
-                         highlightbackground=theme.BORDER)
+                         padx=px(12), pady=px(3), borderwidth=0)
+        self._shown = ("", "")
 
     def show(self, text: str, dot: str | None = None) -> None:
         """``dot`` is a colour: the dot, and the words, are drawn in it."""
-        self.configure(text=f"{self.DOT}  {text}" if dot else text,
-                       foreground=dot or theme.TEXT)
+        wanted = (f"{self.DOT}  {text}" if dot else text, dot or theme.TEXT)
+        if wanted != self._shown:
+            self._shown = wanted
+            self.configure(text=wanted[0], foreground=wanted[1])
 
 
-# ---------------------------------------------------------------------------
-# small helpers
-# ---------------------------------------------------------------------------
-
-
-class HintEntry(ttk.Entry):
-    """An entry box that shows what will be used when it is left empty.
-
-    The hint is a label placed *over* the box, never text put into it. A
-    placeholder written into the widget is written into its textvariable as
-    well, and this form's variables are what Save serialises: a placeholder
-    of that kind would quietly become a value in config.toml the first time
-    somebody pressed Save, which is the exact bug this widget exists to
-    prevent. Clicking the hint focuses the box underneath, so it behaves like
-    the empty box it is drawn on.
-    """
-
-    def __init__(self, parent: tk.Misc, hint: str = "", **kwargs) -> None:
-        super().__init__(parent, **kwargs)
-        self.hint = hint
-        self._variable: tk.Variable | None = kwargs.get("textvariable")
-        background = ttk.Style().lookup("TEntry", "fieldbackground") or "white"
-        self._hint_label = tk.Label(
-            self, text=hint, foreground=HELP_COLOR, background=background,
-            borderwidth=0, anchor="w",
-        )
-        self._hint_label.bind("<Button-1>", lambda _e: self.focus_set())
-        self._focused = False
-        self.bind("<FocusIn>", self._on_focus_in, add="+")
-        self.bind("<FocusOut>", self._on_focus_out, add="+")
-        self.bind("<KeyRelease>", lambda _e: self.show_hint(), add="+")
-        if self._variable is not None:
-            self._variable.trace_add("write", lambda *_a: self.show_hint())
-        self.show_hint()
-
-    def _on_focus_in(self, _event: object = None) -> None:
-        self._focused = True
-        self.show_hint()
-
-    def _on_focus_out(self, _event: object = None) -> None:
-        self._focused = False
-        self.show_hint()
-
-    def hint_showing(self) -> bool:
-        return bool(self._hint_label.winfo_manager())
-
-    def show_hint(self) -> None:
-        """Show the hint exactly when the box is empty and not being typed in."""
-        try:
-            # Asked of the variable rather than of the box: a trace fires
-            # before Tk has copied the new value into the widget, so reading
-            # the box here would see the old text and leave the hint sitting
-            # over what the user just typed.
-            empty = not (self._variable.get() if self._variable is not None else self.get())
-        except tk.TclError:  # pragma: no cover - the widget is being destroyed
-            return
-        if self.hint and empty and not self._focused:
-            self._hint_label.place(x=4, rely=0.5, anchor="w")
-        else:
-            self._hint_label.place_forget()
-
-
-def help_label(parent: tk.Misc, text: str, width: int = 560) -> ttk.Label:
-    """Explanatory text under a control, in the GUI's quieter voice."""
-    label = ttk.Label(parent, text=text, foreground=HELP_COLOR, wraplength=width,
-                      justify="left")
-    return label
-
-
-def section_heading(parent: tk.Misc, text: str) -> ttk.Label:
-    return ttk.Label(parent, text=text, style="Heading.TLabel")
-
-
-class StatusBar(ttk.Frame):
+class StatusBar(tk.Frame):
     """One line at the bottom of the window: what just happened, and which
-    build this is.
-
-    The version sits in the corner because a screenshot is how most of what
-    the window does gets reported, and a screenshot carries no log. It is the
-    same string the CLI logs on its first line, read from the same file, so
-    the two cannot disagree about which build somebody is running.
-    """
+    build this is, because a screenshot is how most of what the window does
+    gets reported and a screenshot carries no log."""
 
     def __init__(self, parent: tk.Misc, version: str | None = None) -> None:
-        super().__init__(parent, style="Chrome.TFrame")
-        self._text = tk.StringVar(value="")
-        # The version is packed first, and that order is load-bearing for the
-        # same reason the status bar itself is packed before the notebook: a
-        # widget packed after one with expand=True gets what that one left,
-        # which for a long status message is nothing.
-        self.version = ttk.Label(
-            self, text=version or display_version(), anchor="e",
-            padding=(12, 4), style="ChromeMuted.TLabel",
-        )
+        super().__init__(parent, background=theme.CHROME)
+        # Packed first: what is packed after a widget that expands gets what it
+        # left, which for a long message is nothing.
+        self.version = tk.Label(self, text=version or display_version(), anchor="e",
+                                background=theme.CHROME, foreground=theme.MUTED,
+                                padx=px(12), pady=px(4))
         self.version.pack(side="right")
-        self.label = ttk.Label(self, textvariable=self._text, anchor="w", padding=(12, 4),
-                               style="Chrome.TLabel")
+        self.label = tk.Label(self, text="", anchor="w", background=theme.CHROME,
+                              foreground=theme.TEXT, padx=px(12), pady=px(4))
         self.label.pack(side="left", fill="x", expand=True)
 
     def set(self, message: str, level: str = "info") -> None:
-        self._text.set(message)
-        self.label.configure(foreground=LEVEL_COLORS.get(level, LEVEL_COLORS["info"]))
+        self.label.configure(text=message,
+                             foreground=LEVEL_COLORS.get(level, LEVEL_COLORS["info"]))
 
 
 # ---------------------------------------------------------------------------
-# the calibration editor's canvas
+# drawing boxes on a picture
 # ---------------------------------------------------------------------------
 
-#: Colours for the boxes drawn over the captured frame. Red for the strip
-#: because it is the thing being placed; green for the cells because they are
-#: the consequence of that placement, and the eye needs to tell at a glance
-#: which one it is dragging.
+#: Red for the strip because it is the thing being placed; green for the keys
+#: because they follow from it.
 STRIP_COLOR = "#ff3b30"
 CELL_COLOR = "#31d158"
-#: A cell whose ink is touching the edge of its crop. Amber rather than red:
-#: it is a suspicion worth looking at, not a fault -- a long label really can
-#: fill its cell -- and colouring it like an error would train people to
-#: ignore it.
+#: A key whose ink is touching the edge of its crop. Amber rather than red: a
+#: long label really can fill its key.
 CELL_WARN_COLOR = "#ffb020"
 HANDLE_FILL = "#ffffff"
 
-#: How the pointer changes over each resize handle, so it is obvious the box
-#: can be grabbed there at all.
 HANDLE_CURSORS = {
     "nw": "top_left_corner", "n": "top_side", "ne": "top_right_corner",
     "e": "right_side", "se": "bottom_right_corner", "s": "bottom_side",
     "sw": "bottom_left_corner", "w": "left_side",
 }
 
+#: What an arrow key moves when no edge or corner was the last thing grabbed.
+WHOLE = "move"
+#: How far a press on the picture must move, in screen pixels, before it
+#: starts a new box: a stray click must not replace the one that is there.
+DRAW_AFTER = 5
 
-class GeometryCanvas(ttk.Frame):
-    """The captured frame with the strip and cell boxes drawn on it, editable.
 
-    Two instances of this make up the Strip position tab: one showing the whole
-    frame, where the strip is drawn out with the mouse, and one showing only
-    the strip and a small margin, magnified, where it is judged. They differ
-    only in which part of the frame they are told to show -- every coordinate
-    goes through :class:`geometry.View`, so the same drag code serves both.
+class GeometryCanvas(tk.Frame):
+    """The captured frame with the strip and its keys drawn on it, editable.
 
-    The cell boxes are **not** computed here. They come from
+    ``view`` is which part of the frame is shown: ``"frame"`` all of it,
+    ``"box"`` the box and a margin, ``"left"`` and ``"right"`` one end of the
+    box, magnified to fill the canvas. Every coordinate goes through
+    :class:`geometry.View`, so one lot of drag code serves them all.
+
+    The key boxes are **not** computed here. They come from
     ``strip.cell_rects``, which is the function ``split_cells`` slices with, so
-    what is on screen is what the reader will read. Anything else would be a
-    calibration editor capable of disagreeing with the thing it calibrates.
+    what is on screen is what the reader will read.
     """
 
     def __init__(
         self,
         parent: tk.Misc,
         on_change: Callable[[object], None] | None = None,
-        allow_draw: bool = True,
-        zoom_to_strip: bool = False,
-        margin: int = 12,
-        placeholder: str = "Take a picture first.",
+        on_grab: Callable[[str], None] | None = None,
+        view: str = "frame",
         height: int = 320,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(parent, background=theme.WELL)
         self.on_change = on_change
-        self.allow_draw = allow_draw
-        self.zoom_to_strip = zoom_to_strip
-        self.margin = margin
-        self.placeholder = placeholder
-        #: Which part of the strip the close-up shows: the whole thing, or one
-        #: corner. Showing the whole strip is what a close-up obviously ought
-        #: to do and is nearly useless for the job -- a 1159 pixel strip in a
-        #: 1000 pixel panel comes out *smaller* than life, and the question
-        #: being asked is whether an edge is one pixel inside another. Framing
-        #: one corner instead gets it to eight times life size, where the
-        #: answer is simply visible.
-        self.focus = "strip"
-        #: Magnification for the close-up. 0 means "fit whatever the focus
-        #: covers"; anything else is that many screen pixels per frame pixel.
-        #: A control rather than a constant because the right value depends on
-        #: how big the pop-out was when the picture was taken, which is not
-        #: knowable from here -- the same guess that has cost this project the
-        #: most time everywhere else.
-        self.zoom = 0.0
-
-        self.canvas = tk.Canvas(self, height=height, highlightthickness=0,
-                                background=theme.WELL, cursor="crosshair")
+        self.on_grab = on_grab
+        self.shows = view
+        self.placeholder = ""
+        #: The handle last grabbed, or :data:`WHOLE`: what the arrow keys move.
+        self.grabbed = WHOLE
+        self.canvas = tk.Canvas(self, width=1, height=px(height), highlightthickness=0,
+                                background=theme.WELL, takefocus=1)
         self.canvas.pack(fill="both", expand=True)
 
         self._source_image = None        # the PIL image, loaded once per capture
@@ -676,13 +820,11 @@ class GeometryCanvas(ttk.Frame):
         self._geometry = None            # a StripGeometry
         self._warned: frozenset[int] = frozenset()
         self._drag: tuple[str, float, float] | None = None
+        #: The part of the frame shown while dragging. A close-up follows the
+        #: box, and following it mid-drag would carry the edge off from under
+        #: the pointer.
+        self._held: tuple[int, int, int, int] | None = None
         self._pending: str | None = None
-        #: Set by arm_draw(). A box already on screen swallows presses near it
-        #: -- within a few pixels of an edge is a resize, inside it is a move --
-        #: so with the default geometry sitting over the strip there is nowhere
-        #: left to start a fresh one. This makes "draw a new box" an explicit
-        #: thing to ask for rather than a gap to find.
-        self._armed = False
 
         self.canvas.bind("<Configure>", self._on_configure)
         self.canvas.bind("<Button-1>", self._on_press)
@@ -693,325 +835,248 @@ class GeometryCanvas(ttk.Frame):
     # -- what is being shown -------------------------------------------------
 
     @property
+    def can_draw(self) -> bool:
+        return self.shows == "frame"
+
+    @property
     def frame_size(self) -> tuple[int, int]:
         if self._source_image is None:
             return (0, 0)
         return (self._source_image.width, self._source_image.height)
 
-    def set_frame(self, path: str | Path | None) -> None:
-        """Load the captured PNG this editor works on."""
-        self._source_image = None
+    def set_image(self, image) -> None:
+        """The captured picture, as a PIL image, or None."""
+        self._source_image = image
         self._photo_key = None
-        if path is not None and Path(path).is_file():
-            try:
-                from PIL import Image  # noqa: PLC0415 - optional at import time
-
-                image = Image.open(path)
-                image.load()
-                self._source_image = image.convert("RGB")
-            except Exception:  # noqa: BLE001 - a bad PNG is a message, not a crash
-                self._source_image = None
         self.redraw()
+
+    def set_placeholder(self, text: str) -> None:
+        if text != self.placeholder:
+            self.placeholder = text
+            if self._source_image is None:
+                self.redraw()
 
     def set_geometry(self, geometry) -> None:
         self._geometry = geometry
         self.redraw()
 
-    def _zoomed_rect(self, x: int, y: int, w: int, h: int,
-                     frame_w: int, frame_h: int) -> tuple[int, int, int, int]:
-        """A window of the frame at a fixed magnification, around the focus.
-
-        The anchor sits a third of the way in from the near side rather than
-        in the middle, so a corner is shown with more of the strip than of
-        what lies outside it -- the strip is what the edge is being judged
-        against.
-        """
-        span_w = max(8, int(round(max(self.canvas.winfo_width(), 1) / self.zoom)))
-        span_h = max(8, int(round(max(self.canvas.winfo_height(), 1) / self.zoom)))
-        if self.focus == "topleft":
-            left, top = x - span_w // 3, y - span_h // 3
-        elif self.focus == "bottomright":
-            left, top = x + w - 2 * span_w // 3, y + h - 2 * span_h // 3
-        else:
-            left, top = x + w // 2 - span_w // 2, y + h // 2 - span_h // 2
-        left = max(0, min(left, max(0, frame_w - span_w)))
-        top = max(0, min(top, max(0, frame_h - span_h)))
-        return (left, top, min(span_w, frame_w - left), min(span_h, frame_h - top))
-
-    def set_zoom(self, zoom: float) -> None:
-        if zoom != self.zoom:
-            self.zoom = zoom
-            self._photo_key = None
-            self.redraw()
-
     def set_warnings(self, cells) -> None:
-        """Cell numbers (1-based) to draw in amber rather than green."""
+        """Key numbers, from 1, to draw in amber rather than green."""
         warned = frozenset(cells)
         if warned != self._warned:
             self._warned = warned
             self.redraw()
 
-    def set_focus(self, focus: str) -> None:
-        """Which part of the strip to magnify: strip | topleft | bottomright."""
-        if focus != self.focus:
-            self.focus = focus
-            self._photo_key = None
+    def set_grabbed(self, handle: str) -> None:
+        if handle != self.grabbed:
+            self.grabbed = handle
             self.redraw()
-
-    def arm_draw(self) -> None:
-        """The next drag starts a new box, wherever it begins."""
-        if not self.allow_draw:
-            return
-        self._armed = True
-        self.canvas.configure(cursor="tcross")
-
-    @property
-    def armed(self) -> bool:
-        return self._armed
 
     # -- drawing -------------------------------------------------------------
 
     def _source_rect(self) -> tuple[int, int, int, int]:
         from . import geometry as geo  # noqa: PLC0415 - avoids a cycle at import time
 
+        if self._held is not None:
+            return self._held
         width, height = self.frame_size
-        if not self.zoom_to_strip or self._geometry is None:
+        if self.shows == "frame" or self._geometry is None:
             return (0, 0, width, height)
         x, y, w, h = geo.strip_pixels(self._geometry, width, height)
-        # A margin around the strip, so the edge being aimed at has something
-        # on the far side of it to be judged against. Without it the strip
-        # fills the view and "just inside the edge" has no visible reference.
-        margin_x = max(self.margin, int(round(w * 0.02)))
-        margin_y = max(self.margin, int(round(h * 0.6)))
-        if self.zoom > 0:
-            return self._zoomed_rect(x, y, w, h, width, height)
-        if self.focus in ("topleft", "bottomright"):
-            # Enough of the strip to show a cell or two beside the corner, so
-            # the edge has the rest of the strip to be judged against.
-            span_x = max(90, int(round(w / max(1, self._geometry.cells) * 1.6)))
-            if self.focus == "topleft":
-                left, top = x - margin_x, y - margin_y
-            else:
-                left, top = x + w + margin_x - span_x, y + h + margin_y - (h + 2 * margin_y)
-            left = max(0, min(left, width - 1))
-            top = max(0, min(top, height - 1))
-            right = min(width, left + span_x)
-            bottom = min(height, top + h + 2 * margin_y)
-            return (left, top, max(1, right - left), max(1, bottom - top))
-        left = max(0, x - margin_x)
-        top = max(0, y - margin_y)
-        right = min(width, x + w + margin_x)
-        bottom = min(height, y + h + margin_y)
+        # A margin, so that an edge has something beyond it to be judged by.
+        margin = max(8, int(round(h * 0.6)))
+        top, bottom = max(0, y - margin), min(height, y + h + margin)
+        if self.shows == "box":
+            left, right = max(0, x - margin), min(width, x + w + margin)
+        else:
+            # As much of the end as fills the canvas at this height.
+            span = int(round((bottom - top) * max(1, self.canvas.winfo_width())
+                             / max(1, self.canvas.winfo_height())))
+            left = x - margin if self.shows == "left" else x + w + margin - span
+            left = max(0, min(left, width - span))
+            right = min(width, left + span)
         return (left, top, max(1, right - left), max(1, bottom - top))
 
     def view(self):
-        """The current mapping between frame pixels and this canvas.
+        """The mapping between frame pixels and this canvas, or None.
 
-        Computed on demand rather than cached from the last redraw. A cached
-        one goes stale the moment the canvas is resized -- redrawing is
-        debounced, so for a tenth of a second afterwards every press would be
-        mapped through the old scale and land somewhere the user never
-        clicked. Recomputing it is a handful of arithmetic operations.
+        Worked out when asked for rather than kept from the last redraw, which
+        is debounced: a press in that tenth of a second would be mapped
+        through the old scale and land where nobody clicked.
         """
         from . import geometry as geo  # noqa: PLC0415
 
         if self._source_image is None:
             return None
-        return geo.fit_view(
-            self._source_rect(),
-            max(self.canvas.winfo_width(), 1),
-            max(self.canvas.winfo_height(), 1),
-        )
+        return geo.fit_view(self._source_rect(), max(self.canvas.winfo_width(), 1),
+                            max(self.canvas.winfo_height(), 1))
 
     def _on_configure(self, _event: tk.Event) -> None:
+        # Scaling a 1280x960 picture on every step would stutter the drag.
         if self._pending is not None:
             self.after_cancel(self._pending)
-        self._pending = self.after(80, self.redraw)
+        self._pending = self.after(60, self.redraw)
 
     def redraw(self) -> None:
-        self._pending = None
+        if self._pending is not None:
+            self.after_cancel(self._pending)
+            self._pending = None
         self.canvas.delete("all")
         view = self.view()
         if view is None:
-            self.canvas.create_text(
-                self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2,
-                text=self.placeholder, fill="#9aa3ad", width=420, justify="center",
-            )
+            if self.placeholder:
+                self.canvas.create_text(
+                    self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2,
+                    text=self.placeholder, fill=theme.MUTED, width=px(420), justify="center",
+                    font=theme.BODY_FONT)
             return
-        self._draw_photo(self._source_rect(), view)
-        if self._geometry is not None:
-            self._draw_boxes(view)
-
-    def _draw_photo(self, source: tuple[int, int, int, int], view) -> None:
+        source = self._source_rect()
         key = (source, round(view.scale, 4))
         if key != self._photo_key:
             self._photo = _render_region(self._source_image, source, view.scale)
             self._photo_key = key
-        if self._photo is not None:
-            self.canvas.create_image(view.offset_x, view.offset_y, anchor="nw", image=self._photo)
+        self.canvas.create_image(view.offset_x, view.offset_y, anchor="nw", image=self._photo)
+        self._draw_boxes(view)
 
     def _draw_boxes(self, view) -> None:
         from ..strip import cell_rects  # noqa: PLC0415 - pulls in cv2; not at import time
-        from . import geometry as geo  # noqa: PLC0415
 
+        if self._geometry is None:
+            return
         frame_w, frame_h = self.frame_size
-        # The cells first, so the strip outline and its handles sit on top of
-        # them rather than being hidden behind a cell edge.
         for index, rect in enumerate(cell_rects((frame_h, frame_w, 3), self._geometry), start=1):
-            x0, y0, x1, y1 = view.rect_to_canvas(rect.x, rect.y, rect.w, rect.h)
             warned = index in self._warned
             self.canvas.create_rectangle(
-                x0, y0, x1, y1,
-                outline=CELL_WARN_COLOR if warned else CELL_COLOR,
-                width=2 if warned else 1,
-            )
+                *view.rect_to_canvas(rect.x, rect.y, rect.w, rect.h),
+                outline=CELL_WARN_COLOR if warned else CELL_COLOR, width=2 if warned else 1,
+                tags=("cell",))
+        self._draw_frame(STRIP_COLOR)
 
-        x, y, w, h = geo.strip_pixels(self._geometry, frame_w, frame_h)
-        x0, y0, x1, y1 = view.rect_to_canvas(x, y, w, h)
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline=STRIP_COLOR, width=2)
-        if not self.allow_draw and not self.zoom_to_strip:
-            return
-        for _name, (px, py) in geo.handle_points(x0, y0, x1 - x0, y1 - y0).items():
+    def _draw_frame(self, color: str) -> None:
+        """The editable box's outline and its handles, the grabbed one filled."""
+        from . import geometry as geo  # noqa: PLC0415
+
+        x0, y0, x1, y1 = self.box_on_canvas()
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=2, tags=("box",))
+        half = px(4)
+        for name, (x, y) in geo.handle_points(x0, y0, x1 - x0, y1 - y0).items():
             self.canvas.create_rectangle(
-                px - 4, py - 4, px + 4, py + 4,
-                outline=STRIP_COLOR, fill=HANDLE_FILL, width=1,
-            )
+                x - half, y - half, x + half, y + half, outline=color, tags=("handle", name),
+                fill=theme.ACCENT if name == self.grabbed else HANDLE_FILL)
 
-    def strip_canvas_rect(self) -> tuple[float, float, float, float] | None:
+    def box_on_canvas(self) -> tuple[float, float, float, float] | None:
         from . import geometry as geo  # noqa: PLC0415
 
         view = self.view()
         if view is None or self._geometry is None:
             return None
-        frame_w, frame_h = self.frame_size
-        x, y, w, h = geo.strip_pixels(self._geometry, frame_w, frame_h)
-        return view.rect_to_canvas(x, y, w, h)
+        return view.rect_to_canvas(*geo.strip_pixels(self._geometry, *self.frame_size))
 
     # -- mouse ---------------------------------------------------------------
 
-    def _on_hover(self, event: tk.Event) -> None:
+    def _target(self, event: tk.Event) -> str:
+        """What a press here would take hold of: a handle, the box, or nothing."""
         from . import geometry as geo  # noqa: PLC0415
 
-        if self._armed:
-            return
-        rect = self.strip_canvas_rect()
+        rect = self.box_on_canvas()
         if rect is None:
-            return
-        handle = geo.handle_at(event.x, event.y, rect)
-        if handle:
-            self.canvas.configure(cursor=HANDLE_CURSORS.get(handle, "fleur"))
-        elif geo.inside(event.x, event.y, rect):
-            self.canvas.configure(cursor="fleur")
-        else:
-            self.canvas.configure(cursor="crosshair" if self.allow_draw else "")
+            return ""
+        return geo.handle_at(event.x, event.y, rect) or (
+            WHOLE if geo.inside(event.x, event.y, rect) else "")
+
+    def _on_hover(self, event: tk.Event) -> None:
+        target = self._target(event)
+        self.canvas.configure(
+            cursor=HANDLE_CURSORS.get(target, "fleur") if target
+            else "crosshair" if self.can_draw and self._source_image is not None else "")
 
     def _on_press(self, event: tk.Event) -> None:
-        from . import geometry as geo  # noqa: PLC0415
-
+        self.canvas.focus_set()
+        self._drag = None
         view = self.view()
-        if view is None or self._geometry is None:
+        if view is None:
             return
-        if self._armed:
-            self._armed = False
-            frame_x, frame_y = view.to_frame(event.x, event.y)
-            self._drag = ("draw", frame_x, frame_y)
-            return
-        rect = self.strip_canvas_rect()
-        handle = geo.handle_at(event.x, event.y, rect) if rect else None
-        if handle:
-            self._drag = (f"handle:{handle}", event.x, event.y)
-        elif rect and geo.inside(event.x, event.y, rect):
-            self._drag = ("move", event.x, event.y)
-        elif self.allow_draw:
-            # A fresh box. Starting it means the old one is gone, which is the
-            # point: the auto-detect is a seed, not something to nurse.
-            frame_x, frame_y = view.to_frame(event.x, event.y)
-            self._drag = ("draw", frame_x, frame_y)
-        else:
-            self._drag = None
+        target = self._target(event)
+        if target:
+            self._drag = (target, event.x, event.y)
+            self._held = self._source_rect()
+            self.set_grabbed(target)
+            if self.on_grab is not None:
+                self.on_grab(target)
+        elif self.can_draw:
+            self._drag = ("draw", event.x, event.y)
 
     def _on_motion(self, event: tk.Event) -> None:
         from . import geometry as geo  # noqa: PLC0415
 
         view = self.view()
-        if self._drag is None or view is None or self._geometry is None:
+        if self._drag is None or view is None:
             return
         kind, start_x, start_y = self._drag
-        frame_w, frame_h = self.frame_size
-        frame_x, frame_y = view.to_frame(event.x, event.y)
-
+        size = self.frame_size
         if kind == "draw":
+            if max(abs(event.x - start_x), abs(event.y - start_y)) < px(DRAW_AFTER):
+                return
             updated = geo.geometry_from_pixels(
-                self._geometry, start_x, start_y, frame_x, frame_y, frame_w, frame_h
-            )
-        elif kind == "move":
-            dx = (event.x - start_x) / view.scale
-            dy = (event.y - start_y) / view.scale
-            updated = geo.move(self._geometry, dx, dy, frame_w, frame_h)
+                self._template(), *view.to_frame(start_x, start_y),
+                *view.to_frame(event.x, event.y), *size)
+        elif kind == WHOLE:
+            updated = geo.move(self._geometry, (event.x - start_x) / view.scale,
+                               (event.y - start_y) / view.scale, *size)
             self._drag = (kind, event.x, event.y)
         else:
-            updated = geo.drag_handle(
-                self._geometry, kind.split(":", 1)[1], frame_x, frame_y, frame_w, frame_h
-            )
-        self._emit(updated)
+            updated = geo.drag_handle(self._geometry, kind, *view.to_frame(event.x, event.y),
+                                      *size)
+        self._geometry = updated
+        self.redraw()
+        if self.on_change is not None:
+            self.on_change(updated)
+
+    def _template(self):
+        """What a newly drawn box takes its number of keys and its trim from."""
+        return self._geometry
 
     def _on_release(self, _event: tk.Event) -> None:
         self._drag = None
-
-    def _emit(self, geometry) -> None:
-        self._geometry = geometry
-        self.redraw()
-        if self.on_change is not None:
-            self.on_change(geometry)
+        if self._held is not None:
+            self._held = None
+            self.redraw()
 
 
 def _render_region(image, source: tuple[int, int, int, int], scale: float):
     """Crop a region of the frame and scale it for display.
 
-    Enlarged with nearest-neighbour on purpose. The whole judgement being made
-    here is where one edge sits relative to another, a few pixels apart, and a
-    smooth interpolation would invent a soft boundary that is not in the
-    capture -- putting the user's eye on an edge the reader will never see.
+    Enlarged with nearest-neighbour on purpose. The judgement being made is
+    where one edge sits relative to another, a few pixels apart, and a smooth
+    interpolation would invent a soft boundary that is not in the capture.
     """
-    try:
-        from PIL import Image, ImageTk  # noqa: PLC0415
-    except ImportError:
-        return None
+    from PIL import Image, ImageTk  # noqa: PLC0415
+
     x, y, w, h = source
     region = image.crop((x, y, x + w, y + h))
     target = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
-    if target != (region.width, region.height):
-        resample = Image.NEAREST if scale >= 1.0 else Image.LANCZOS
-        region = region.resize(target, resample)
+    if target != region.size:
+        region = region.resize(target, Image.NEAREST if scale >= 1.0 else Image.BILINEAR)
     return ImageTk.PhotoImage(region)
 
 
-# ---------------------------------------------------------------------------
-# the NAV/COM boxes
-# ---------------------------------------------------------------------------
-
-#: One colour per box, on every picture of it. Neither is anywhere near cyan,
-#: which is the colour being measured under them, nor the strip editor's red
-#: and green.
+#: One colour per NAV/COM box. Neither is anywhere near cyan, which is the
+#: colour being measured under them.
 RADIO_COLORS = {"com": "#ff9500", "nav": "#ff2d92"}
 
 
 class RegionCanvas(GeometryCanvas):
     """The captured frame with the NAV/COM boxes on it; one of them editable.
 
-    A box is a :class:`GeometryCanvas` geometry with one cell and no trim
-    (``geometry.region_geometry``), so drawing, moving and the resize handles
-    are the strip editor's own code. What differs is what is drawn: no cell
-    boxes, but the line between the box's two rows, each half numbered, the
-    other boxes on the same display in their own colours, and -- once
-    ``dump-radios`` has measured it -- the half its verdict picked, tinted.
+    A box is a geometry with one cell and no trim
+    (``geometry.region_geometry``), so drawing, moving and the handles are the
+    strip editor's own code. What differs is what is drawn: the line between
+    the box's two rows, each half numbered, the other box on the same display,
+    and, tinted, the half ``dump-radios`` found selected.
 
     The halves are ``geometry.half_pixels``, which ``test_gui_geometry.py``
     checks against ``radios.half_rects``: the line is drawn where the counting
     splits, not where it looks as if it ought to.
-
-    With no box yet, a drag anywhere draws one: there is nothing on screen to
-    swallow the press, so there is no need to ask for it first.
     """
 
     def __init__(self, parent: tk.Misc, **kwargs) -> None:
@@ -1020,97 +1085,52 @@ class RegionCanvas(GeometryCanvas):
         self.color = STRIP_COLOR
         #: (label, (x, y, w, h) in fractions, colour) for the other boxes.
         self._others: list[tuple[str, tuple[float, float, float, float], str]] = []
-        #: The row the last measurement picked for the editable box: 1, 2,
-        #: 0 (neither), or None (not measured, or measured somewhere else).
-        self._picked: int | None = None
+        #: The row the last measurement picked: 1, 2, 0 (neither), or None.
+        self.picked: int | None = None
 
-    def set_style(self, label: str, color: str) -> None:
-        if (label, color) != (self.label, self.color):
-            self.label, self.color = label, color
-            self.redraw()
-
-    def set_others(self, others) -> None:
-        others = list(others)
-        if others != self._others:
-            self._others = others
-            self.redraw()
+    def show_box(self, label: str, color: str, geometry, others) -> None:
+        self.label, self.color, self._others = label, color, list(others)
+        self.set_geometry(geometry)
 
     def set_picked(self, row: int | None) -> None:
-        if row != self._picked:
-            self._picked = row
+        if row != self.picked:
+            self.picked = row
             self.redraw()
 
-    @property
-    def picked(self) -> int | None:
-        return self._picked
-
-    def redraw(self) -> None:
-        super().redraw()
-        if self.view() is not None and self._geometry is None and self._others:
-            self._draw_others(self.view())
-
-    def _draw_others(self, view) -> None:
+    def _template(self):
         from . import geometry as geo  # noqa: PLC0415
 
-        frame_w, frame_h = self.frame_size
-        for label, rect, color in self._others:
-            x, y, w, h = geo.strip_pixels(geo.region_geometry(*rect), frame_w, frame_h)
-            x0, y0, x1, y1 = view.rect_to_canvas(x, y, w, h)
-            self.canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=1, dash=(4, 3))
-            self.canvas.create_text(x0 + 3, y0 + 2, anchor="nw", text=label, fill=color,
-                                    font=("TkDefaultFont", 8, "bold"))
+        return self._geometry or geo.region_geometry(0.0, 0.0, 0.01, 0.01)
 
     def _draw_boxes(self, view) -> None:
         from . import geometry as geo  # noqa: PLC0415
 
-        self._draw_others(view)
-        frame_w, frame_h = self.frame_size
-        x, y, w, h = geo.strip_pixels(self._geometry, frame_w, frame_h)
-        top, bottom = geo.half_pixels(x, y, w, h)
+        for label, rect, color in self._others:
+            x0, y0, x1, y1 = view.rect_to_canvas(
+                *geo.strip_pixels(geo.region_geometry(*rect), *self.frame_size))
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline=color, dash=(4, 3))
+            self.canvas.create_text(x0, y0 - px(3), anchor="sw", text=label, fill=color,
+                                    font=theme.SMALL_FONT)
+        if self._geometry is None:
+            return
+        x, y, w, h = geo.strip_pixels(self._geometry, *self.frame_size)
+        halves = geo.half_pixels(x, y, w, h)
         x0, y0, x1, y1 = view.rect_to_canvas(x, y, w, h)
-        if self._picked in (1, 2):
-            half = top if self._picked == 1 else bottom
-            hx0, hy0, hx1, hy1 = view.rect_to_canvas(*half)
-            # Stippled, because a canvas has no transparency: the digits under
-            # the tint are what the verdict was about and must stay visible.
-            self.canvas.create_rectangle(hx0, hy0, hx1, hy1, outline="", fill=self.color,
-                                         stipple="gray25", tags=("picked",))
+        if self.picked in (1, 2):
+            # Stippled, because a canvas has no transparency and the digits
+            # under the tint are what it is about.
+            self.canvas.create_rectangle(
+                *view.rect_to_canvas(*halves[self.picked - 1]), outline="", fill=self.color,
+                stipple="gray25", tags=("picked",))
         middle = view.to_canvas(x, y + h / 2.0)[1]
         self.canvas.create_line(x0, middle, x1, middle, fill=self.color, dash=(3, 2),
                                 tags=("midline",))
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline=self.color, width=2,
-                                     tags=("box",))
-        if y1 - y0 >= 28:
-            for number, half in ((1, top), (2, bottom)):
+        if y1 - y0 >= px(28):
+            for number, half in enumerate(halves, start=1):
                 hx0, hy0, _hx1, hy1 = view.rect_to_canvas(*half)
-                self.canvas.create_text(hx0 - 4, (hy0 + hy1) / 2, anchor="e",
+                self.canvas.create_text(hx0 - px(6), (hy0 + hy1) / 2, anchor="e",
                                         text=str(number), fill=self.color,
-                                        font=("TkDefaultFont", 9, "bold"))
-        if self.label:
-            self.canvas.create_text(x0, y0 - 3, anchor="sw", text=self.label, fill=self.color,
-                                    font=("TkDefaultFont", 9, "bold"))
-        if not self.allow_draw and not self.zoom_to_strip:
-            return
-        for _name, (px, py) in geo.handle_points(x0, y0, x1 - x0, y1 - y0).items():
-            self.canvas.create_rectangle(px - 4, py - 4, px + 4, py + 4,
-                                         outline=self.color, fill=HANDLE_FILL, width=1)
-
-    def _on_press(self, event: tk.Event) -> None:
-        if self._geometry is None:
-            view = self.view()
-            if view is None or not self.allow_draw:
-                return
-            self._armed = False
-            frame_x, frame_y = view.to_frame(event.x, event.y)
-            self._drag = ("draw", frame_x, frame_y)
-            return
-        super()._on_press(event)
-
-    def _on_motion(self, event: tk.Event) -> None:
-        from . import geometry as geo  # noqa: PLC0415
-
-        if self._geometry is None and self._drag is not None and self._drag[0] == "draw":
-            # A template for geometry_from_pixels to fill in; replaced by the
-            # drag's own rectangle before anything is drawn.
-            self._geometry = geo.region_geometry(0.0, 0.0, 0.01, 0.01)
-        super()._on_motion(event)
+                                        font=theme.SMALL_FONT)
+        self.canvas.create_text(x0, y0 - px(5), anchor="sw", text=self.label, fill=self.color,
+                                font=theme.SMALL_FONT)
+        self._draw_frame(self.color)

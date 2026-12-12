@@ -129,7 +129,7 @@ class OcrConfig:
     #: wins. Set to 0 to always try every rung.
     accept_confidence: float = 80.0
     #: Below this confidence a cell is a candidate for being filled in from a
-    #: known softkey page (see screens.toml). Recognising a 10-pixel digit is
+    #: known softkey page (see screens.py). Recognising a 10-pixel digit is
     #: hard; recognising which page is showing, from the labels that read
     #: cleanly, is easy -- and the page says what the hard cells must be.
     #: 0 disables page lookup.
@@ -138,7 +138,6 @@ class OcrConfig:
     #: confidently. Higher than screen_confidence on purpose: an identification
     #: made from a guess would propagate that guess into every cell it fills.
     screen_match_confidence: float = 85.0
-    screens_file: str = str(PACKAGE_DIR / "screens.toml")
     #: Unsharp mask settings tried in order, as (amount, radius) pairs.
     #:
     #: The glyphs are ~10 px tall and slightly soft, and thresholding at that
@@ -565,7 +564,8 @@ class AppConfig:
     loop_hz: float = 28.0
     change_gating: bool = True
     change_tolerance: int = 6
-    #: The folder of per-aircraft profile files (``profiles.py``). Relative
+    #: The folder of profile files (``profiles.py``): one per aircraft, and
+    #: default.toml with the pages every aircraft falls back to. Relative
     #: paths resolve against the config file's own folder, like the other
     #: paths here; with no config file at all, against the folder the package
     #: sits in, which is where config.toml lives in a checkout and an install
@@ -691,10 +691,6 @@ def from_mapping(raw: Mapping[str, Any], base_dir: Path | None = None) -> AppCon
         if isinstance(size, (list, tuple)) and len(size) == 2:
             window_data["size"] = tuple(size)
 
-    if base_dir is not None and ocr_data.get("screens_file"):
-        screens = Path(ocr_data["screens_file"])
-        if not screens.is_absolute():
-            ocr_data["screens_file"] = str((base_dir / screens).resolve())
     if base_dir is not None and ocr_data.get("labels_file"):
         labels = Path(ocr_data["labels_file"])
         if not labels.is_absolute():

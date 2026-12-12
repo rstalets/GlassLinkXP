@@ -50,19 +50,24 @@ Requires Windows and X-Plane 12.1.1+ (for its web API).
 Run `install.cmd` again. It asks before replacing the installed app -- and,
 if GlassLinkXP is running (as it normally is with start at login), asks you to
 close it or offers to stop it, because Windows will not replace files that are
-in use. It keeps the two files that are yours:
+in use. It keeps what is yours:
 
 * **`config.toml`** — calibration, tuning, window titles. Settings this
   version adds are filled in at their documented value, settings it no longer
-  has are dropped, and anything you had set is left as you set it.
-* **`labels.txt`** — the vocabulary, which you can edit in the Vocabulary tab.
-  Labels this version adds are appended, labels it retires are removed, and
-  labels *you* added are never touched (`labels.shipped.txt` beside it is how
-  it tells the difference — leave it alone).
+  has are dropped, and anything you had set, and your comments, are left as
+  they are.
+* **`labels.txt`** — the list of softkey labels it knows. Labels this version
+  adds are appended, labels it retires are removed, and labels *you* added are
+  never touched (`labels.shipped.txt` beside it is how it tells the
+  difference — leave it alone).
+* **`profiles`** — your aircraft profiles (see below). Softkey pages that came
+  with GlassLinkXP and that you never edited are brought up to date; pages you
+  wrote or changed, NAV/COM boxes and comments are never touched, and a page or
+  profile you deleted stays deleted (`profiles.shipped` is how it knows —
+  leave it alone).
 
-The previous version of each is kept as `.bak`, and the installer prints
-exactly what it changed. Your **`profiles`** folder (see below) is kept too,
-exactly as it was.
+The previous version of anything it changes is kept as `.bak`, and the
+installer prints exactly what it changed.
 
 One consequence worth knowing: because a value you already have is never
 overwritten, a *changed* default does not reach you on update. If a release
@@ -71,43 +76,48 @@ retunes something, the notes will say so and you can set it yourself.
 ## First run
 
 Start X-Plane with your aircraft **on the ground**, then open GlassLinkXP
-from the desktop shortcut. It starts reading as soon as it opens, and
-publishes the labels to X-Plane whenever X-Plane is running -- there is no
-Start button. It waits for X-Plane by itself, and opens, sizes and places the
-PFD and MFD pop-outs once an aircraft with a G1000 is loaded.
+from the desktop shortcut. There is nothing to set up: it waits for X-Plane,
+opens, sizes and places the PFD and MFD pop-outs once an aircraft with a G1000
+is loaded, and sends the labels to X-Plane for as long as it is open.
 
-The first time, it opens on **Setup**, which checks each link live:
+It opens on **Monitor**, which shows the state, the aircraft, which COM and NAV
+row is selected, and the softkeys as they are being read. If something is
+wrong it says what, with a link to the page that puts it right:
 
-1. **X-Plane** -- connected, and which aircraft.
-2. **Pop-out windows** -- both being captured. **Change** picks other windows.
-3. **Softkey strip** -- labels being read off both displays. The built-in
-   strip position is measured for the default 1280×960 pop-outs, so this
-   normally needs nothing. If it says no labels or names some it does not
-   recognise, **Adjust** opens the strip editor.
-4. **Stream Deck buttons** -- the addresses to paste into PilotsDeck, each
-   with a **Copy** button (see *Wiring a PilotsDeck button*).
+* **Looking for a window called …** -- a pop-out is not open, or has another
+  title. *Choose its window* takes you to Settings.
+* **No softkey labels can be read**, or **Most labels are not recognised** --
+  it is looking in the wrong place. *Move the strip* takes you to Strip
+  position. The built-in position is measured for the default 1280×960
+  pop-outs, so this is usually a pop-out of another size.
 
-The menu on the left (☰ folds it) has the rest: **Monitor** shows what is
-being read, **Aircraft** the per-aircraft profiles and NAV/COM boxes,
-**Diagnostics** what each cell looks like to the reader, and **Settings**
-everything else. Saving a change restarts the reading with it.
+The other pages, in the menu on the left (☰ folds it):
 
-To watch the labels without sending them to X-Plane, turn off **Publish
-labels to X-Plane** under Settings › General.
+* **Aircraft** -- softkey pages and NAV/COM boxes for each aircraft you fly
+  (see *A profile for your aircraft*).
+* **Strip position** -- a picture of the display with a box over the softkeys.
+  Drag the box or its edges until each green box holds one softkey; the arrow
+  keys move whatever you last took hold of by one pixel. **Save** uses it.
+* **Stream Deck** -- the addresses for a PilotsDeck button. Choose a softkey,
+  and click an address to copy it.
+* **Settings** -- sending labels, starting with Windows, the pop-outs' size and
+  titles, X-Plane's address. A change applies as you make it.
+
+To watch the labels without sending them to X-Plane, turn off **Send labels to
+X-Plane** in Settings.
 
 ## Running in the background
 
-Once the labels read correctly, GlassLinkXP can stay out of the way. Under
-Settings › General, *In the background*:
+GlassLinkXP can stay out of the way. In Settings, under *Running*:
 
-* **Close to the tray** — closing the window leaves GlassLinkXP running as an
-  icon by the clock. Hover over it for the state, the aircraft and the
-  selected rows (`GlassLinkXP: monitoring · SR22 · COM1 NAV2`). Click it to open the window;
-  right-click for Start/Stop monitoring and **Quit**.
-* **Start with Windows, in the tray** — opens GlassLinkXP hidden in the tray
-  at login, monitoring. Turn it off the same way, or from Task Manager's
-  Startup tab. If you move your install or switch config file, the page says
-  the entry is out of date and offers to fix it.
+* **Keep running in the tray when closed** — closing the window leaves it
+  running as an icon by the clock. Hover over it for the state, the aircraft
+  and the selected rows (`GlassLinkXP: monitoring · SR22 · COM1 NAV2`). Click
+  it to open the window; right-click to stop or start it, or to quit.
+* **Start with Windows** — opens it at login, hidden in the tray and already
+  reading. Turn it off the same way, or from Task Manager's Startup tab. If
+  you move your install the page says it is *Set up for another copy of
+  GlassLinkXP*; click **Use this one**.
 
 The same from a prompt: `glasslinkxp gui --tray`. Only one copy runs at a
 time; opening it again brings the running one to the front.
@@ -117,7 +127,7 @@ time; opening it again brings the running one to the front.
 A StreamDeck profile using PilotsDeck composite action buttons is available 
 [here](docs/PilotsDeck-profile/GlassLinkXP_Buttons.streamDeckProfile).
 
-For PFD softkey 1:
+For PFD softkey 1 (the **Stream Deck** page has these for every softkey, to copy):
 
 | Field | Value |
 | --- | --- |
@@ -134,9 +144,9 @@ label sits on, as an int dataref:
 | --- | --- |
 | `glasslinkxp/softkey/pfd/1/bg` | `0` black, `1` white (selected/inverted), `2` yellow, `3` red |
 
-Use it to pick the button image or background. Check the classification
-against your own display with the Colours tab (or `glasslinkxp dump-colors`)
-before relying on it.
+Use it to pick the button image or background. The Monitor page draws each
+softkey in the colour it was read as; `.\glasslinkxp.cmd dump-colors` prints
+the measurement behind each one.
 
 ### Which COM and NAV row the knobs tune
 
@@ -158,23 +168,23 @@ The SR22 profile that ships with GlassLinkXP has both boxes, measured on a
 live display at the default 1280×960 pop-out size. Any other aircraft needs
 them drawn, because where they are depends on the aircraft (the SR22 has COM
 on the PFD and NAV on the MFD; a C172 has both on the PFD) and on your
-pop-outs. Under **Aircraft › NAV/COM boxes**, with the aircraft loaded and the
-pop-outs open:
+pop-outs. With the aircraft loaded and the pop-outs open, go to **Aircraft**,
+choose the aircraft, and press **Change** beside *NAV/COM boxes*:
 
-1. **Take a picture**, pick the display and the box (COM or NAV).
+1. Choose the display, and COM or NAV. A picture of it is taken for you;
+   **New picture** takes another.
 2. Drag a box over the **standby** frequencies of **both** rows. The dashed
    line splits it: the top half is row 1, the bottom half row 2.
-3. **Check** measures it and tints the half it reads as selected, with the
-   crop and the pixels that counted as cyan at their real size. The selected
-   row should be the tinted one.
-4. Choose where to **Save** it: *Default (config.toml)* for every aircraft
-   without boxes of its own, or one aircraft's profile (see *A profile for
-   your aircraft*), which then replaces the default for that aircraft.
-   A profile is picked up within a few seconds of being saved; saving to
-   config.toml restarts the reading with it.
+3. It is checked as soon as you let go. The line at the bottom says
+   *COM row 1 is selected here*, and that half of the box is tinted. It should
+   be the row you see selected in the picture.
+4. **Save**.
 
-From a prompt, the same rectangles go under `[radios]` in `config.toml` or a
-profile (`config.example.toml` shows the shape), and
+An aircraft set to **Same as Default** uses the boxes drawn under **Default** in
+the same list. Once you draw boxes for it, it uses its own instead.
+
+From a prompt, the same rectangles go under `[radios]` in `config.toml` (the
+default) or a profile (`config.example.toml` shows the shape), and
 `.\glasslinkxp.cmd dump-radios [--profile <name>]` checks them.
 
 The colour thresholds (`radio_*` under `[color]`) were set from a screenshot,
@@ -191,13 +201,17 @@ supported.
 
 ## Configuration
 
-`docs/CONFIGURATION.md` documents every setting; the Settings tab in the
-window shows the same text beside each field. `config.example.toml` in your install folder is a
-commented starting point if you would rather edit `config.toml` by hand.
+The **Settings** page has the few settings most people change. Everything else
+is in `config.toml`: **Open file** under Settings › Advanced opens it, and a
+change you save there is picked up by itself.
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) explains every setting, and
+`config.example.toml` in your install folder is a commented copy to start from.
 
-`labels.txt` (Vocabulary tab) is the list of labels a reading is corrected
-to. It is aircraft and G1000 version dependent -- add anything your setup
-shows that is missing; your additions survive updates.
+`labels.txt` is the list of labels a reading is corrected to, one to a line.
+Labels in the softkey pages you save are added for you, to a copy of your own
+beside `config.toml` that updates keep. To add one by hand, edit that copy. If
+there is none yet, copy `glasslinkxp\labels.txt` there and put
+`labels_file = "labels.txt"` under `[ocr]` in `config.toml`.
 
 ### A profile for your aircraft
 
@@ -205,37 +219,43 @@ GlassLinkXP fills in a softkey it could not read from the *page* the other
 keys identify -- but pages differ between aircraft. The SR22's MFD has ENGINE
 on softkey 1 where the Phenom 300's has SYSTEM, so a page written for one
 "corrects" the other. An aircraft **profile** holds the pages for one
-aircraft, and while X-Plane runs GlassLinkXP reads which aircraft is loaded
-and uses its profile; with no profile matching, the default pages apply as
-before.
+aircraft. While X-Plane runs GlassLinkXP reads which aircraft is loaded and
+looks for a page in two places, in order:
 
-On the **Aircraft** tab, with the aircraft loaded in X-Plane:
+1. that aircraft's profile;
+2. if no page there matches, `profiles\default.toml`, the pages that are the
+   same in every aircraft: the PFD's top level and the transponder's two.
 
-1. **Ask X-Plane** fills in its ICAO code and `.acf` file name (or type them),
-   and **Create** makes a profile for it in the `profiles` folder.
-2. Put each softkey page this aircraft shows on screen, name it, and press
-   **Read it in**: the page is added to the profile in the editor. Check its
-   labels -- it is what a shaky key will be corrected to -- then **Save**.
-   Its `match` line is the two or three keys that identify the page, picked
-   from the ones that read most confidently; swap one out if it changes while
-   the page is up (a mode key, a declutter level). Keep it short: every
-   `match` key must read confidently on the same frame for the page to be
-   found at all.
-   **Validate** checks the file exactly as GlassLinkXP will read it.
-3. While monitoring, a saved profile is picked up within a few seconds -- no
-   need to reload the aircraft or restart. *In use now* at the top of the tab,
-   and the Monitor page, then say `E55P (Phenom300.acf): profile 'phenom300'`.
+So a profile needs only the pages that are different in your aircraft, which
+is usually the MFD's, and an aircraft with no profile still gets the default
+ones. Because the default pages apply to every aircraft, add one there only if
+it reads the same in all of them.
 
-**Draw its NAV/COM boxes** opens the NAV/COM boxes tab saving into that profile.
+On the **Aircraft** page, with the aircraft loaded in X-Plane:
+
+1. If it has no profile the page says so, and **Add** makes one. (For an
+   aircraft that is not loaded, use *+ Add aircraft* in the list.)
+2. Put a softkey page on the display, press **Add page**, and name it. Its keys
+   are read in for you. Check them: they are what a key it is unsure of will be
+   corrected to. An amber key was hard to read.
+3. Check which keys are marked ◉. Those 2 or 3 identify the page, so they have
+   to read clearly every time, never change while the page is up (not a
+   transponder mode, not DCLTR), and not be on another page in the same place:
+   BACK alone says nothing. Click a mark to change it, then **Save**.
+
+Repeat for each page. A saved page is in use within a few seconds, with no
+need to reload the aircraft or restart, and Monitor shows the aircraft by its
+profile's name.
 
 A profile for the **TorqueSim Cirrus SR22** ships ready-made
-(`profiles\sr22.toml`): its PFD, transponder, transponder-keypad, MFD and
-MFD engine pages, recorded on a live display, and its NAV/COM boxes, measured at
-the default pop-out size. If you size your pop-outs differently, redraw the
-boxes into it. An update keeps your own copy of it if you have edited it.
+(`profiles\sr22.toml`): its MFD and MFD engine pages, recorded on a live
+display, and its NAV/COM boxes, measured at the default pop-out size. If you
+size your pop-outs differently, redraw the boxes. An update keeps your boxes
+and any page you have edited.
 
 By hand instead: copy `profiles\example.toml` and follow its comments;
-`.\glasslinkxp.cmd profiles --live` prints what X-Plane calls the aircraft.
+`.\glasslinkxp.cmd profiles --live` prints what X-Plane calls the aircraft and
+which pages it is read with.
 
 Matching on the `.acf` name needs the X-Plane plugin from this version; with
 an older one, profiles match on the ICAO code only and the log says so --
@@ -246,27 +266,28 @@ re-run `scripts\install-xplane-plugin.ps1` to update it.
 | Symptom | Likely cause |
 | --- | --- |
 | `waiting for X-Plane` | Normal when GlassLinkXP is started first. It carries on by itself once X-Plane is up -- no need to restart it, and the same when X-Plane is quit and started again. |
-| `pfd window not found, waiting` | X-Plane is up but that pop-out is not. With window management on it is popped out once an aircraft with a G1000 is loaded; otherwise pop it out yourself, or check the title under Setup › Windows. |
-| `no visible window title contains ...` | A one-off command (Strip position, Cells, `run --once`) found no pop-out: it is not popped out, or the title differs. Use Setup › Windows. |
-| Setup › Windows lists nothing | Only X-Plane's own windows are listed by default. Tick *Show every window*. |
+| `pfd window not found, waiting` | X-Plane is up but that pop-out is not. With window management on it is popped out once an aircraft with a G1000 is loaded; otherwise pop it out yourself, or choose it under Settings › Pop-out windows. |
+| `no visible window title contains ...` | A command that needs the pop-outs now (`run --once`, `dump-cells`) did not find one: it is not popped out, or the title differs. Choose it under Settings › Pop-out windows. |
+| Settings lists no window to choose | Only X-Plane's own windows are listed, and only while they are open. `.\glasslinkxp.cmd list-windows --all` shows every window there is; a title can also be typed. |
 | A pop-out ends up smaller than expected | X-Plane enforces a minimum size; the log says what it settled at. The built-in strip position is for 1280×960: adjust it under Strip position for any other size. |
 | Labels froze and stopped following the sim | The pop-out was closed. It is reopened automatically within about a second unless window management is off. |
-| `could not initialise Tesseract` | The OCR language data was not found. Re-run `install.cmd`, or point `ocr.tessdata_path` at the folder holding `eng.traineddata`. |
+| `could not initialise Tesseract` | The OCR language data was not found. Re-run `install.cmd`, or point `ocr.tessdata_path` in `config.toml` at the folder holding `eng.traineddata`. |
 | `X-Plane Web API unreachable` | X-Plane is not running, is older than 12.1.1, or its web server is off (Settings -> Network). |
 | `N of M datarefs are not registered in X-Plane` | The X-Plane plugin is not installed, failed to load, or is from an older GlassLinkXP than the app (it then lacks the newer datarefs, such as the radio rows). Re-run `scripts\install-xplane-plugin.ps1` from your install folder, then restart X-Plane; if that does not clear it, check `Log.txt` and `XPPython3.log` in the X-Plane folder. |
 | `<display> window cannot be captured, waiting: ...` | A window matching the title is there, but capturing it failed for the reason given. It keeps trying; restarting X-Plane or GlassLinkXP usually clears it. |
 | `a cycle failed and was skipped` | Something unexpected went wrong reading or publishing one frame. GlassLinkXP carries on, and repeats are only counted (one line every 5 minutes). Please report it with the log. |
 | The installer says GlassLinkXP is running | It is, from the installed copy, and Windows will not replace files in use. Quit it from the icon by the clock and press Enter, or type S to let the installer stop it. |
-| Labels are garbage or empty | Almost always geometry. Setup says so under *Softkey strip*; open Strip position and check the boxes, or Diagnostics › Cells to see exactly what is being read. |
+| Labels are garbage or empty | Almost always the strip position. Monitor says so; open Strip position and check that each green box holds one softkey. `.\glasslinkxp.cmd dump-cells` saves a picture of each key as it is read. |
 | One cell is always wrong | A missing entry in `labels.txt`, or a label the sim draws on two lines (not supported -- see known limitations). |
-| A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. The Aircraft tab (or `profiles --live`) says which profile, if any, is in use. |
-| `glasslinkxp/radio/com` (or `/nav`) stays `0` | No box drawn for it, or it is on the wrong pixels: **Check** it on the NAV/COM boxes tab (or run `dump-radios` and look at the overlay PNG). `radio boxes from ...: none configured` in the log means none applies to this aircraft. |
-| `profiles ... match equally well, using the default pages` | Two profiles name the same aircraft at the same strength. Make one more specific (an `acf` match beats an `icao` one) or disable one. |
+| A softkey is "corrected" to a label from another aircraft | That aircraft needs a profile -- see *A profile for your aircraft*. The Aircraft page marks the profile in use *Loaded now* (or run `profiles --live`); `run -v` says which file the page came from. If it is the default one, give the aircraft's profile a page of its own for that screen. |
+| `glasslinkxp/radio/com` (or `/nav`) stays `0` | No box drawn for it, or it is on the wrong pixels: open it on the Aircraft page (NAV/COM boxes, **Change**), or run `dump-radios` and look at the overlay PNG. `radio boxes from ...: none configured` in the log means none applies to this aircraft. |
+| `profiles ... match equally well, using the default pages` | Two profiles name the same aircraft at the same strength. Make one more specific (an `acf` match beats an `icao` one), or turn off **Use this profile** on one. |
 | The window says "this Python has no Tk support" | Re-run the installer; the command line still works without it. |
 | Opening GlassLinkXP does nothing, or says it is already running | It is already open, probably as an icon by the clock (check the `^` overflow). Only one copy runs at a time. |
 
-Run any command with `-v` for debug logging (per-cell raw OCR strings,
-confidences and match scores).
+To see what it is doing, tick **Follow output** on Monitor; **Copy** takes all of
+it. For the raw reading of every key, turn on **Detailed output** under
+Settings › Advanced, or run any command with `-v`.
 
 ## Asking a question
 
@@ -291,7 +312,7 @@ because they are what actually settles a wrong label:
 Every log starts with the version it came from
 (`GlassLinkXP 1.2.3: run`), so pasting the log answers that question too.
 
-Attach the `dump-cells` images and debug logs (`-v`/`Debug Output` enabled). Every 
+Attach the `dump-cells` images and the log (with `-v`, or *Detailed output* on). Every
 hard reading bug in this project so far has been diagnosed from a picture of the preprocessed 
 cell and none from a description of one -- the screen is the only source of truth 
 here, and it is a small, anti-aliased picture.

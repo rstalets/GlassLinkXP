@@ -1,8 +1,7 @@
-"""The Setup page's checks: X-Plane, the pop-outs, the strip, the Stream Deck.
+"""What the Monitor page says is wrong, and which page puts it right.
 
 No Tk here: the point of keeping the rules out of the widget is that all of
-this is decidable without a display. The page that draws them is covered in
-tests/test_gui_app.py.
+this is decidable without a display.
 """
 
 from glasslinkxp.gui import logparse, wizard
@@ -26,19 +25,21 @@ def _capturing(**extra):
         windows={"pfd": logparse.CAPTURING, "mfd": logparse.CAPTURING}, **extra)
 
 
-def test_every_fix_points_at_a_tab_that_exists():
-    """A check names the page that fixes it by class name, so a renamed tab
-    fails here rather than sending somebody to the wrong page."""
+def test_every_fix_points_at_a_page_that_exists():
     from glasslinkxp.gui import tabs
 
-    for key, name in wizard.FIX_TAB.items():
-        assert 0 <= tabs.tab_index(name) < len(tabs.TAB_CLASSES), key
+    assert {page for page, _words in wizard.FIX.values()} <= {page.key for page in tabs.PAGES}
 
 
-def test_the_checks_come_in_order_and_each_has_a_title():
-    keys = [check.key for check in wizard.checks(wizard.Facts())]
-    assert keys == [wizard.XPLANE, wizard.WINDOWS, wizard.STRIP, wizard.STREAM_DECK]
-    assert all(check.title for check in wizard.checks(wizard.Facts()))
+def test_whatever_can_be_a_problem_has_a_fix():
+    missing = wizard.Facts(running=True, xplane=logparse.XPLANE_FOUND, titles=TITLES,
+                           windows={"pfd": logparse.WINDOW_LOST, "mfd": logparse.WINDOW_MISSING},
+                           rows={"pfd": ("",) * 12})
+    found = {check.key for check in wizard.checks(missing) if check.state == wizard.PROBLEM}
+    assert found == set(wizard.FIX)
+    assert wizard.problem(missing).key == wizard.WINDOWS, "which is why nothing was read"
+    assert wizard.problem(_capturing(rows={"pfd": ("INSET",)}, vocabulary=VOCABULARY)) is None
+    assert wizard.problem(wizard.Facts()) is None
 
 
 def test_nothing_is_judged_while_the_daemon_is_not_running():
@@ -86,15 +87,18 @@ def test_a_strip_that_reads_nothing_is_a_problem():
     """The bezel has no glyphs: a misplaced strip reads every cell blank."""
     facts = _capturing(rows={"pfd": ("",) * 12, "mfd": ("",) * 12}, vocabulary=VOCABULARY)
     assert _states(facts)[wizard.STRIP] == wizard.PROBLEM
-    assert "24 cells" in _detail(facts, wizard.STRIP)
 
 
-def test_labels_the_vocabulary_does_not_know_are_a_problem_and_are_named():
+def test_mostly_unknown_labels_are_a_problem_and_are_named():
     facts = _capturing(rows={"pfd": ("INSET", "lN5ET", "0B5")}, vocabulary=VOCABULARY)
     assert _states(facts)[wizard.STRIP] == wizard.PROBLEM
-    detail = _detail(facts, wizard.STRIP)
-    assert detail.startswith("2 of 3")
-    assert "lN5ET" in detail and "0B5" in detail
+    assert "lN5ET" in _detail(facts, wizard.STRIP) and "0B5" in _detail(facts, wizard.STRIP)
+
+
+def test_a_key_the_vocabulary_lacks_does_not_blame_the_strip():
+    """An aircraft's own label, read correctly, among known ones."""
+    facts = _capturing(rows={"pfd": ("INSET", "PFD", "DEICE")}, vocabulary=VOCABULARY)
+    assert _states(facts)[wizard.STRIP] == wizard.DONE
 
 
 def test_the_vocabulary_is_matched_without_regard_to_case():
@@ -102,7 +106,6 @@ def test_the_vocabulary_is_matched_without_regard_to_case():
 
 
 def test_an_unreadable_vocabulary_does_not_turn_the_strip_red():
-    """labels.txt failing to load is reported where it is edited."""
     facts = _capturing(rows={"pfd": ("ANYTHING",)}, vocabulary=frozenset())
     assert _states(facts)[wizard.STRIP] == wizard.DONE
 
@@ -114,8 +117,3 @@ def test_saved_frames_need_no_x_plane_and_no_windows():
     assert states[wizard.XPLANE] == wizard.DONE
     assert states[wizard.WINDOWS] == wizard.DONE
     assert states[wizard.STRIP] == wizard.DONE
-
-
-def test_the_stream_deck_is_ready_once_labels_are_being_read():
-    assert _states(_capturing())[wizard.STREAM_DECK] == wizard.IDLE
-    assert _states(_capturing(rows={"pfd": ("INSET",)}))[wizard.STREAM_DECK] == wizard.DONE
