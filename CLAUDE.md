@@ -21,7 +21,7 @@ truth, and it is a low-resolution, anti-aliased, GPU-composited image.**
 | `docs/GUI.md` | How the window is put together, why it spawns the CLI rather than calling it, and the couplings that let it -- each pinned by a test. |
 | `docs/CONFIGURATION.md` | Every setting, generated from `gui/schema.py`, with the page of the window that shows it, if one does. |
 | `docs/DEVELOPER.md` | Layout, offline dev workflow, latency numbers, known limitations, and -- importantly -- *Verified offline* and *Not verified here*. |
-| `README.md` | The end-user install/use/troubleshoot doc, and the repository's front page -- users land here and download the zip from Releases. Keep it short; deeper material belongs in `docs/DEVELOPER.md`. `src/README.md` is a different thing: a few lines inside the zip pointing back here, deliberately with no content to drift. |
+| `README.md` | The end-user doc, and the repository's front page -- users land here and download the zip from Releases. It is one path from the download to labels on a deck, for a pilot: keep it short and plain, and put detail in `docs/AIRCRAFT.md` (profiles, softkey pages, NAV/COM boxes, `labels.txt`), `docs/TROUBLESHOOTING.md` (every message, what an update changes, reporting a wrong label) or `docs/DEVELOPER.md`. Its pictures are in `docs/images/`, taken on a live C172. `src/README.md` is a different thing: a few lines inside the zip pointing back here, deliberately with no content to drift. |
 | `PLAN.md` | The original design rationale, including approaches that were considered and rejected. |
 | `src/config.example.toml` | A starting point to copy, commented because people read it. The generated reference above is the authority. |
 
@@ -60,8 +60,8 @@ is closing a pipe* below.
 ```
 src/            <- the zip: install.cmd, install.ps1, pyproject.toml, uv.lock,
                    .python-version, README.md, LICENSE, config.example.toml,
-                   profiles/default.toml, profiles/example.toml and
-                   profiles/sr22.toml (the only profiles that ship)
+                   profiles/default.toml, example.toml, c172.toml and
+                   sr22.toml (the only profiles that ship)
 src/glasslinkxp/
   main.py       CLI: run [--stop-on-eof], gui [--tray], list-windows,
                      manage-windows, calibrate, dump-cells, dump-colors,
@@ -325,12 +325,13 @@ stray rectangle, an aircraft that draws the box differently -- publishes 0,
 never the wrong row. Do not "fix" a report of 0 by lowering
 `radio_min_fraction` or `radio_ratio` toward 1: ask for `dump-radios` output
 first, which prints both halves' fractions and the median hue of the text.
-The thresholds came from one JPEG (one live SR22 reading has since landed
-well inside them), and config.toml ships no `[radios]` rectangle because any
-would be a guess about every aircraft's pop-out. The SR22 profile carries
-boxes because they were drawn on a live capture at the default 1280x960 size
-window management sets; a profile for another aircraft gets boxes on the same
-terms or none. Like colour, the boxes are measured outside the change gate.
+The thresholds came from one JPEG (live readings in five aircraft have since
+landed well inside them), and config.toml ships no `[radios]` rectangle because
+any would be a guess about every aircraft's pop-out. The SR22 and C172 profiles
+carry boxes because they were measured on live captures at the default 1280x960
+size window management sets; a profile for another aircraft gets boxes on the
+same terms or none. The C172 frames the selected frequency in cyan rather than
+colouring its digits, so a rectangle there must hold the whole frame. Like colour, the boxes are measured outside the change gate.
 
 **The built-in strip position and window titles are measurements, at one
 size.** `StripGeometry`'s defaults and `default_displays()`' titles
@@ -488,7 +489,7 @@ None of these couplings is visible to the type checker:
 | `profiles.parse_profile` / `parse_default` / `load_profiles`, or the profile format | `test_gui_profileio.py` -- what the window writes (a new profile, one switched on, pages and `[radios]` added, changed or removed) is read back with the daemon's own parser, and the shipped files must survive an edit byte for byte outside the part changed |
 | the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
 | the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a change to another setting, and one the window writes is read back with it; `test_config_migrate.py` -- an update keeps it as written |
-| which files in `src/profiles/` ship | `test_release.py` -- only `SHIPPED_PROFILES` in `tools/make_zip.py` (`default.toml`, `example.toml`, and `sr22.toml`, recorded on a live display); a developer's own aircraft profiles must not reach the zip, and `.gitignore` must un-ignore each shipped one. `test_packaging.py` checks a shipped aircraft profile loads, selects its aircraft, repeats none of the default pages, and that `sr22.toml`'s `[radios]` are the boxes measured live at the default window size |
+| which files in `src/profiles/` ship | `test_release.py` -- only `SHIPPED_PROFILES` in `tools/make_zip.py` (`default.toml`, `example.toml`, and `c172.toml` and `sr22.toml`, recorded on live displays); a developer's own aircraft profiles must not reach the zip, and `.gitignore` must un-ignore each shipped one. `test_packaging.py` checks each aircraft they were recorded on gets its own profile with no tie, and that their `[radios]` are the boxes measured live at the default window size |
 | the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
 | `--stop-on-eof`, or which runner holds its child's stdin | `test_gui_app.py` -- the argv `start_daemon` builds carries the flag *and* the daemon's runner holds a pipe; `test_gui_runner.py` stops a real `run --stop-on-eof` that way, and kills its parent to show it is not orphaned |
 | a switch `install.ps1` passes to `scripts/install-xplane-plugin.ps1` | `test_packaging.py` -- they are separate processes, so a switch the other does not declare fails only at the end of a real install |
@@ -542,18 +543,19 @@ commit, not afterwards.
 | how the pop-out windows are opened, sized or placed | the *Managing the pop-out windows* flowchart and rationale in `docs/PIPELINE.md`, and the `[window_management]` block in `src/config.example.toml` |
 | anything printed by `-v` | the "Reading the debug output" table in `docs/PIPELINE.md` |
 | a config setting, or its default | `gui/schema.py` (the help text is the documentation), then regenerate `docs/CONFIGURATION.md` -- a test fails until you do -- and `src/config.example.toml` |
-| a CLI subcommand or flag | the command list in `CLAUDE.md` and the relevant `README.md` section, and `gui/commands.py` -- `test_gui_commands.py` fails until it is one the window runs or is in `NOT_OFFERED` |
-| a page of the window, or how it runs a command | `docs/GUI.md`, including its flowchart and the page table, and the places `README.md` names what is on the page |
-| what Monitor says is wrong (`wizard.py`), or when the daemon starts or restarts | the *Monitor* and *The daemon runs whenever the window does* sections of `docs/GUI.md`, and *First run* and *Troubleshooting* in `README.md` |
+| a CLI subcommand or flag | the command list in `CLAUDE.md`, `docs/TROUBLESHOOTING.md` and `docs/AIRCRAFT.md` where they name it, and `gui/commands.py` -- `test_gui_commands.py` fails until it is one the window runs or is in `NOT_OFFERED` |
+| a page of the window, or how it runs a command | `docs/GUI.md`, including its flowchart and the page table, the places `README.md`, `docs/AIRCRAFT.md` and `docs/TROUBLESHOOTING.md` name what is on the page, and its picture in `docs/images/` |
+| what Monitor says is wrong (`wizard.py`), or when the daemon starts or restarts | the *Monitor* and *The daemon runs whenever the window does* sections of `docs/GUI.md`, *If something looks wrong* in `README.md`, and `docs/TROUBLESHOOTING.md` |
 | anything a CLI subcommand prints that the GUI reads | `gui/logparse.py` -- and its format-then-parse test; see *Things that will catch you out* |
 | a config dataclass field | `gui/schema.py` -- see *Things that will catch you out* |
-| dataref names, types or field width | `README.md` PilotsDeck wiring, the plugin docstring, `src/config.example.toml` |
+| dataref names, types or field width | *Make your own buttons* in `README.md`, the Stream Deck profile in `docs/PilotsDeck-profile/`, the plugin docstring, `src/config.example.toml` |
 | what has been tested on real hardware | the *Verified offline* / *Not verified here* sections of `docs/DEVELOPER.md` |
-| how a release is built, versioned or published | the *Releasing* section of `docs/DEVELOPER.md`, and the short version in `README.md` |
+| how a release is built, versioned or published | the *Releasing* section of `docs/DEVELOPER.md` |
 | what every command prints before it starts | the *Reading the debug output* section of `docs/PIPELINE.md` |
-| the aircraft profile format or its matching rules | the `profiles.py` docstring, `src/profiles/example.toml` (users copy it) and `default.toml`, the *Per-aircraft profiles* section of `docs/PIPELINE.md`, and `README.md`'s *A profile for your aircraft* |
-| the radio box detector, `[radios]`, or its datarefs | the *NAV/COM tuning box* section of `docs/PIPELINE.md` (and its debug-output table), `README.md`'s *Which COM and NAV row the knobs tune*, the `[radios]` block in `src/config.example.toml` and `src/profiles/example.toml`, the plugin docstring |
-| what either installer asks the user, or installs for them | `README.md`'s install steps, and the script's own comment-based help (`.DESCRIPTION`) |
+| the aircraft profile format or its matching rules | the `profiles.py` docstring, `src/profiles/example.toml` (users copy it) and `default.toml`, the *Per-aircraft profiles* section of `docs/PIPELINE.md`, *Set up your aircraft* in `README.md`, and `docs/AIRCRAFT.md` |
+| which aircraft profiles ship, or the aircraft they cover | the feature list and *Set up your aircraft* in `README.md`, and *What's included* in `docs/AIRCRAFT.md` |
+| the radio box detector, `[radios]`, or its datarefs | the *NAV/COM tuning box* section of `docs/PIPELINE.md` (and its debug-output table), *Show which radio is selected* in `README.md`, *NAV/COM boxes* in `docs/AIRCRAFT.md`, the `[radios]` block in `src/config.example.toml` and `src/profiles/example.toml`, the plugin docstring |
+| what either installer asks the user, or installs for them | *Install* in `README.md`, *What an update changes* in `docs/TROUBLESHOOTING.md`, and the script's own comment-based help (`.DESCRIPTION`) |
 
 **The Mermaid diagrams in `docs/` must be re-rendered to confirm they still
 parse.**
