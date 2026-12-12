@@ -36,11 +36,15 @@ Cheap enough to run on every frame, outside the change gate, like the softkey
 background colour: one small crop, one ``cvtColor``, one ``inRange`` per
 configured box, and nothing at all for a box nobody configured.
 
-**Not verified.** The colour window and both thresholds come from one JPEG
-screenshot (docs/images/pfd-mfd.jpg), not from a capture: JPEG smears colour
-and a capture does not, so the real cyan may be tighter and brighter. Nothing
-here has seen a live frame. ``dump-radios`` prints exactly the numbers these
-settings should be checked against.
+**What the cyan is differs.** The SR22 draws the selected standby digits in
+cyan; the built-in C172 draws a cyan frame round white ones. Both are cyan in
+one half and not in the other, which is all this asks, but a rectangle for the
+second kind has to hold the whole frame.
+
+The colour window and both thresholds were first set from one JPEG screenshot
+(docs/images/pfd-mfd.jpg). Live captures of five aircraft have since landed
+well inside them: 0.165 to 0.242 cyan on the selected row, 0.000 on the other,
+at hue 90. ``dump-radios`` prints the numbers to check them against.
 
 The log lines are the format constants below. They are a contract:
 ``gui/logparse.parse_radio_line`` reads the first two back, and
@@ -304,8 +308,9 @@ def combine(readings: Iterable[RadioReading]) -> dict[str, RadioState]:
     PFD and the MFD -- and then the first display with an answer gives it, so
     a box hidden on one display (a reversionary page, an inset over it) is
     still read from the other. Two displays that both answer and disagree are
-    logged at DEBUG: on a real G1000 they show the same radios, so that means
-    one of the rectangles is on the wrong pixels.
+    logged at DEBUG: each display has a tuning box of its own, moved by its own
+    knobs (measured on the built-in C172), so that is either the pilot using
+    both sets of knobs or a rectangle on the wrong pixels.
     """
     found: dict[str, RadioReading] = {}
     for reading in readings:

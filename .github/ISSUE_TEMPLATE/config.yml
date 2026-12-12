@@ -13,7 +13,7 @@ contact_links:
     about: Someone may have hit the same thing. Answered questions live here rather than in closed issues.
   - name: Installing, wiring a PilotsDeck button, or a label that will not read
     url: https://github.com/rstalets/GlassLinkXP#readme
-    about: The README covers install, first run, wiring, and the common failures in a troubleshooting table. Worth a look before filing.
+    about: The README covers install, first run, the Stream Deck profile and setting up your aircraft, and links to a full troubleshooting guide. Worth a look before filing.
   - name: How it works, and what has actually been tested
     url: https://github.com/rstalets/GlassLinkXP/blob/main/docs/DEVELOPER.md
     about: Layout, offline development, latency numbers, and an explicit list of what is verified and what is not.

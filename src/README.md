@@ -18,7 +18,7 @@ Everything else -- what to wire a Stream Deck button to, troubleshooting, the
 settings reference, and what has and has not been tested against real
 hardware -- is on the project page:
 
-**https://github.com/rstalets/g1000-softkey**
+**https://github.com/rstalets/GlassLinkXP**
 
 (Kept short on purpose: this copy ships inside the zip, and documentation that
 is maintained in two places is documentation that disagrees with itself. The

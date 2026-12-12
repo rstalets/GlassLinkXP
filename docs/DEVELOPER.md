@@ -4,8 +4,9 @@ This is the material a contributor needs that a user installing GlassLinkXP
 does not: how the repository is laid out, how to work on it without Windows
 or X-Plane, what has actually been run and what has not, and where the
 performance numbers came from. The root `README.md` is the user-facing doc --
-install, first run, wiring a button, troubleshooting -- and it is what a
-visitor to the repository reads; `CLAUDE.md` has the fuller set of conventions
+install, first run, the Stream Deck profile, setting up an aircraft -- and it
+is what a visitor to the repository reads, with `AIRCRAFT.md` and
+`TROUBLESHOOTING.md` beside this file for the detail; `CLAUDE.md` has the fuller set of conventions
 this codebase follows.
 
 ## Layout
@@ -67,9 +68,11 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                                 plus read-only glasslinkxp/aircraft/acf
   profiles/default.toml   the pages every aircraft falls back to
   profiles/example.toml   a commented, disabled aircraft profile to copy
-  profiles/sr22.toml      the TorqueSim SR22's MFD pages and NAV/COM boxes,
-                recorded on a live display. These three are the only files in
-                profiles/ that ship (SHIPPED_PROFILES in tools/make_zip.py)
+  profiles/c172.toml      X-Plane's own Cessna 172 G1000: MFD page, NAV/COM boxes
+  profiles/sr22.toml      the Cirrus SR22, X-Plane's own and the TorqueSim's:
+                MFD pages, NAV/COM boxes. Both recorded on live displays. These
+                four are the only files in profiles/ that ship
+                (SHIPPED_PROFILES in tools/make_zip.py)
   scripts/install-xplane-plugin.ps1   installs XPPython3 + the dataref plugin
   glasslinkxp.cmd, glasslinkxp-gui.cmd   run any command / open the window
                                           without activating a venv
@@ -365,13 +368,20 @@ than there really are.
   threshold handles it); it is not published as a separate dataref.
 * One `tesserocr` API instance is shared by both displays and used serially.
   That is fine at typical loop rates; it is not thread safe.
-* `default.toml` has no MFD page. A default page applies to every aircraft,
-  and the stock X-Plane G1000's MFD keys have not been read off a live
-  display, so an aircraft without a profile gets no page lookup there. Its
-  PFD pages were read off the stock Cessna 172 and the TorqueSim SR22 (see
-  *Verified on Windows*), and off no other aircraft.
-* An update refreshes the pages it shipped in `default.toml` and `sr22.toml`
-  and nothing else in `profiles`: a kept `example.toml` stays the old one.
+* `default.toml` has no MFD page, so an aircraft without a profile gets no page
+  lookup there. A default page applies to every aircraft, and the MFD's differ
+  (see *Verified on Windows*). Its PFD pages were read off X-Plane's own Cessna
+  172 and SR22 and the TorqueSim SR22s, and off no other aircraft.
+* **X-Plane's own C172 draws WARNING in dark letters on red, and it reads as a
+  blank key.** The text is at 34 and the red at 76 in grey, so almost no pixel
+  of it clears `blank_contrast` (40) and the cell never reaches OCR; `/bg` is
+  still 3. The TorqueSim SR22 draws the same key light on red, which reads at
+  96%, so a fix has to handle both.
+* A confident reading is still snapped to a label it merely resembles: at 96%
+  FULL was published as FUEL, AUTO as CAUTION, ENTER as METERS and DONE as ON,
+  until each was added to `labels.txt`. Any label the list lacks can do it.
+* An update refreshes the pages it shipped in the profiles and nothing else in
+  that folder: a kept `example.toml` stays the old one.
 * Profiles are not watched: a saved profile is noticed on the next identity
   read, about every five seconds, and only while X-Plane is up. A file
   caught half written loads as broken for one read (a warning), and the next
@@ -769,6 +779,19 @@ redesign):
   answered row 1, which was right; *Follow output* and a resize by the corner
   behaved. On the SR22 a run-down battery put the PFD in reversionary mode,
   which adds ENGINE in cell 1, and `pfd-main` still matched.
+* **Four aircraft's softkey pages** (live, 2026-12-12, X-Plane 12.4.4,
+  1280x960): X-Plane's own Cessna 172 G1000 and Cirrus SR22, and the TorqueSim
+  SR22 and SR22TN. Every page that could be reached was captured and read, and
+  compared with the picture by eye. `sr22.toml`'s boxes were right on all three
+  SR22s; its ENGINE page was not X-Plane's own, whose keys are DEC FUEL,
+  INC FUEL and RST FUEL, all three published as FUEL. Seven labels in all were
+  read right and published wrong for not being in `labels.txt`. BRG1 reads as
+  BRGL at 78% in every one of them and was published as BRG2; `pfd-options`
+  fixes it. The shipped profiles were then run by the window's own daemon in
+  each aircraft: the right profile was chosen, every key on the pages tried was
+  right, and in X-Plane's own two `radio/com` and `/nav` followed both knobs to
+  row 2 (on the SR22TN that was checked with `dump-radios`). On the C172 the knobs of one display
+  leave the other display's tuning box alone.
 * **Sharpening matters less than the pages.** On the same frames with lookup
   off, the shipped `upscale` 4.0 and ladder got 8 cells wrong, and 3.0 with
   `[[0, 0], [1.6, 1.0]]` got 4. With the shipped pages both got the same 2.
@@ -833,7 +856,9 @@ X-Plane. The following code paths are written from the documented APIs but
 had **never been executed** when written; see *Verified on Windows against a
 live X-Plane* above for the ones since run:
 
-* **The NAV/COM tuning box against anything X-Plane drew.** The cyan
+* **The NAV/COM tuning box on aircraft other than the five captured** (see the
+  *NAV/COM* and *Four aircraft* entries above; what follows was written before
+  any of them). The cyan
   window (`radio_hue_*`, `radio_saturation_min`, `radio_value_min`) and the
   decision thresholds (`radio_min_fraction`, `radio_ratio`) come from one
   JPEG screenshot; JPEG smears colour and a capture does not. Unverified:

@@ -30,7 +30,8 @@ MUST_SHIP = (
     "config.example.toml",                # what a new config is seeded from
     "profiles/default.toml",              # the pages every aircraft falls back to
     "profiles/example.toml",              # the aircraft profile to copy
-    "profiles/sr22.toml",                 # the SR22's recorded pages
+    "profiles/c172.toml",                 # the built-in C172's recorded page and boxes
+    "profiles/sr22.toml",                 # the SR22s' recorded pages and boxes
     "xppython3/PI_GlassLinkXP.py",        # the X-Plane side
     "scripts/install-xplane-plugin.ps1",
     "README.md",
@@ -232,18 +233,55 @@ def test_the_shipped_sr22_profile_loads_applies_and_carries_its_measured_boxes()
     # The pixel rectangles they were measured as, at 1280x960.
     assert (round(com.x * 1280), round(com.y * 960)) == (998, 75)
     assert (round(nav.x * 1280), round(nav.y * 960)) == (217, 83)
-    assert {screen.name for screen in sr22.screens} == {"mfd-main", "mfd-engine"}
+    assert {screen.name for screen in sr22.screens} == {
+        "mfd-main", "mfd-engine", "mfd-engine-builtin"}
     default = load_default(SHIPPED / "profiles")
-    assert {"pfd-main", "xpdr", "xpdr-code"} <= {screen.name for screen in default.screens}
-    chosen = select([sr22], AircraftIdentity(icao="SR22", acf="SR22.acf")).profile
-    assert chosen is sr22
-    assert select([sr22], AircraftIdentity(icao="E55P", acf="phenom300.acf")).profile is None
+    assert {"pfd-main", "pfd-options", "xpdr", "xpdr-code"} <= {
+        screen.name for screen in default.screens}
 
 
-def test_the_default_profile_ships_no_mfd_page_yet():
+def test_the_shipped_c172_profile_carries_its_measured_boxes():
+    """As above: measured on live 1280x960 pop-outs. This aircraft frames the
+    selected frequency in cyan where the SR22 colours its digits, so each
+    rectangle holds the whole frame of both rows, and the midline falls
+    between them."""
+    from glasslinkxp.profiles import load_profile
+
+    c172 = load_profile(SHIPPED / "profiles" / "c172.toml")
+    assert c172.enabled
+    boxes = {(r.display, r.box): r for r in c172.radios or ()}
+    assert set(boxes) == {("pfd", "com"), ("pfd", "nav")}
+    com, nav = boxes["pfd", "com"], boxes["pfd", "nav"]
+    assert (round(com.x * 1280), round(com.y * 960)) == (978, 84)
+    assert (round(nav.x * 1280), round(nav.y * 960)) == (210, 84)
+    assert {screen.name for screen in c172.screens} == {"mfd-engine"}
+
+
+@pytest.mark.parametrize("icao, acf, key", [
+    # (type code, file name) as X-Plane reported them, live.
+    ("SR22", "SR22.acf", "sr22"),                    # TorqueSim
+    ("S22T", "SR22TN.acf", "sr22"),                  # TorqueSim
+    ("SR22", "Cirrus SR22.acf", "sr22"),             # comes with X-Plane
+    ("C172", "Cessna_172SP_G1000.acf", "c172"),      # comes with X-Plane
+    ("C172", "Cessna_172SP.acf", None),              # round dials
+    ("E55P", "phenom300.acf", None),
+])
+def test_each_aircraft_gets_the_shipped_profile_recorded_on_it(icao, acf, key):
+    """Over all the shipped profiles at once: two that claim one aircraft tie,
+    and then neither is used."""
+    from glasslinkxp.profiles import AircraftIdentity, load_profiles, select
+
+    shipped = [p for p in load_profiles(SHIPPED / "profiles").profiles
+               if f"profiles/{p.path.name}" in MUST_SHIP]
+    chosen = select(shipped, AircraftIdentity(icao=icao, acf=acf))
+    assert not chosen.tied
+    assert (chosen.profile.key if chosen.profile else None) == key
+
+
+def test_the_default_profile_ships_no_mfd_page():
     """A default page applies to every aircraft, and the MFD's keys differ:
-    ENGINE in the SR22 is SYSTEM in the Phenom 300. One goes in once it has
-    been read off the stock G1000 -- and this test with it."""
+    ENGINE in the SR22 is SYSTEM in the Phenom 300, and the ENGINE page is
+    different in each of X-Plane's own C172 and SR22 and the TorqueSim's."""
     from glasslinkxp.profiles import load_default
 
     assert {s.display for s in load_default(SHIPPED / "profiles").screens} == {"pfd"}

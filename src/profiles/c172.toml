@@ -1,0 +1,50 @@
+# Aircraft profile for the Cessna 172 SP G1000 that comes with X-Plane 12,
+# shipped with GlassLinkXP. The page and both boxes below were read off a live
+# display of that aircraft in X-Plane 12.4 and checked against the picture.
+#
+# A running daemon re-reads this folder within a few seconds of a file in it
+# changing, and reads it whenever it starts: saving is all it takes. An update
+# changes or removes only the pages it wrote itself: one you have edited or
+# added, and everything else in this file, stays as you left it.
+
+[aircraft]
+name = "Cessna 172 SP G1000"
+# Part of the .acf file name, ignoring case. There is no type code here on
+# purpose: every C172 reports C172, including the two with round dials and
+# other makers' G1000 versions, whose boxes have not been measured.
+acf = ["Cessna_172SP_G1000.acf"]
+
+# The NAV and COM tuning boxes. This aircraft has both on the PFD and again on
+# the MFD, and each display's knobs move its own. These follow the PFD's.
+#
+# Where the SR22 draws the selected frequency in cyan, this one draws a cyan
+# frame around white digits, so each rectangle has to hold the whole frame of
+# both rows -- and not the cyan arrow beside it. Measured on live 1280x960
+# pop-outs (the window_management size): COM is 81x54 px at (978, 84), NAV
+# 70x54 px at (210, 84). On those captures the selected row read 0.177 (COM)
+# and 0.190 (NAV) cyan against 0.000 on the other, for rows 1 and 2 alike. If
+# your pop-outs are another size or shape, redraw them in the window:
+# Aircraft, this aircraft, NAV/COM boxes.
+[radios.pfd]
+com = { x = 0.764045, y = 0.087097, w = 0.063046, h = 0.056452 }
+nav = { x = 0.16417, y = 0.087097, w = 0.054931, h = 0.056452 }
+
+# The PFD pages are the same in every aircraft, so they are in default.toml,
+# which is searched when no page here matches. How a page works -- what goes in
+# `match` and what in `labels` -- is in default.toml too. The confidences
+# quoted are from a live 1280x960 pop-out.
+
+# -- MFD -------------------------------------------------------------------
+#
+# The top level (ENGINE, MAP, DCLTR) has no page: it has no other key to fill
+# in, and DCLTR changes as it is pressed.
+
+# ENGINE pressed, and its LEAN and SYSTEM pages, which keep the first three
+# keys. LEAN 96%, SYSTEM 95%, highlighted or not. ASSIST is on the LEAN page
+# and the fuel keys are on the SYSTEM one; a page never fills in a key that is
+# blank, so one page serves all three.
+[[screen]]
+name = "mfd-engine"
+display = "mfd"
+match = { 2 = "LEAN", 3 = "SYSTEM" }
+labels = { 1 = "ENGINE", 2 = "LEAN", 3 = "SYSTEM", 6 = "ASSIST", 9 = "DEC FUEL", 10 = "INC FUEL", 11 = "RST FUEL" }

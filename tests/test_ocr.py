@@ -33,6 +33,16 @@ def test_snapping_fixes_typical_ocr_errors(raw, expected):
     assert score > 0.0
 
 
+@pytest.mark.parametrize("label", [
+    # Read cleanly off live displays and then published as something else,
+    # because the nearest known label was near enough: FUEL for the first
+    # four, CAUTION, METERS and ON for the rest.
+    "DEC FUEL", "INC FUEL", "RST FUEL", "FULL", "AUTO", "ENTER", "DONE",
+])
+def test_a_label_read_right_is_not_snapped_to_another(label):
+    assert VOCAB.snap(label) == (label, 1.0)
+
+
 def test_snapping_keeps_unknown_text_raw():
     snapped, score = VOCAB.snap("ZZQQXY")
     assert snapped == "ZZQQXY"

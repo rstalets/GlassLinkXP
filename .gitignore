@@ -241,4 +241,5 @@ src/glasslinkxp/VERSION
 src/profiles/*
 !src/profiles/default.toml
 !src/profiles/example.toml
+!src/profiles/c172.toml
 !src/profiles/sr22.toml
