@@ -160,3 +160,7 @@ it read is the most useful thing to attach:
 [How it works](docs/PIPELINE.md) · [The window](docs/GUI.md) ·
 [Building, testing and releasing](docs/DEVELOPER.md) ·
 [Conventions](CLAUDE.md)
+
+## License
+
+[MIT](LICENSE)

@@ -53,6 +53,13 @@ def test_development_only_things_stay_out_of_the_zip(relative):
     assert (ROOT / relative).exists(), f"{relative} should still be in the repository"
 
 
+def test_the_licence_github_shows_is_the_one_that_ships():
+    """GitHub only reads a LICENSE at the repository's root, and the zip is
+    only what is in src/, so there are two copies."""
+    assert (ROOT / "LICENSE").read_text(encoding="utf-8") == (
+        SHIPPED / "LICENSE").read_text(encoding="utf-8")
+
+
 def test_the_installer_only_requires_files_that_ship():
     """The installer's own sanity check, read out of it rather than restated.
 
