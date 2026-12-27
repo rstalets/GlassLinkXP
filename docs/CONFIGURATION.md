@@ -74,9 +74,9 @@ Turn off to ignore this display entirely -- for instance if you only fly with th
 
 ### `window_title`
 
-*Window title contains* — text. Default: `''`. In the window: Settings.
+*Window title contains* — text. Default: `''`. In the window: Aircraft › Default.
 
-A distinctive part of the pop-out window's title, matched case insensitively; when several windows contain it, one titled exactly this wins. The Settings page lists the windows that are open.
+A distinctive part of the pop-out window's title, matched case insensitively; when several windows contain it, one titled exactly this wins. This is the title for every aircraft whose profile does not name its own, under [windows]. The Aircraft page sets both, and lists the windows that are open.
 
 ### `dataref_prefix`
 

@@ -32,8 +32,8 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any
 
-from ..config import AppConfig, ConfigError, default_config
-from ..profiles import ProfileSet
+from ..config import AppConfig, ConfigError, default_config, window_titles
+from ..profiles import ProfileSet, Selection, windows_for
 from . import ICON_ICO, ICON_PNG, autostart, commands, configio, painting, prefs, profileio
 from . import status, theme, titlebar, tray
 from .pictures import Pictures
@@ -441,6 +441,13 @@ class GuiApp:
 
     def profile_names(self) -> dict[str, str]:
         return {profile.key: profile.name for profile in self.profiles.profiles}
+
+    def window_titles(self) -> dict[str, str]:
+        """What the daemon finds each display's window by: the loaded aircraft's
+        names where its profile has any, else Default's."""
+        loaded = self.daemon_status.loaded_profile
+        profile = next((p for p in self.profiles.profiles if p.key == loaded), None)
+        return windows_for(Selection(None, profile), window_titles(self.config))
 
     def notify_profiles_changed(self) -> None:
         """A profile file changed. The daemon notices by itself."""

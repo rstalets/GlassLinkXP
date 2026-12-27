@@ -607,6 +607,54 @@ class Field(tk.Entry):
                        highlightcolor=color or theme.ACCENT)
 
 
+class Choice(ttk.Combobox):
+    """A box to type in or choose from, with :class:`Field`'s manners: it says
+    when it has been filled in, and only if what it holds has changed.
+
+    ``options`` is asked for the list each time it is opened.
+    """
+
+    def __init__(self, parent: tk.Misc, width: int, on_commit: Callable[[str], None],
+                 options: Callable[[], Sequence[str]]) -> None:
+        super().__init__(parent, width=width, font=theme.BODY_FONT)
+        self.configure(postcommand=lambda: self.configure(values=list(options())))
+        self._committed = ""
+        self.on_commit = on_commit
+        self.bind("<<ComboboxSelected>>", lambda _e: self.commit())
+        self.bind("<Return>", lambda _e: self.commit())
+        self.bind("<FocusOut>", lambda _e: self.commit())
+
+    def show(self, text: str) -> None:
+        """Put ``text`` in the box as what is saved, unless it is being typed in."""
+        if self.pending and self._focused():
+            return
+        self.put(text)
+
+    def put(self, text: str) -> None:
+        """Put ``text`` in the box as what is saved, whatever is there."""
+        self._committed = text
+        if self.get() != text:
+            self.set(text)
+
+    def _focused(self) -> bool:
+        try:
+            return self.focus_get() is self
+        except KeyError:  # a drop-down's own list, which tkinter does not know
+            return False
+
+    @property
+    def pending(self) -> bool:
+        """Whether something is typed or chosen here that has not been applied."""
+        return self.get().strip() != self._committed
+
+    def commit(self) -> None:
+        if self.pending:
+            self._committed = self.get().strip()
+            self.on_commit(self._committed)
+        if self.winfo_exists():
+            self.selection_clear()
+
+
 def switch(parent: tk.Misc, text: str, variable: tk.Variable,
            command: Callable[[], None] | None = None, *, on_panel: bool = False) -> ttk.Checkbutton:
     return ttk.Checkbutton(

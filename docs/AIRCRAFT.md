@@ -8,8 +8,9 @@ draw the NAV/COM boxes and save a softkey page. This is the rest.
 GlassLinkXP fills in a softkey it couldn't read from the *page* the other keys
 identify. Pages differ between aircraft: the SR22's MFD has ENGINE on softkey 1
 where the Phenom 300's has SYSTEM, so a page written for one would "correct" the
-other. The NAV and COM boxes are in different places too. A **profile** holds
-the pages and boxes for one aircraft.
+other. The NAV and COM boxes are in different places too, and some aircraft name
+their pop-out windows differently. A **profile** holds the pages, boxes and
+window names for one aircraft.
 
 While X-Plane runs, GlassLinkXP reads which aircraft is loaded and looks for a
 page in two places, in order:
@@ -47,6 +48,21 @@ An aircraft is recognised by its `.acf` file name, or by its type code. The file
 name wins, because variants of a type often share a code. If two profiles match
 equally well neither is used, and the Aircraft page says so: make one more
 specific, or turn off **Use this profile** on it.
+
+## Pop-out windows
+
+GlassLinkXP finds a pop-out by its window's title. In most aircraft those are
+`pilot-1000` for the PFD and `center-1000` for the MFD, which is what
+**Default** has. If yours are different, Monitor says it is *Looking for a
+window called pilot-1000* while the pop-out is already open:
+
+1. With the aircraft loaded and its pop-outs open, open **Aircraft**. If it has
+   no profile yet, press **Add**.
+2. Under *Pop-out windows*, choose the PFD's or MFD's window from the list. You
+   can also type part of its title.
+
+It's used whenever that aircraft is loaded. **Same as Default** goes back to the
+usual name.
 
 ## Softkey pages
 

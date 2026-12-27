@@ -85,7 +85,7 @@ flowchart TD
     XP -->|no| NOXP["waiting for X-Plane, once<br/>and if a sim was there, the publisher<br/>forgets that session's dataref ids,<br/>and the pages go back to the default"]
     NOXP --> OUT
     XP -->|yes| FOUND["X-Plane found, once per session<br/>the aircraft is read now"]
-    FOUND --> MDUE{"window_management on,<br/>and a pass due?"}
+    FOUND --> MDUE{"window_management on,<br/>and a pass due?<br/>the aircraft is read first, so the<br/>titles looked for are its own"}
     MDUE -->|yes| LIVE{"Is any display<br/>capturing already?"}
     LIVE -->|no| MANAGE["One management pass,<br/>waiting up to 5 s for each window it opens<br/>see below"]
     LIVE -->|yes| NOWAIT["One management pass that fires the<br/>pop-out commands and does not wait,<br/>so the live display keeps updating;<br/>look every 0.25 s for the next 5 s"]
@@ -149,6 +149,23 @@ thirty. So while anything is captured a pass fires its commands and moves on
 (`windowmgr.manage_windows(wait_for_open=False)`, reported as `requested`),
 and the monitor looks every 0.25 s for the next five seconds instead -- the
 wait's own poll and bound, without the blocking.
+
+**The aircraft is read before its windows are looked for.** A profile can name
+its aircraft's windows, so the title to look for depends on what is loaded. A
+pass made on the wrong title would find nothing, and fire the pop-out command
+for a window that is already open under another name. That command is a toggle:
+on a live DA42 it closed the PFD, and the next retry opened it again, every 32
+seconds. So the identity is read
+(`before_windows`) ahead of every pass, and ahead of the first look at a sim
+that has just appeared. If it cannot be read yet the titles in use stay: the
+pop-out command goes to the same web server, so a sim that cannot answer one
+will rarely take the other.
+
+**New titles are a lost window, for that display only.** When the aircraft, or
+its profile, changes what a display's window is called,
+`CaptureMonitor.use_displays` releases the capture, logs `pfd window lost,
+waiting` and looks again at the next cycle, with a pass due. A display whose
+title is the same keeps its capture.
 
 **A window that turns up between passes is still sized.** Passes run on
 their own schedule, and once every display is captured nothing runs one. So a
@@ -225,7 +242,7 @@ flowchart TD
     RANK -->|"one, at the best rank"| PAGES["Two tiers: its pages,<br/>then default.toml's"]
     RANK -->|"none, or no identity"| DEF["One tier: default.toml's pages"]
     RANK -->|"two at the best rank"| TIE["One tier: default.toml's pages,<br/>and a warning naming both"]
-    PAGES --> SWAP["Every pipeline takes the tiers<br/>and drops its change-gating cache,<br/>and takes the profile's radio boxes,<br/>or the default ones if it has none"]
+    PAGES --> SWAP["Every pipeline takes the tiers<br/>and drops its change-gating cache,<br/>and takes the profile's radio boxes,<br/>or the default ones if it has none.<br/>The monitor takes its window titles"]
     DEF --> SWAP
     TIE --> SWAP
     SWAP --> LINE(["One line: aircraft E55P (Phenom300.acf): profile 'phenom300'"])
@@ -321,6 +338,23 @@ read on every frame outside the gate, so there is nothing stale to drop. A
 line says which boxes are watched whenever that changes, e.g.
 `radio boxes from profile 'sr22': com on pfd, nav on mfd`.
 
+**So do the window titles, one display at a time.** Most aircraft's pop-outs
+are called `pilot-1000` and `center-1000`; some are not. A profile's
+`[windows]` says what its own are called, in the terms of `window_title`: part
+of the title, ignoring case. It is laid over config.toml's a display at a time
+rather than replacing them whole, because unlike a missing box a missing title
+means nothing: a display with no title could never be found. So an aircraft
+whose PFD alone is named differently names only that. No match, or a tie, uses
+config.toml's.
+
+Everything that looks for a window reads `display.window_title`, so the titles
+are put there (`config.with_window_titles`) and capture, window management and
+the "is X-Plane there" test need to know nothing about profiles. The commands
+that look once and are done -- `calibrate`, `screen-template`, `dump-*`,
+`bench`, `list-windows`, `manage-windows`, `run --once` -- ask X-Plane which
+aircraft is loaded first, and only if some profile names a window; if it does
+not answer they say so and use config.toml's.
+
 **A container, not a page list.** A profile is where anything
 aircraft-specific goes; pages are only the first thing in it. Top-level
 sections this version does not read are warned about by name rather than
@@ -364,7 +398,7 @@ flowchart TD
     RUNNING -->|yes| ANCHOR["Find the main window:<br/>largest X-System window that is<br/>not one of the pop-outs"]
 
     ANCHOR --> EACH{{"For pfd, then mfd"}}
-    EACH --> FOUND{"A window whose title<br/>contains window_title?"}
+    EACH --> FOUND{"A window whose title contains<br/>the loaded aircraft's name for it,<br/>or window_title?"}
     FOUND -->|yes| SIZE
     FOUND -->|no| FIRE["POST the pop-out command<br/>sim/GPS/g1000n1_popout, g1000n3_popout"]
     FIRE --> WAITQ{"wait_for_open?<br/>false while another display<br/>is being captured"}
@@ -735,9 +769,9 @@ without `-v`:
 | `waiting for X-Plane` | no X-Plane window on the desktop. Normal for a daemon started first; it looks again every 2 s. Logged again each time the sim goes away. |
 | `X-Plane found` | X-Plane has appeared. Window management, if on, runs now. |
 | `<display> capturing` | a capture is attached to that display's window; labels follow. |
-| `<display> window not found, waiting` | X-Plane is up but no window title matches that display's -- not popped out yet, or `window_title` does not match it. |
+| `<display> window not found, waiting` | X-Plane is up but no window title matches that display's -- not popped out yet, or this aircraft calls it something else (its profile's `[windows]`, or `window_title`). |
 | `<display> window cannot be captured, waiting: <reason>` | a WARNING: a window may well be there, but building a capture on it failed for the reason given. It keeps trying, and says this once per wait. |
-| `<display> window lost, waiting` | the window closed under its capture. With window management on it is reopened straight away. |
+| `<display> window lost, waiting` | the window closed under its capture, or the aircraft now loaded calls it something else. With window management on it is reopened straight away. |
 
 The wording is a contract: the format strings are constants in `monitor.py`,
 and `gui/logparse.parse_capture_state` reads these lines back for the GUI.
@@ -790,11 +824,14 @@ saved profile changes which pages apply:
 | `aircraft unknown, using the default pages` | X-Plane has gone, or reported no aircraft yet. |
 | `-` in place of the ICAO code or the .acf name | it could not be read. `-` for the .acf name on every line means the installed plugin predates `glasslinkxp/aircraft/acf`; a warning says so once -- only once X-Plane's own `acf_ICAO` is there, since at the main menu and while a flight loads the sim serves no datarefs at all and nothing is concluded. |
 | `skipping a profile that does not load: ...` | a WARNING naming the file and the problem; the other profiles still load. |
+| `window names from <source>: pfd '...', mfd '...'` | what the pop-outs are looked for by now: said when a change of aircraft or profile changes them. `<source>` is `profile '<name>'` or `the default`, which is config.toml's `window_title`. |
+| `could not ask X-Plane which aircraft is loaded, ...` | a WARNING from a one-shot command: some profile names its windows, and whether this is that aircraft is not known, so config.toml's titles were looked for. |
 | `aircraft profiles changed on disk; selecting again` | a profile, or `default.toml`, was saved, created or deleted; the profile line that follows says what applies now. |
 
 `glasslinkxp profiles --icao <code> --acf <name>` prints the same line for an
 aircraft of your choosing, and `--live` for the one X-Plane has loaded, with
-the pages it would be read with in the order they are looked in. The
+the pages it would be read with in the order they are looked in, and the titles
+its windows would be found by. The
 format strings are constants in `aircraft.py`, and
 `gui/logparse.parse_profile_line` reads them back.
 

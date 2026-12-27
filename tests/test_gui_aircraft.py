@@ -13,6 +13,7 @@ import pytest
 from test_gui_app import asked, said, window  # noqa: F401 - a fixture
 from test_gui_logparse import _profile_log_lines
 
+from glasslinkxp.config import load_config
 from glasslinkxp.gui import commands
 from glasslinkxp.gui.runner import Finished, Line
 from glasslinkxp.profiles import AircraftIdentity, load_default, load_profile, load_profiles
@@ -182,6 +183,89 @@ def test_the_boxes_are_described(aircraft):
     assert page.form.radios.cget("text") == "COM on the PFD, NAV on the MFD"
     page.choose("default")
     assert page.form.radios.cget("text") == "None"
+
+
+# -- the names of its windows ---------------------------------------------------
+
+
+def _choose(box, text):
+    box.set(text)
+    box.event_generate("<<ComboboxSelected>>")
+
+
+def test_an_aircrafts_window_is_named_in_its_own_profile(aircraft):
+    app, page, folder = aircraft
+    config = app.config_path.read_bytes()
+    page.choose("sr22")
+    box, note = page.form.window_boxes["pfd"], page.form.window_notes["pfd"]
+    assert (box.get(), note.cget("text")) == ("Same as Default", "pilot-1000")
+    _choose(box, "Cirrus SR22's PFD")
+    assert load_profile(folder / "sr22.toml").windows == {"pfd": "Cirrus SR22's PFD"}
+    assert (box.get(), note.cget("text")) == ("Cirrus SR22's PFD", "")
+    assert page.form.window_boxes["mfd"].get() == "Same as Default"
+    assert app.config_path.read_bytes() == config
+    for back in ("Same as Default", ""):
+        _choose(box, "other")
+        _choose(box, back)
+        assert load_profile(folder / "sr22.toml").windows == {}
+        assert box.get() == "Same as Default"
+
+
+def test_defaults_window_names_are_the_ones_in_config_toml(aircraft):
+    app, page, _folder = aircraft
+    page.choose("default")
+    box = page.form.window_boxes["pfd"]
+    assert box.get() == "pilot-1000"
+    _choose(box, "My PFD")
+    assert {d.key: d.window_title for d in load_config(app.config_path).displays} == {
+        "pfd": "My PFD", "mfd": "center-1000"}
+    _choose(box, "")
+    assert box.get() == "My PFD", "a display has to be found by something"
+    page.choose("sr22")
+    assert page.form.window_notes["pfd"].cget("text") == "My PFD"
+
+
+def test_the_windows_open_are_offered(aircraft, monkeypatch):
+    from glasslinkxp import capture
+
+    def found(title, class_name=capture.XPLANE_WINDOW_CLASS):
+        return capture.WindowInfo(1, title, class_name, 1280, 960, 2)
+
+    _app, page, _folder = aircraft
+    monkeypatch.setattr(capture, "list_windows", lambda: [
+        found("X-Plane"), found("Cirrus SR22's PFD"), found("Firefox", "MozillaWindowClass")])
+    page.choose("sr22")
+    assert page.form._window_choices() == ["Same as Default", "Cirrus SR22's PFD", "X-Plane"]
+    page.choose("default")
+    assert page.form._window_choices() == ["Cirrus SR22's PFD", "X-Plane"]
+    monkeypatch.setattr(capture, "list_windows",
+                        lambda: (_ for _ in ()).throw(capture.CaptureError("only on Windows")))
+    assert page.form._window_choices() == [], "nothing to list is not a failure"
+
+
+def test_only_the_displays_in_use_have_a_window(aircraft):
+    app, page, _folder = aircraft
+    page.choose("sr22")
+    app.save_settings({("display", "mfd", "enabled"): False})
+    assert list(page.form.window_boxes) == ["pfd"]
+    app.save_settings({("display", "mfd", "enabled"): True})
+    assert list(page.form.window_boxes) == ["pfd", "mfd"]
+
+
+def test_a_window_name_typed_for_one_aircraft_never_reaches_another(aircraft):
+    app, page, folder = aircraft
+    (folder / "phenom.toml").write_text(PHENOM, encoding="utf-8")
+    app.watch_files()
+    config = app.config_path.read_bytes()
+    for other in ("sr22", "default"):
+        page.choose("phenom")
+        _type(app, page.form.window_boxes["pfd"], f"typed before {other}")
+        before = (folder / "sr22.toml").read_bytes()
+        page.choose(other)
+        app.root.update()
+        assert load_profile(folder / "phenom.toml").windows == {"pfd": f"typed before {other}"}
+        assert (folder / "sr22.toml").read_bytes() == before
+        assert app.config_path.read_bytes() == config
 
 
 PHENOM = '[aircraft]\nname = "Phenom 300"\nicao = ["E55P"]\nacf = ["Phenom300"]\n'

@@ -12,11 +12,12 @@ Commands start with `.\glasslinkxp.cmd`, and are run from your install folder,
 | What you see | What it means |
 | --- | --- |
 | `waiting for X-Plane` | Normal if you opened GlassLinkXP first. It carries on by itself once X-Plane is up, and again if X-Plane is quit and restarted. |
-| `pfd window not found, waiting` | X-Plane is up but that pop-out isn't. It's opened for you once an aircraft with a G1000 is loaded. Otherwise open it yourself, or choose it under Settings › Pop-out windows. |
+| `pfd window not found, waiting` | X-Plane is up but that pop-out isn't. It's opened for you once an aircraft with a G1000 is loaded. Otherwise open it yourself. If it's already open, this aircraft calls it something else: [choose its window](AIRCRAFT.md#pop-out-windows) on the Aircraft page. |
 | `X-Plane Web API unreachable` | X-Plane isn't running, is older than 12.1.1, or its web server is off (X-Plane's Settings › Network). |
 | `<display> window cannot be captured, waiting: ...` | The window is there, but capturing it failed for the reason given. It keeps trying. Restarting X-Plane or GlassLinkXP usually clears it. |
-| `no visible window title contains ...` | A command that needs the pop-outs didn't find one: it isn't open, or its title is different. |
-| Settings lists no window to choose | Only X-Plane's own windows are listed, and only while they're open. You can also type a title. `list-windows --all` shows every window there is. |
+| `no visible window title contains ...` | A command that needs the pop-outs didn't find one: it isn't open, or [its title is different](AIRCRAFT.md#pop-out-windows). |
+| `could not ask X-Plane which aircraft is loaded, ...` | One of your profiles names its own windows, but X-Plane didn't say which aircraft this is, so the usual names were looked for. |
+| The Aircraft page lists no window to choose | Only X-Plane's own windows are listed, and only while they're open. You can also type a title. `list-windows --all` shows every window there is. |
 | A pop-out is smaller than expected | X-Plane has a minimum size, and the output says what it settled at. The built-in strip position is for 1280×960: adjust it under Strip position for any other size. |
 | Labels stopped changing | The pop-out was closed or minimised. A closed one is reopened within about a second, unless you turned off *Open and size them automatically*. |
 
@@ -66,7 +67,7 @@ and keeps the previous version of any file it edits as `.bak`.
 * **Labels** (`labels.txt`): new labels are added and retired ones removed. Yours
   are never touched.
 * **Aircraft profiles**: pages that came with GlassLinkXP and that you never
-  edited are brought up to date. Your own pages and boxes are left alone, and
+  edited are brought up to date. Your own pages, boxes and window names are left alone, and
   anything you deleted stays deleted.
 
 Leave `labels.shipped.txt` and the `profiles.shipped` folder where they are:

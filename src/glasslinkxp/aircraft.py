@@ -20,7 +20,9 @@ Two parts, kept apart so each is tested without the other:
     *after* page lookup and the old aircraft's corrections must not be served
     to the new one. The radio boxes the profile selects
     (``profiles.radios_for``) go to every pipeline at the same moment, so
-    pages and boxes always belong to the same aircraft.
+    pages and boxes always belong to the same aircraft. So do the titles its
+    pop-out windows are found by (``profiles.windows_for``), which go to
+    whatever ``on_windows`` is: in the daemon, the capture monitor.
 
 Both run on the capture loop, so both are built to be cheap and to give up
 fast: a short timeout, nothing at all while the monitor says X-Plane is not
@@ -50,7 +52,7 @@ import base64
 import logging
 import time
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 from .config import PublishConfig, RadioRegion
 from .profiles import (
@@ -63,6 +65,7 @@ from .profiles import (
     load_profiles,
     radios_for,
     select,
+    windows_for,
 )
 from .radios import describe_regions
 from .publish import negotiate_api_version
@@ -126,6 +129,11 @@ def selection_message(selection: Selection) -> tuple[int, str]:
         tied = ", ".join(f"'{p.key}'" for p in selection.tied)
         return logging.WARNING, AIRCRAFT_AMBIGUOUS % (*who, tied)
     return logging.INFO, AIRCRAFT_DEFAULT % who
+
+
+def describe_windows(titles: Mapping[str, str]) -> str:
+    """``pfd 'pilot-1000', mfd 'center-1000'``."""
+    return ", ".join(f"{key} {title!r}" for key, title in titles.items()) or "none"
 
 
 def _decode(value: object) -> str:
@@ -286,7 +294,12 @@ class ProfileTracker:
     stay, which is what an ``--image`` run wants.
 
     ``default_radios`` is config.toml's ``[radios]``, and ``displays`` the
-    configured display keys a profile's ``[radios]`` is checked against.
+    configured display keys a profile's ``[radios]`` and ``[windows]`` are
+    checked against.
+
+    ``default_windows`` is config.toml's window title for each display, and
+    ``on_windows`` is handed the titles to use, every display's, each time a
+    profile is applied -- whether or not they changed.
 
     :meth:`start` puts the pipelines on the default pages; they have the
     default radio boxes from the config already. Nothing is swapped after that
@@ -302,7 +315,13 @@ class ProfileTracker:
         interval: float = IDENTITY_INTERVAL,
         default_radios: Iterable[RadioRegion] = (),
         displays: Iterable[str] | None = None,
+        default_windows: Mapping[str, str] | None = None,
+        on_windows: Callable[[dict[str, str]], None] | None = None,
     ) -> None:
+        self._default_windows = dict(default_windows or {})
+        #: The titles last handed on, so that only a change is logged.
+        self._windows = dict(self._default_windows)
+        self._on_windows = on_windows
         self._pipelines = list(pipelines)
         self._default_radios = tuple(default_radios)
         self._displays = None if displays is None else tuple(displays)
@@ -475,4 +494,13 @@ class ProfileTracker:
             self._radios = radios
         self._identity = identity
         self._selection = selection
+        windows = windows_for(selection, self._default_windows)
+        if windows != self._windows:
+            origin = (f"profile '{selection.profile.key}'"
+                      if selection.profile is not None and selection.profile.windows
+                      else "the default")
+            LOG.info("window names from %s: %s", origin, describe_windows(windows))
+            self._windows = windows
+        if self._on_windows is not None:
+            self._on_windows(dict(windows))
         return selection

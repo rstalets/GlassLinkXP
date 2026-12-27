@@ -130,7 +130,7 @@ and GlassLinkXP will know what they should say.
 
 | What you see | What to do |
 | --- | --- |
-| **Looking for a window called …** | The pop-out isn't open. Check that X-Plane's web server is on (X-Plane's Settings › Network), since GlassLinkXP uses it to open the pop-outs, or open it yourself. |
+| **Looking for a window called …** | The pop-out isn't open. Check that X-Plane's web server is on (X-Plane's Settings › Network), since GlassLinkXP uses it to open the pop-outs, or open it yourself. If it is open, this aircraft calls it something else: [choose its window](docs/AIRCRAFT.md#pop-out-windows) on the Aircraft page. |
 | Labels are missing or garbled | Open **Strip position** and move the box until each green box holds one softkey. |
 | Monitor looks right, but the buttons are empty | The X-Plane plugin isn't loaded. Run `install.cmd` again and say yes to the plugin, then restart X-Plane. |
 | One key is wrong | Save its page, as above. |

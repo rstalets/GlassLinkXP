@@ -31,6 +31,15 @@ reopen path for a window that closed later -- and the first had no way to
 wait at all. With one state there is one way back to capturing, and it is the
 same whether the window is late or gone.
 
+Which window a display is found by can change under it: an aircraft profile may
+name its own (``[windows]``, see ``profiles.py``). :meth:`CaptureMonitor.use_displays`
+takes the new titles and sends a display whose title changed back to waiting,
+exactly as if its window had closed; the others are not disturbed. And because
+the titles are the loaded aircraft's, ``before_windows`` is called ahead of any
+look that could act on them -- one that fires pop-out commands, or the first
+after X-Plane appears. A pass made on the wrong title would see a pop-out that
+is already open as missing and fire the command for it, which closes it.
+
 Everything this needs from Windows -- is X-Plane up, build a source for a
 display, run window management -- is handed in, so the whole state machine is
 tested on Linux with fakes (``tests/test_monitor.py``). The real ones are wired
@@ -125,6 +134,11 @@ class CaptureMonitor:
     reads of the sim -- the aircraft identity -- can stop backing off and look
     now, while it matters most.
 
+    ``before_windows()`` is called just before windows are looked for by a
+    management pass, or for the first time in an X-Plane session. It may call
+    :meth:`use_displays`, and is there so that it can: the aircraft is read
+    then, so the titles looked for are its own.
+
     ``sources`` are displays already being captured, for a run that opened
     them itself before starting -- ``--image`` and ``--once`` do.
     """
@@ -140,6 +154,7 @@ class CaptureMonitor:
         sources: dict[str, FrameSource] | None = None,
         clock: Callable[[], float] = time.monotonic,
         probe_interval: float | None = None,
+        before_windows: Callable[[], None] | None = None,
     ) -> None:
         self._displays = list(displays)
         self._open_source = open_source
@@ -147,6 +162,7 @@ class CaptureMonitor:
         self._manage = manage
         self._on_xplane_lost = on_xplane_lost
         self._on_attached = on_attached
+        self._before_windows = before_windows
         self._clock = clock
         self._probe_interval = PROBE_INTERVAL if probe_interval is None else probe_interval
         self._sources: dict[str, FrameSource] = dict(sources or {})
@@ -183,6 +199,31 @@ class CaptureMonitor:
         the aircraft identity for one, asks this rather than looking itself.
         """
         return self._xplane is True
+
+    # -- a change of aircraft -----------------------------------------------
+
+    def use_displays(self, displays: Iterable) -> None:
+        """Take the same displays, possibly under other window titles.
+
+        A display whose title is the one it has keeps its capture. One whose
+        title changed is captured from the wrong window, or was waiting for
+        it: it starts waiting for the new one, looked for at the next poll.
+        """
+        before = {display.key: display.window_title for display in self._displays}
+        self._displays = list(displays)
+        changed = [d.key for d in self._displays if before.get(d.key) != d.window_title]
+        if not changed:
+            return
+        for key in changed:
+            self._announced.pop(key, None)
+            if key in self._sources:
+                self._drop(key)
+                self._announced[key] = {"missing"}
+                LOG.info(WINDOW_LOST, key)
+        now = self._clock()
+        self._next_probe = now
+        self._next_manage = now
+        self._manage_wait = MANAGE_RETRY_INTERVAL
 
     # -- the step the run loop takes every cycle ----------------------------
 
@@ -265,8 +306,12 @@ class CaptureMonitor:
             self._next_manage = now
             self._manage_wait = MANAGE_RETRY_INTERVAL
 
+        due = self._manage is not None and now >= self._next_manage
+        if (arrived or due) and self._before_windows is not None:
+            self._before_windows()
+
         managed = False
-        if self._manage is not None and now >= self._next_manage:
+        if due:
             # Before the sources: a pop-out that has to be opened has to be
             # opened before anything can be built on it.
             self._run_pass(routine=not arrived)

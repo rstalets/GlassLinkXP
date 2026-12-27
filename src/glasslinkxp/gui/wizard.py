@@ -35,7 +35,7 @@ STRIP = "strip"
 #: What puts each one right: the key of a page (``tabs.PAGES``), and the words
 #: of the link to it.
 FIX = {
-    WINDOWS: ("settings", "Choose its window"),
+    WINDOWS: ("aircraft", "Choose its window"),
     STRIP: ("strip", "Move the strip"),
 }
 
@@ -61,7 +61,7 @@ class Facts:
     xplane: str = ""
     #: display key -> logparse capture state
     windows: Mapping[str, str] = field(default_factory=dict)
-    #: display key -> the window title configured for it
+    #: display key -> the window title it is looked for by, for this aircraft
     titles: Mapping[str, str] = field(default_factory=dict)
     #: display key -> the last row of labels read off it
     rows: Mapping[str, tuple[str, ...]] = field(default_factory=dict)

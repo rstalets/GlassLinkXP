@@ -46,7 +46,8 @@ src/            EVERYTHING THAT SHIPS. Zip this directory and it is what a
                   looked up in (no I/O beyond reading the folder)
     aircraft.py   reads the loaded aircraft over the web API and swaps every
                   pipeline onto its profile's pages, with the default ones
-                  behind them, and its radio boxes; logs the
+                  behind them, and its radio boxes, and hands the monitor
+                  the titles of its windows; logs the
                   profile lines the GUI reads (see docs/PIPELINE.md)
     strip.py      strip crop, 12-cell split, per-cell preprocessing, auto-detect
     ocr.py        persistent Tesseract API, char whitelist, vocabulary snapping
@@ -578,6 +579,15 @@ On Linux/CPython 3.11, Tesseract 5.3.4 (system) with `tesserocr` 2.11:
   in the folder layout the installer leaves, built by the test: the installer
   that makes it is under *Not verified here*.
 
+* An aircraft whose pop-outs have names of their own, against fakes for
+  X-Plane and the desktop (`test_profiles.py`, `test_aircraft.py`,
+  `test_monitor.py`, `test_main.py`): the names used from the first look, the
+  aircraft read before any pass, only the display whose name changed captured
+  again, the default names back when the aircraft or the sim goes, and every
+  one-shot command looking for the same window `run` would. The page that sets
+  them was driven on Windows with Tk (`test_gui_aircraft.py`). Not seen with an
+  aircraft that does this: see *Not verified here*.
+
 * The NAV/COM tuning box, offline only (`tests/test_radios.py`, and its
   rows in `test_profiles.py`, `test_aircraft.py`, `test_main.py`,
   `test_gui_logparse.py`, `test_gui_configio.py`, `test_plugin.py`). On
@@ -900,7 +910,11 @@ live X-Plane* above for the ones since run:
   * **That the pop-out commands are named what this thinks.**
     `sim/GPS/g1000n1_popout` and `sim/GPS/g1000n3_popout` come from published
     command references, not from a sim anyone here has queried.
-  * **That the commands are momentary rather than toggles.**
+  * **That the pop-out commands are toggles in every aircraft.** On a live
+    DA42 `sim/GPS/g1000n1_popout` is one: a daemon looking for the wrong title
+    sent it about every 32 s, and the window (`G1000_PFD_bezel`) opened and
+    closed in turn, 32 s apart. The other aircraft, and the MFD's command,
+    have not been watched.
   * **That every X-Plane window carries the class `X-System`.**
   * **`SetWindowPos`, `MonitorFromWindow` and `GetMonitorInfoW`**, including
     per-monitor DPI scaling.
@@ -952,6 +966,15 @@ live X-Plane* above for the ones since run:
   `Get-CimInstance` reports `CommandLine` for the user's own processes
   without elevation, and that `Copy-Item -Recurse` merges the kept
   `profiles` folder into a half-deleted one as it does into a fresh one.
+* **Managing the windows of an aircraft that names them differently, live.**
+  A DA42 calls its PFD `G1000_PFD_bezel`. Against it, with a profile naming
+  that window, `run` with window management off read the aircraft first,
+  captured both displays, read the PFD at 1129x733 with the built-in strip
+  position, and picked the window up again after it closed and came back.
+  Not seen: window management opening, sizing and placing that window, and the
+  switch from one aircraft's titles to another's in a running daemon. A sim
+  that takes commands while it still serves no datarefs could also be sent one
+  too early, which closes a pop-out that was open.
 * **Whether X-Plane's unread websocket replies would ever have filled the
   receive buffer.** The publisher used to send without reading anything back;
   over an all-day session the replies could only accumulate. Whether they

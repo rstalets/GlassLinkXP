@@ -3,6 +3,8 @@ one for a softkey page, one for the NAV/COM boxes.
 
 Every change is made to the profile's file through ``profileio``, which reads
 the file afresh, changes one thing and leaves the rest as its author wrote it.
+Default's window names and NAV/COM boxes are the exception: those are in
+``config.toml``, and saved as any other setting is.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from .. import capture
 from ..config import ConfigError, RadioRegion, region_argument
 from ..profiles import DEFAULT_PROFILE, Profile, ProfileError
 from ..screens import Screen
@@ -23,6 +26,7 @@ from .page import Page, open_file
 from .theme import px
 from .widgets import (
     RADIO_COLORS,
+    Choice,
     Field,
     Link,
     PageList,
@@ -42,6 +46,9 @@ NEW = "<new>"
 
 BOXES = (("com", "COM"), ("nav", "NAV"))
 
+#: What an aircraft's window box says when Default's name is used.
+SAME = "Same as Default"
+
 Regions = dict[tuple[str, str], tuple[float, float, float, float]]
 
 
@@ -52,6 +59,19 @@ def regions_of(boxes: Iterable[RadioRegion]) -> Regions:
 def describe_boxes(boxes: Iterable[RadioRegion]) -> str:
     """``COM on the PFD, NAV on the MFD``."""
     return ", ".join(f"{b.box.upper()} on the {b.display.upper()}" for b in boxes) or "None"
+
+
+def open_windows() -> list[str]:
+    """The titles of X-Plane's open windows.
+
+    Read in this process, not by a child: asking Windows for its list touches
+    no pixels, and ``list-windows`` would arrange the pop-outs.
+    """
+    try:
+        return sorted({window.title for window in capture.list_windows()
+                       if window.class_name == capture.XPLANE_WINDOW_CLASS})
+    except (capture.CaptureError, OSError):
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -175,11 +195,7 @@ class AircraftPage(Page):
 
     def loaded_key(self) -> str:
         """The profile the running daemon is using."""
-        current = self.app.daemon_status
-        line = current.profile
-        if not current.running or line is None or current.waiting_for_xplane:
-            return ""
-        return line.profile or ""
+        return self.app.daemon_status.loaded_profile
 
     def choose(self, key: str) -> None:
         self.chosen, self._picked = key, True
@@ -400,8 +416,16 @@ class ProfileForm(ScrollFrame):
             label(fits, text).pack(side="left", padx=(0, px(10)))
             field.pack(side="left", padx=(0, px(16)))
 
-        self.default_note = label(body, "Pages that are the same in every aircraft.",
+        self.default_note = label(body, "What every aircraft uses unless its own profile says otherwise.",
                                       color=theme.MUTED)
+
+        self.windows = tk.Frame(body, background=theme.BG)
+        self.windows.pack(fill="x", pady=(0, px(22)))
+        heading(self.windows, "Pop-out windows").grid(row=0, column=0, columnspan=3, sticky="w",
+                                                      pady=(0, px(4)))
+        #: display -> the box naming its window, and what is said beside it.
+        self.window_boxes: dict[str, Choice] = {}
+        self.window_notes: dict[str, tk.Label] = {}
 
         pages = tk.Frame(body, background=theme.BG)
         pages.pack(fill="x", pady=(0, px(2)))
@@ -427,10 +451,10 @@ class ProfileForm(ScrollFrame):
         page, app = self.page, self.page.app
         profile = page.profile()
         # A box being typed in is left alone, but only for the same profile.
-        put = Field.show
-        if page.chosen != self._showing:
+        swap = page.chosen != self._showing
+        put = Field.put if swap else Field.show
+        if swap:
             self._showing = page.chosen
-            put = Field.put
             self.scroll_to(0)
         try:
             defaults = describe_boxes(configio.radios_in(app.document))
@@ -440,11 +464,11 @@ class ProfileForm(ScrollFrame):
             self.identity.pack_forget()
             self.falls_back.pack_forget()
             self.delete_link.pack_forget()
-            self.default_note.pack(anchor="w", pady=(0, px(16)), before=self._pages_heading)
+            self.default_note.pack(anchor="w", pady=(0, px(16)), before=self.windows)
             self.radios.configure(text=defaults)
         else:
             self.default_note.pack_forget()
-            self.identity.pack(fill="x", pady=(0, px(22)), before=self._pages_heading)
+            self.identity.pack(fill="x", pady=(0, px(22)), before=self.windows)
             self.falls_back.pack(anchor="w", before=self.pages)
             self.delete_link.pack(anchor="w", pady=(px(28), px(8)))
             put(self.name, profile.name)
@@ -454,6 +478,7 @@ class ProfileForm(ScrollFrame):
             self.radios.configure(
                 text=f"Same as Default: {defaults}" if profile.radios is None
                 else describe_boxes(profile.radios))
+        self._show_windows(profile, swap)
         displays = app.display_keys()
         screens = page.screens()
         order = [*displays, *sorted({s.display for s in screens} - set(displays))]
@@ -462,17 +487,60 @@ class ProfileForm(ScrollFrame):
                                for s in screens if s.display == display])
             for display in order if any(s.display == display for s in screens)])
 
+    def _show_windows(self, profile: Profile | None, swap: bool) -> None:
+        """The windows of the displays in use, which are turned on in Settings."""
+        app = self.page.app
+        keys = app.display_keys()
+        if list(self.window_boxes) != keys:
+            for widget in self.windows.grid_slaves():
+                if int(widget.grid_info()["row"]):
+                    widget.destroy()
+            self.window_boxes, self.window_notes = {}, {}
+            for row, key in enumerate(keys, start=1):
+                label(self.windows, key.upper()).grid(row=row, column=0, sticky="w",
+                                                      padx=(0, px(16)))
+                box = Choice(self.windows, 28, lambda text, k=key: self._set_window(k, text),
+                             self._window_choices)
+                box.grid(row=row, column=1, sticky="w", pady=px(4))
+                note = label(self.windows, color=theme.MUTED)
+                note.grid(row=row, column=2, sticky="w", padx=(px(14), 0))
+                self.window_boxes[key], self.window_notes[key] = box, note
+        for key, box in self.window_boxes.items():
+            usual = app.config.display(key).window_title
+            own = usual if profile is None else profile.windows.get(key, "")
+            (box.put if swap else box.show)(own or (SAME if profile is not None else ""))
+            self.window_notes[key].configure(text="" if own else usual)
+
+    def _window_choices(self) -> list[str]:
+        return [*([] if self._showing == DEFAULT else [SAME]), *open_windows()]
+
+    def _set_window(self, display: str, text: str) -> None:
+        if self._showing != DEFAULT:
+            title = None if text in ("", SAME) else text
+            self.page.edit(self._showing,
+                           lambda held: profileio.set_window(held, display, title), "Saved.")
+        elif not text or not self.page.app.save_settings(
+                {("display", display, "window_title"): text}):
+            self.show()
+
+    def _fields(self) -> tuple[Field | Choice, ...]:
+        """What is typed in, for the profile in the form."""
+        boxes = tuple(self.window_boxes.values())
+        if self._showing == DEFAULT:
+            return boxes
+        if self.page.profile(self._showing) is None:
+            return ()
+        return (self.name, self.acf, self.icao, *boxes)
+
     def commit(self) -> None:
         """Save what is typed and not yet applied, to the profile it is for."""
-        if self.page.profile(self._showing) is not None:
-            for field in (self.name, self.acf, self.icao):
+        for field in self._fields():
+            if field.winfo_exists():  # saving one can rebuild the others
                 field.commit()
 
     def commit_before(self, chosen: str) -> bool:
         """The same, if ``chosen`` is another profile and there is anything."""
-        fields = (self.name, self.acf, self.icao)
-        if (chosen == self._showing or self.page.profile(self._showing) is None
-                or not any(field.pending for field in fields)):
+        if chosen == self._showing or not any(field.pending for field in self._fields()):
             return False
         self.commit()
         self.page.refresh()

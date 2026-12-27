@@ -389,6 +389,71 @@ def _tidy(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# window titles
+# ---------------------------------------------------------------------------
+
+_TITLE = re.compile(r"""^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')(\s*(?:#.*)?)$""")
+
+
+def set_window(text: str, display: str, title: str | None) -> str:
+    """``text`` with ``title`` as what this aircraft's ``display`` window is
+    called; ``None`` takes it out, so Default's applies.
+
+    Only that line changes, and ``[windows]`` comes and goes with its first and
+    last title. A new one goes under ``[aircraft]``: the end of the file is
+    where pages are added.
+    """
+    before = _loads(text)
+    held = before.get("windows", {})
+    if not isinstance(held, dict):
+        raise ProfileError("its [windows] is not a table")
+    wanted = {key: value for key, value in held.items() if key != display}
+    if title is not None:
+        wanted = {**held, display: title}
+    if wanted == held:
+        return text
+    unusual = ProfileError("its window names are laid out in a way the window cannot edit")
+    lines = text.split("\n")
+    headers = {match.group(1).strip(): index for index, line in reversed(list(enumerate(lines)))
+               if (match := _TABLE.match(line))}
+    name = display if _BARE.match(display) else _toml(display)
+    if "windows" in headers:
+        start = headers["windows"]
+        end = _end_of_table(lines, start)
+        at = next((i for i in range(start + 1, end)
+                   if (match := _TITLE.match(lines[i])) and match.group(2) == display), None)
+        if not wanted and not any(line.lstrip().startswith("#") for line in lines[start + 1:end]):
+            _cut(lines, start, end)
+        elif title is None:
+            if at is None:
+                raise unusual
+            del lines[at]
+        elif at is None:
+            lines.insert(end, f"{name} = {_toml(title)}")
+        else:
+            indent, key, equals, _old, note = _TITLE.match(lines[at]).groups()
+            lines[at] = f"{indent}{key}{equals}{_toml(title)}{note}"
+    elif title is None:
+        raise unusual
+    else:
+        block = ["[windows]", f"{name} = {_toml(title)}"]
+        if "aircraft" in headers:
+            end = _end_of_table(lines, headers["aircraft"])
+            lines[end:end] = ["", *block]
+        else:
+            lines = [*_without_trailing_blanks(lines), "", *block, ""]
+    edited = _tidy("\n".join(lines))
+    expected = {key: value for key, value in before.items() if key != "windows"}
+    try:
+        got = tomllib.loads(edited)
+    except tomllib.TOMLDecodeError:
+        got = {}
+    if got.pop("windows", {}) != wanted or got != expected:
+        raise unusual
+    return edited
+
+
+# ---------------------------------------------------------------------------
 # softkey pages
 # ---------------------------------------------------------------------------
 

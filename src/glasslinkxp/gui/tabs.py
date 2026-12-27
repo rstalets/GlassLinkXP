@@ -5,7 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from .. import capture, ocr
+from .. import ocr
 from ..config import StripGeometry
 from . import autostart, checks, commands, configio, geometry, schema, status, theme, wizard
 from .aircraftpage import AircraftPage
@@ -243,7 +243,8 @@ class MonitorPage(Page):
 
     def facts(self) -> wizard.Facts:
         current = self.status
-        titles = {display.key: str(display.window_title or display.key.upper())
+        named = self.app.window_titles()
+        titles = {display.key: str(named.get(display.key) or display.key.upper())
                   for display in self.app.config.active_displays}
         return wizard.Facts(
             running=current.running, offline=self.app.daemon_offline, xplane=current.xplane,
@@ -690,7 +691,6 @@ class StreamDeckPage(Page):
 
 #: The pop-out sizes offered, by width. The panel is 4:3 and so is each.
 POPOUT_WIDTHS = (800, 1024, 1280, 1440, 1600, 1920)
-NOT_USED = "Not used"
 
 
 def size_text(size) -> str:
@@ -743,8 +743,9 @@ class SettingsPage(Page):
         self.size_box.bind("<<ComboboxSelected>>", lambda _e: self._size_changed())
         self._place(self.windows, 1, "Size", self.size_box)
         self.controls[("window_management", "size")] = self.size_box
-        #: display -> the box naming its window.
-        self.window_boxes: dict[str, ttk.Combobox] = {}
+        #: display -> whether it is read. What its window is called is on the
+        #: Aircraft page.
+        self.displays_used: dict[str, tk.BooleanVar] = {}
 
         address = panel(body, "X-Plane connection")
         self.address = Field(address, 34, lambda text: self._save(
@@ -809,48 +810,27 @@ class SettingsPage(Page):
         self.size_box.configure(values=list(self._sizes),
                                 state="readonly" if self.manage.get() else "disabled")
         self.size_box.set(next(text for text, size in self._sizes.items() if size == current))
-        self._show_windows()
+        self._show_displays()
         self.address.show(str(config.publish.base_url))
         self.rate.show(f"{float(config.loop_hz):g}")
         self.image.show(self.app.image_source.get())
         self.file_label.configure(text=str(self.app.config_path or ""))
         self._show_autostart()
 
-    def _show_windows(self) -> None:
+    def _show_displays(self) -> None:
         keys = self.app.all_display_keys()
-        for key in [key for key in self.window_boxes if key not in keys]:
-            for widget in self.windows.grid_slaves(
-                    row=self.window_boxes.pop(key).grid_info()["row"]):
-                widget.destroy()
-            del self.controls[("display", key, "window_title")]
+        for key in [key for key in self.displays_used if key not in keys]:
+            del self.displays_used[key]
+            self.controls.pop(("display", key, "enabled")).destroy()
         for row, key in enumerate(keys, start=2):
-            if key not in self.window_boxes:
-                box = ttk.Combobox(self.windows, width=24, font=theme.BODY_FONT)
-                box.configure(postcommand=lambda b=box: b.configure(values=self.open_windows()))
-                for event in ("<<ComboboxSelected>>", "<Return>", "<FocusOut>"):
-                    box.bind(event, lambda _e, k=key: self._window_changed(k))
-                self._place(self.windows, row, f"{key.upper()} window", box)
-                self.window_boxes[key] = box
-                self.controls[("display", key, "window_title")] = box
-            self.window_boxes[key].set(self._window_shown(key))
-
-    def _window_shown(self, key: str) -> str:
-        display = self.app.config.display(key)
-        return str(display.window_title or "") if display.enabled else NOT_USED
-
-    @staticmethod
-    def open_windows() -> list[str]:
-        """The titles of X-Plane's open windows, and the way to have none.
-
-        Read in this process, not by a child: asking Windows for its list
-        touches no pixels, and ``list-windows`` would arrange the pop-outs.
-        """
-        try:
-            titles = sorted({window.title for window in capture.list_windows()
-                             if window.class_name == capture.XPLANE_WINDOW_CLASS})
-        except (capture.CaptureError, OSError):
-            titles = []
-        return [*titles, NOT_USED]
+            if key not in self.displays_used:
+                used = self.displays_used[key] = tk.BooleanVar(value=True)
+                self.controls[("display", key, "enabled")] = switch(
+                    self.windows, f"Read the {key.upper()}", used,
+                    lambda k=key: self._display_changed(k), on_panel=True)
+            self.controls[("display", key, "enabled")].grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=px(3))
+            self.displays_used[key].set(bool(self.app.config.display(key).enabled))
 
     # -- changing ------------------------------------------------------------
 
@@ -861,18 +841,8 @@ class SettingsPage(Page):
         self._save(("window_management", "size"), list(self._sizes[self.size_box.get()]))
         self.size_box.selection_clear()
 
-    def _window_changed(self, key: str) -> None:
-        box = self.window_boxes[key]
-        text = box.get().strip()
-        if not text:
-            box.set(self._window_shown(key))
-        elif text != self._window_shown(key):
-            changes = {("display", key, "enabled"): text != NOT_USED}
-            if text != NOT_USED:
-                changes[("display", key, "window_title")] = text
-            if not self.app.save_settings(changes):
-                self.refresh()
-        box.selection_clear()
+    def _display_changed(self, key: str) -> None:
+        self._save(("display", key, "enabled"), bool(self.displays_used[key].get()))
 
     def _rate_changed(self, text: str) -> None:
         try:

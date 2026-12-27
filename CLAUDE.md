@@ -91,7 +91,8 @@ src/glasslinkxp/
                 plugin's glasslinkxp/aircraft/acf) and swaps every pipeline
                 onto its profile's pages with the default ones behind them,
                 resetting the change gate, and its
-                radio boxes ([radios]), which need no reset
+                radio boxes ([radios]), which need no reset; hands the
+                monitor its window titles ([windows])
   config.py     frozen dataclasses + TOML loader (reading only; the window
                 and migrate-config both change config.toml in place, through
                 gui/configio.py's change(), which keeps its comments)
@@ -318,6 +319,16 @@ page that changes from now on needs no entry. Comparing whole files does not
 work -- a real install's old pages sat in a file with its owner's `[radios]`
 added.
 
+**A window's title belongs to an aircraft too, and is read before it is looked
+for.** `[windows]` in a profile is laid over config.toml's `window_title` one
+display at a time, by `config.with_window_titles`; so anything that looks for a
+window must be given a config that has been through it -- `titled` in `cmd_run`,
+`_for_loaded_aircraft` in a one-shot -- never the one that was loaded. A command
+that forgets works in every aircraft but the ones this is for. And a management
+pass must not run ahead of the identity read (`before_windows` in `monitor.py`):
+on the wrong title an open pop-out looks missing and gets its command fired, and
+that command is a toggle, so it closes.
+
 **The radio boxes answer 0 rather than guess, and ship only measured rectangles.**
 `radios.decide` lets a row win only by beating a floor *and* the other row
 by a ratio, so anything that makes both rows cyan or neither -- dimming, a
@@ -488,6 +499,7 @@ None of these couplings is visible to the type checker:
 | `configio.change` | `test_config_migrate.py` as well as the window's own tests -- an update edits `config.toml` through it, and must keep every value and comment |
 | `profiles.parse_profile` / `parse_default` / `load_profiles`, or the profile format | `test_gui_profileio.py` -- what the window writes (a new profile, one switched on, pages and `[radios]` added, changed or removed) is read back with the daemon's own parser, and the shipped files must survive an edit byte for byte outside the part changed |
 | the radio dataref names (`radios.DATAREF_NAMES`) or their type | `test_radios.py` reads `RADIO_DATAREFS` out of the plugin's source and compares; `test_plugin.py` checks they are writable Int; `test_radios.py` checks the board hands the publisher Python ints |
+| the `[windows]` format of a profile, or how titles reach what looks for a window | `test_gui_profileio.py` and `test_gui_aircraft.py` -- what the window writes is read back with the daemon's parser; `test_main.py` runs every command that opens a window over a profile that names one |
 | the `[radios]` format (`config.parse_radios`) | `test_gui_configio.py` -- a `[radios]` table survives a change to another setting, and one the window writes is read back with it; `test_config_migrate.py` -- an update keeps it as written |
 | which files in `src/profiles/` ship | `test_release.py` -- only `SHIPPED_PROFILES` in `tools/make_zip.py` (`default.toml`, `example.toml`, and `c172.toml` and `sr22.toml`, recorded on live displays); a developer's own aircraft profiles must not reach the zip, and `.gitignore` must un-ignore each shipped one. `test_packaging.py` checks each aircraft they were recorded on gets its own profile with no tie, and that their `[radios]` are the boxes measured live at the default window size |
 | the Windows login entry `autostart.build_command` writes | `test_gui_autostart.py` -- the line is split by the C runtime's rules and what follows `-m glasslinkxp.gui` is parsed by that module's own `build_parser()` |
