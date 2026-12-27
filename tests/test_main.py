@@ -454,7 +454,8 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
     profiles.mkdir()
     (profiles / "phenom300.toml").write_text(
         '[aircraft]\nicao = ["E55P"]\n[[screen]]\nname = "p"\ndisplay = "mfd"\n'
-        'match = { 2 = "MAP" }\nlabels = { 1 = "SYSTEM" }\n',
+        'match = { 2 = "MAP" }\nlabels = { 1 = "SYSTEM" }\n'
+        '[windows]\nmfd = "jet-mfd"\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(main_module, "profiles_directory", lambda config: profiles)
@@ -473,6 +474,7 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
         quit = False
         built: list = []
         managed: list = []
+        titles: list = []   # what each display's window was looked for by
 
         def xplane_running(self, config):
             self.looks += 1
@@ -483,6 +485,7 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
         def sources_for(self, displays, image):
             if not self.up:
                 raise WindowNotFound("no window")
+            self.titles.extend(d.window_title for d in displays)
             built = {d.key: _WindowedImage(frames / "pfd_top.png") for d in displays}
             self.built.extend(built.values())
             return built
@@ -511,7 +514,8 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
     monkeypatch.setattr(main_module, "sources_for", world.sources_for)
     monkeypatch.setattr(
         main_module.windowmgr, "manage_windows",
-        lambda config, **kw: world.managed.append(kw) or Report(xplane_running=True),
+        lambda config, **kw: world.managed.append({**kw, "config": config})
+        or Report(xplane_running=True),
     )
     monkeypatch.setattr(monitor_module, "PROBE_INTERVAL", 0.0)
 
@@ -533,6 +537,8 @@ def test_run_waits_for_xplane_captures_it_and_waits_again_when_it_quits(
     assert publisher.closed, "and the signal still went through finally"
     assert world.built and all(source.closed for source in world.built)
     assert len(world.managed) >= 1 and all("sleep" in kw for kw in world.managed)
+    assert world.titles == ["pilot-1000", "jet-mfd"], "the profile's name, from the first look"
+    assert all(kw["config"].display("mfd").window_title == "jet-mfd" for kw in world.managed)
     profile_lines = [m for m in messages if m.startswith("aircraft ")]
     assert profile_lines == [
         "aircraft E55P (Phenom300.acf): profile 'phenom300'",
@@ -1011,7 +1017,7 @@ def test_the_daemons_manager_passes_the_monitors_wait_through(monkeypatch):
     seen = []
     monkeypatch.setattr(main_module.windowmgr, "manage_windows",
                         lambda config, **kw: seen.append(kw) or Report(xplane_running=True))
-    manager = main_module._WindowManager(AppConfig(), stopping=lambda: False)
+    manager = main_module._WindowManager(AppConfig, stopping=lambda: False)
     manager(True, False)
     manager(False, True)
     assert [kw["wait_for_open"] for kw in seen] == [False, True]
@@ -1028,3 +1034,72 @@ def test_a_command_fired_without_waiting_is_not_reported_as_a_failure(caplog):
         failed = main_module._log_report(report, routine=True)
     assert failed == frozenset()
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+# ---------------------------------------------------------------------------
+# an aircraft whose windows have names of their own
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", [
+    ["run", "--once", "--publisher", "console"], ["calibrate"], ["dump-cells"], ["dump-colors"],
+    ["bench", "-n", "1"], ["screen-template"], ["dump-radios", "--region", "pfd:com:0.8,0.0,0.1,0.1"],
+])
+def test_a_command_looks_for_the_loaded_aircrafts_windows(
+    command, profile_folder, frames, monkeypatch, offline_identity, tmp_path
+):
+    from glasslinkxp.profiles import AircraftIdentity
+
+    config, folder = profile_folder
+    looked_for = []
+
+    def sources_for(displays, image):
+        displays = list(displays)
+        looked_for.append({d.key: d.window_title for d in displays})
+        return {d.key: _WindowedImage(frames / "pfd_top.png") for d in displays}
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main_module, "sources_for", sources_for)
+    monkeypatch.setattr(main_module.windowmgr, "manage_windows",
+                        lambda config, **kw: main_module.windowmgr.Report(skipped="off"))
+    if command[0] != "run":  # which reads the aircraft for its pages in any case
+        assert main(["-c", str(config), *command]) == 0
+        assert looked_for.pop()["pfd"] == "pilot-1000"
+        assert offline_identity.instances == [], "no profile names one: X-Plane is not asked"
+
+    phenom = folder / "phenom300.toml"
+    phenom.write_text(phenom.read_text(encoding="utf-8") + '[windows]\npfd = "jet"\n',
+                      encoding="utf-8")
+    offline_identity.identity = AircraftIdentity(icao="E55P")
+    assert main(["-c", str(config), *command]) == 0
+    titles = looked_for.pop()
+    assert titles["pfd"] == "jet" and titles.get("mfd", "center-1000") == "center-1000"
+    assert all(reader.closed for reader in offline_identity.instances)
+
+
+def test_not_knowing_the_aircraft_is_said_and_the_default_windows_used(
+    profile_folder, monkeypatch, caplog
+):
+    config, folder = profile_folder
+    phenom = folder / "phenom300.toml"
+    phenom.write_text(phenom.read_text(encoding="utf-8") + '[windows]\npfd = "jet"\n',
+                      encoding="utf-8")
+    titles = []
+    monkeypatch.setattr(
+        main_module.windowmgr, "manage_windows",
+        lambda config, **kw: titles.append(config.display("pfd").window_title)
+        or main_module.windowmgr.Report(skipped="off"))
+    assert main(["-c", str(config), "manage-windows"]) == 0
+    assert titles == ["pilot-1000"]
+    assert "could not ask X-Plane which aircraft is loaded" in caplog.text
+
+
+def test_profiles_says_what_an_aircrafts_windows_are_called(profile_folder, capsys):
+    config, folder = profile_folder
+    phenom = folder / "phenom300.toml"
+    phenom.write_text(phenom.read_text(encoding="utf-8") + '[windows]\npfd = "jet"\n',
+                      encoding="utf-8")
+    assert main(["-c", str(config), "profiles", "--icao", "E55P"]) == 0
+    out = capsys.readouterr().out
+    assert "default windows: pfd 'pilot-1000', mfd 'center-1000'" in out
+    assert out.rstrip().endswith("windows: pfd 'jet', mfd 'center-1000'")

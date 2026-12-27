@@ -25,6 +25,9 @@ So pages live in **profiles**: TOML files in one folder (``app.profiles_dir``,
     [radios.pfd]                     # optional: exactly config.toml's [radios]
     com = { x = 0.80, y = 0.02, w = 0.10, h = 0.07 }
 
+    [windows]                        # optional: what its pop-outs are titled
+    pfd = "phenom-pfd"
+
 and :data:`DEFAULT_PROFILE`, ``default.toml``, which holds the pages that are
 the same in every aircraft: ``[[screen]]`` blocks and nothing else.
 
@@ -58,6 +61,11 @@ The rules, each of which has a test:
   The boxes are in different places in different aircraft -- the SR22 has
   COM on the PFD and NAV on the MFD, a C172 has both on each -- so they are
   only right for the aircraft they were measured in.
+* ``[windows]`` -- what this aircraft's pop-out windows are titled -- is taken
+  one display at a time: a display the matching profile names is found by that
+  title, and every other by config.toml's ``window_title``. An aircraft whose
+  PFD alone is named differently says only that. The title means what
+  ``window_title`` means: part of the window's title, ignoring case.
 
 The file is a container for whatever is aircraft-specific, and pages are only
 the first thing in it. Top-level sections this version does not read are
@@ -91,7 +99,7 @@ DEFAULT_TIER = "default profile"
 PROFILE_TIER = "profile '%s'"
 
 #: The top-level tables a profile may have. Anything else is warned about.
-SECTIONS = frozenset({"aircraft", "screen", "radios"})
+SECTIONS = frozenset({"aircraft", "screen", "radios", "windows"})
 
 #: The keys ``[aircraft]`` may have. Anything else is warned about.
 AIRCRAFT_KEYS = frozenset({"name", "icao", "acf", "enabled"})
@@ -144,6 +152,9 @@ class Profile:
     #: such section, which is different from an empty one -- None means "use
     #: the default", empty means "none in this aircraft".
     radios: tuple[RadioRegion, ...] | None = None
+    #: display key -> window title, from the profile's ``[windows]``. Only the
+    #: displays it names; the rest use config.toml's.
+    windows: Mapping[str, str] = field(default_factory=dict)
 
     def rank(self, identity: AircraftIdentity) -> int:
         """How well this profile matches ``identity``: one of the ``*_MATCH``."""
@@ -185,6 +196,32 @@ def _bool(value: Any, where: str) -> bool:
     return value
 
 
+def _windows(value: Any, where: str, displays: Iterable[str] | None) -> dict[str, str]:
+    """A ``[windows]`` table. Raises ProfileError.
+
+    A display the config does not have is refused, as in ``[radios]``: its
+    title would never be looked for, and nothing would say so. So is an empty
+    title, which no window matches -- leaving the display out is how to say
+    "the usual one".
+    """
+    if not isinstance(value, Mapping):
+        raise ProfileError(f"{where}: [windows] must be a table of displays, got {value!r}")
+    known = None if displays is None else list(displays)
+    titles: dict[str, str] = {}
+    for display, title in value.items():
+        if known is not None and display not in known:
+            raise ProfileError(
+                f"{where}: windows.{display}: there is no display {display!r} in the config "
+                f"(displays: {', '.join(known) or 'none'})"
+            )
+        if not isinstance(title, str) or not title.strip():
+            raise ProfileError(
+                f"{where}: windows.{display} must be part of a window's title, got {title!r}"
+            )
+        titles[display] = title.strip()
+    return titles
+
+
 def _pages(raw: Mapping[str, Any], where: str) -> tuple[Screen, ...]:
     """A file's ``[[screen]]`` blocks, no two with the same name."""
     try:
@@ -210,10 +247,11 @@ def parse_profile(
 ) -> Profile:
     """A parsed TOML document as a :class:`Profile`. Raises ProfileError.
 
-    ``displays`` is the configured display keys, which ``[radios]`` is
-    checked against; None skips that one check.
+    ``displays`` is the configured display keys, which ``[radios]`` and
+    ``[windows]`` are checked against; None skips that one check.
     """
     where = path.name
+    displays = None if displays is None else list(displays)
     unknown = sorted(set(raw) - SECTIONS)
     if unknown:
         LOG.warning(
@@ -251,6 +289,7 @@ def parse_profile(
         enabled=_bool(aircraft.get("enabled", True), f"{where}: aircraft.enabled"),
         screens=screens,
         radios=radios,
+        windows=_windows(raw.get("windows", {}), where, displays),
     )
 
 
@@ -283,7 +322,7 @@ def parse_default(raw: Mapping[str, Any], path: Path) -> DefaultProfile:
     if ignored:
         LOG.warning(
             "profile %s: ignoring [%s] -- the default profile holds [[screen]] pages only "
-            "(radio boxes for every aircraft go in config.toml)",
+            "(radio boxes and window titles for every aircraft go in config.toml)",
             where, "], [".join(ignored),
         )
     return DefaultProfile(path=path, screens=_pages(raw, where))
@@ -428,3 +467,13 @@ def radios_for(
     if profile is None or profile.radios is None:
         return tuple(default)
     return profile.radios
+
+
+def windows_for(selection: Selection, default: Mapping[str, str]) -> dict[str, str]:
+    """The window title each display is found by, given what was selected.
+
+    ``default`` is every display's title from config.toml. A selected profile
+    replaces the ones it names; with none selected, or a tie, the default's.
+    """
+    profile = selection.profile
+    return {**default, **(profile.windows if profile is not None else {})}

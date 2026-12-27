@@ -462,3 +462,44 @@ def test_a_deleted_profile_is_renamed_and_never_over_an_earlier_one(tmp_path):
     assert sorted(p.read_text(encoding="utf-8") for p in kept) == ["0", "1", "2"]
     assert not list(tmp_path.glob("*.toml")), "none of them is loaded as a profile"
     assert not list(tmp_path.glob("*.bak")), "nor where a save keeps the previous version"
+
+
+# -- window names --------------------------------------------------------------
+
+
+PHENOM_ONLY = '[aircraft]\nicao = ["E55P"]\n'
+
+
+@pytest.mark.parametrize("path", [EXAMPLE, SR22, SHIPPED / "c172.toml"], ids=lambda p: p.stem)
+def test_a_window_name_changes_only_its_own_lines(path):
+    text = path.read_text(encoding="utf-8")
+    held = load_profile_text(text)
+    named = profileio.set_window(text, "pfd", 'Bob\'s "PFD"')
+    both = profileio.set_window(named, "mfd", "b")
+    assert load_profile_text(both).windows == {"pfd": 'Bob\'s "PFD"', "mfd": "b"}
+    assert load_profile_text(both).radios == held.radios
+    assert set(text.splitlines()) <= set(both.splitlines()), "every line and note is still there"
+    again = profileio.set_window(both, "pfd", "c")
+    assert load_profile_text(again).windows == {"pfd": "c", "mfd": "b"}
+    one = profileio.set_window(again, "pfd", None)
+    assert load_profile_text(one).windows == {"mfd": "b"}
+    assert profileio.set_window(one, "mfd", None) == text, "and gone without a trace"
+
+
+def test_the_note_beside_a_window_name_stays():
+    text = PHENOM_ONLY + "\n[windows]\n# seen on 27 December\npfd = 'old'  # PFD\n"
+    changed = profileio.set_window(text, "pfd", "new")
+    assert changed == text.replace("'old'", '"new"')
+    assert "# seen on 27 December" in profileio.set_window(changed, "pfd", None)
+
+
+@pytest.mark.parametrize("shape", [
+    'windows = { pfd = "a" }\n' + PHENOM_ONLY,
+    'windows.pfd = "a"\n' + PHENOM_ONLY,
+    PHENOM_ONLY + '[windows]\n"pfd" = "a"\nmfd = "b"\n',
+    "windows = 3\n" + PHENOM_ONLY,
+])
+@pytest.mark.parametrize("title", ["b", None])
+def test_window_names_laid_out_unusually_are_refused_not_mangled(shape, title):
+    with pytest.raises(ProfileError):
+        profileio.set_window(shape, "pfd", title)

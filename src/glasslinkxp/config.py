@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -603,6 +603,25 @@ class AppConfig:
     @property
     def active_displays(self) -> tuple[DisplayConfig, ...]:
         return tuple(d for d in self.displays if d.enabled)
+
+
+def window_titles(config: AppConfig) -> dict[str, str]:
+    """display key -> the window title it is found by, for every display."""
+    return {display.key: display.window_title for display in config.displays}
+
+
+def with_window_titles(config: AppConfig, titles: Mapping[str, str]) -> AppConfig:
+    """``config`` with its displays found by ``titles``; one not named there
+    keeps the title it has.
+
+    How a profile's ``[windows]`` reaches everything that looks for a window:
+    capture, window management and the "is X-Plane up" test all read
+    ``display.window_title``, so none of them has to know about profiles.
+    """
+    displays = tuple(
+        replace(d, window_title=titles.get(d.key, d.window_title)) for d in config.displays
+    )
+    return config if displays == config.displays else replace(config, displays=displays)
 
 
 def profiles_directory(config: AppConfig) -> Path:

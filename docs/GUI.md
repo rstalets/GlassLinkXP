@@ -38,7 +38,7 @@ which Tk owns.
 Three things are read in this process rather than by a child, because none of
 them touches a pixel: the profile files (`profiles.py`'s own parser), the
 configuration (`config.py`'s own validation), and the titles of X-Plane's open
-windows (`capture.list_windows`, for the window names on the Settings page;
+windows (`capture.list_windows`, for the window names on the Aircraft page;
 `list-windows` would arrange the pop-outs as well).
 
 ## What is in it
@@ -57,7 +57,7 @@ them is a job for the command line's diagnostics and an editor.
 | Aircraft | The profiles, Default first, and the chosen one as a form. | Everything in a profile: see below. | `screen-template`, `calibrate`, `dump-radios` |
 | Strip position | A picture of the display with the strip drawn on it, and its two ends magnified. | Drag or nudge the box; Save, Undo. | `calibrate` |
 | Stream Deck | The addresses for a PilotsDeck button, for the softkey chosen. | Click one to copy it. | -- |
-| Settings | Sending labels, starting with Windows, closing to the tray, the pop-outs' size and names, X-Plane's address. Under Advanced: the rate, saved frames, detailed output, the settings file. | | -- |
+| Settings | Sending labels, starting with Windows, closing to the tray, the pop-outs' size, which displays are read, X-Plane's address. Under Advanced: the rate, saved frames, detailed output, the settings file. | | -- |
 
 `commands.NOT_OFFERED` lists every other subcommand with the reason the window
 does not run it; a new one fails `tests/test_gui_commands.py` until it is
@@ -101,6 +101,13 @@ line and shown first, and when it has no profile one button adds it.
   corrected. Labels the vocabulary lacks are added to `labels.txt` on saving --
   to a copy of the user's own beside `config.toml`, made then if there was
   none, because the one in the package is replaced by an update.
+* **The pop-out windows** are named here because the name depends on the
+  aircraft. Default's names are `window_title` in `config.toml`, so changing one
+  restarts the daemon; an aircraft's are `[windows]` in its profile, which the
+  daemon re-reads. *Same as Default* is a display its profile does not name.
+  The list holds X-Plane's open windows, and a title can be typed. Only
+  displays in use are shown; Settings says which those are. Monitor's *Looking
+  for a window called ...* names the loaded aircraft's, and links here.
 * **The NAV/COM boxes** are drawn on a picture, and measured on that same
   picture by `dump-radios --region` whenever the box stops moving. *Same as
   Default* is a profile with no `[radios]`; an aircraft whose boxes have all

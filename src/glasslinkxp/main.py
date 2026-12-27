@@ -49,6 +49,8 @@ from .config import (
     default_config,
     load_config,
     profiles_directory,
+    window_titles,
+    with_window_titles,
 )
 from .ocr import OcrUnavailable, SoftkeyReader
 from .pipeline import DisplayPipeline, DisplayResult
@@ -86,6 +88,37 @@ def _setup_logging(verbose: bool) -> None:
         format=LOG_FORMAT,
         datefmt=LOG_DATEFMT,
     )
+
+
+def _for_loaded_aircraft(config: AppConfig, image: str | None = None) -> AppConfig:
+    """``config`` with the window titles of the aircraft X-Plane has loaded.
+
+    For the commands that look for a window once and are done; ``run`` follows
+    the aircraft instead (see ``aircraft.ProfileTracker``). Without this they
+    would look for the default titles while the daemon captures the profile's.
+
+    X-Plane is asked only when some profile names a window, so for everyone
+    else this costs a few small files read. When it does not answer the
+    default titles are used and that is said, because the "no such window"
+    that may follow would otherwise blame the wrong thing.
+    """
+    from .profiles import load_profiles, select, windows_for
+
+    if image is not None:
+        return config
+    found = load_profiles(profiles_directory(config), [d.key for d in config.displays])
+    if not any(p.windows and p.enabled for p in found.profiles):
+        return config
+    reader = IdentityReader(config.publish)
+    try:
+        identity = reader.read()
+    finally:
+        reader.close()
+    if identity is None or not identity.known:
+        LOG.warning("could not ask X-Plane which aircraft is loaded, so its profile's window "
+                    "names are not used; looking for the ones in the config")
+    selection = select(found.profiles, identity)
+    return with_window_titles(config, windows_for(selection, window_titles(config)))
 
 
 def _open_sources(config: AppConfig, image: str | None) -> dict[str, FrameSource]:
@@ -162,7 +195,8 @@ class _WindowManager:
     that while a display is being captured, so the live one is not frozen.
     """
 
-    def __init__(self, config: AppConfig, stopping: Callable[[], bool]) -> None:
+    def __init__(self, config: Callable[[], AppConfig], stopping: Callable[[], bool]) -> None:
+        #: Asked for on every pass: the window titles in it follow the aircraft.
         self._config = config
         self._stopping = stopping
         self._failed: frozenset[str] = frozenset()
@@ -172,7 +206,7 @@ class _WindowManager:
             time.sleep(seconds)
 
     def __call__(self, routine: bool, wait: bool = True) -> None:
-        report = windowmgr.manage_windows(self._config, sleep=self._sleep,
+        report = windowmgr.manage_windows(self._config(), sleep=self._sleep,
                                           wait_for_open=wait)
         self._failed = _log_report(report, routine, self._failed)
 
@@ -238,7 +272,7 @@ def cmd_list_windows(args: argparse.Namespace, config: AppConfig) -> int:
     # Before listing, not after: the pop-outs this is being run to find are
     # often the ones window management is about to open, and a list taken
     # first would be a list of the windows that existed before the answer.
-    _manage_windows(config, None)
+    _manage_windows(_for_loaded_aircraft(config), None)
 
     everything = list_windows()
     show_all = getattr(args, "all", False)
@@ -260,7 +294,8 @@ def cmd_list_windows(args: argparse.Namespace, config: AppConfig) -> int:
               "class X-Plane's own windows carry. Add --all to see every window on the "
               "desktop.")
     print("\nPut a distinctive substring of the pop-out title into "
-          "[display.pfd].window_title in your config.")
+          "[display.pfd].window_title in your config, or, if only this aircraft names its "
+          "window that way, into [windows] in the aircraft's profile.")
     return 0
 
 
@@ -270,7 +305,7 @@ def cmd_manage_windows(args: argparse.Namespace, config: AppConfig) -> int:
     The same pass ``run`` makes on the way up, on its own, so the setting can
     be tried and its result read without starting the daemon.
     """
-    report = windowmgr.manage_windows(config)
+    report = windowmgr.manage_windows(_for_loaded_aircraft(config))
     for line in report.lines():
         print(line)
     if report.skipped or not report.xplane_running:
@@ -284,7 +319,7 @@ def cmd_calibrate(args: argparse.Namespace, config: AppConfig) -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    sources = _open_sources(config, args.image)
+    sources = _open_sources(_for_loaded_aircraft(config, args.image), args.image)
     try:
         for display in config.active_displays:
             frame = _grab(sources[display.key])
@@ -340,7 +375,7 @@ def cmd_dump_cells(args: argparse.Namespace, config: AppConfig) -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     first_amount, first_radius = (config.ocr.sharpen_ladder or ((0.0, 0.0),))[0]
-    sources = _open_sources(config, args.image)
+    sources = _open_sources(_for_loaded_aircraft(config, args.image), args.image)
     try:
         for display in config.active_displays:
             frame = _grab(sources[display.key])
@@ -390,7 +425,7 @@ def cmd_dump_colors(args: argparse.Namespace, config: AppConfig) -> int:
     """
     import json
 
-    sources = _open_sources(config, args.image)
+    sources = _open_sources(_for_loaded_aircraft(config, args.image), args.image)
     records: list[dict] = []
     try:
         for display in config.active_displays:
@@ -495,7 +530,8 @@ def cmd_dump_radios(args: argparse.Namespace, config: AppConfig) -> int:
     # Only the displays that have a box: a window with nothing to measure on
     # it is not a reason to fail for want of it.
     measured = [d for d in config.active_displays if any(r.display == d.key for r in regions)]
-    sources = sources_for(measured, args.image)
+    titled = _for_loaded_aircraft(config, args.image) if measured else config
+    sources = sources_for([titled.display(d.key) for d in measured], args.image)
     written = 0
     try:
         for display in measured:
@@ -555,7 +591,7 @@ def cmd_dump_radios(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def cmd_bench(args: argparse.Namespace, config: AppConfig) -> int:
-    sources = _open_sources(config, args.image)
+    sources = _open_sources(_for_loaded_aircraft(config, args.image), args.image)
     reader = SoftkeyReader(config.ocr)
     try:
         for display in config.active_displays:
@@ -763,12 +799,14 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         # ends the run here, with its own message, rather than waiting for ever.
         capture_module.require_live_capture()
         sources: dict[str, FrameSource] = {}
+        titled = config
     else:
         # Before the sources are opened: WgcCapture resolves its window in its
         # constructor and fails if it is not there, so a pop-out that has to be
         # opened has to be opened before that, not after.
-        _manage_windows(config, args.image)
-        sources = _open_sources(config, args.image)
+        titled = _for_loaded_aircraft(config, args.image)
+        _manage_windows(titled, args.image)
+        sources = _open_sources(titled, args.image)
     reader = SoftkeyReader(config.ocr)
     names: list[str] = []
     for display in config.active_displays:
@@ -791,10 +829,19 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     # aircraft.py). Read from the sim, so only when there is one: a PNG has no
     # aircraft, and an --image run keeps the default pages throughout.
     identity = IdentityReader(config.publish) if live else None
+
+    # Everything that looks for a window reads the titles out of ``titled``:
+    # the config, with the loaded aircraft's own where its profile has any.
+    def _use_windows(titles: dict[str, str]) -> None:
+        nonlocal titled
+        titled = with_window_titles(config, titles)
+        monitor.use_displays(titled.active_displays)
+
     tracker = ProfileTracker(
         pipelines.values(), profiles_directory(config), reader=identity,
         default_radios=config.radios,
         displays=[d.key for d in config.displays],
+        default_windows=window_titles(config), on_windows=_use_windows,
     )
     tracker.start()
     LOG.info("radio boxes from the default: %s",
@@ -833,18 +880,25 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     if getattr(args, "stop_on_eof", False):
         _stop_when_stdin_closes(stopping)
 
+    def _read_aircraft() -> None:
+        tracker.wake()
+        tracker.poll()
+
     monitor = CaptureMonitor(
-        config.active_displays,
+        titled.active_displays,
         # No window behind a PNG, so nothing to rebuild one on.
         open_source=_open_one if live else None,
-        xplane_running=lambda: _xplane_running(config),
-        manage=(_WindowManager(config, stopping.is_set)
+        xplane_running=lambda: _xplane_running(titled),
+        manage=(_WindowManager(lambda: titled, stopping.is_set)
                 if live and config.window_management.enabled else None),
         on_xplane_lost=_xplane_lost,
         # X-Plane appearing, or a pop-out being captured, is when the aircraft
         # matters: whatever backoff the identity read is in -- X-Plane's
         # window is up long before its web server answers -- it reads now.
         on_attached=tracker.wake,
+        # Its windows may have names of their own, so the aircraft is read
+        # before they are looked for, not after.
+        before_windows=_read_aircraft if live else None,
         sources=sources,
     )
 
@@ -898,7 +952,8 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                                 "rendering: check it is still popped out, not minimised, and "
                                 "that window_title %r still matches. 'list-windows' shows what "
                                 "is open.",
-                                display.key, waited, display.window_title,
+                                display.key, waited,
+                                titled.display(display.key).window_title,
                             )
                         continue
                     starved.pop(display.key, None)
@@ -1049,7 +1104,7 @@ def cmd_screen_template(args: argparse.Namespace, config: AppConfig) -> int:
         return 2
 
     reader = SoftkeyReader(config.ocr)
-    sources = _open_sources(config, args.image)
+    sources = _open_sources(_for_loaded_aircraft(config, args.image), args.image)
     try:
         frame = _grab(sources[display.key])
         pipeline = DisplayPipeline(display, reader, config)
@@ -1102,7 +1157,7 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
     Exits 1 when a profile file did not load -- default.toml included, missing
     not being broken -- so a broken file is not mistaken for a clean listing.
     """
-    from .aircraft import selection_message
+    from .aircraft import describe_windows, selection_message
     from .profiles import (
         AircraftIdentity,
         default_problem,
@@ -1110,6 +1165,7 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
         load_profiles,
         radios_for,
         select,
+        windows_for,
     )
 
     directory = profiles_directory(config)
@@ -1128,6 +1184,8 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
               f"{len(profile.screens)} page(s)")
         if profile.radios is not None:
             print(f"      radio boxes: {radios_module.describe_regions(profile.radios)}")
+        if profile.windows:
+            print(f"      windows: {describe_windows(profile.windows)}")
     if found.errors:
         print("not loaded:")
         for _path, reason in found.errors:
@@ -1135,6 +1193,7 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
     print(f"pages are searched in order: the loaded aircraft's profile, then "
           f"{found.default.path.name} when no page there matches")
     print(f"default radio boxes: {radios_module.describe_regions(config.radios)}")
+    print(f"default windows: {describe_windows(window_titles(config))}")
 
     identity = None
     if args.live:
@@ -1160,6 +1219,7 @@ def cmd_profiles(args: argparse.Namespace, config: AppConfig) -> int:
             print(f"    {tier.name}: {', '.join(s.name for s in tier.screens) or 'none'}")
         print("  radio boxes: "
               + radios_module.describe_regions(radios_for(selection, config.radios)))
+        print(f"  windows: {describe_windows(windows_for(selection, window_titles(config)))}")
     return 1 if found.errors or found.default.error else 0
 
 

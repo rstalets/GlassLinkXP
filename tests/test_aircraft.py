@@ -723,3 +723,35 @@ def test_a_profile_whose_radio_box_names_an_unknown_display_is_skipped(tmp_path,
     assert tracker.selection.outcome == "default"
     assert "no display 'hud'" in caplog.text
     assert pipeline.radio_sets[-1] == ()
+
+
+# ---------------------------------------------------------------------------
+# so do the titles its windows are found by
+# ---------------------------------------------------------------------------
+
+
+def test_the_window_names_follow_the_aircraft_and_only_changes_are_said(setup, caplog):
+    _tracker, pipelines, reader, now, folder = setup
+    (folder / "phenom300.toml").write_text(PHENOM + '[windows]\npfd = "phenom"\n',
+                                           encoding="utf-8")
+    handed = []
+    default = {"pfd": "pilot-1000", "mfd": "center-1000"}
+    tracker = ProfileTracker(pipelines, folder, reader=reader, clock=lambda: now[0],
+                             default_windows=default, on_windows=handed.append)
+    with caplog.at_level(logging.INFO, logger="glasslinkxp.aircraft"):
+        tracker.start()
+        assert handed == [], "nothing is known yet, and the default is in use already"
+        tracker.poll()
+        assert handed[-1] == {"pfd": "phenom", "mfd": "center-1000"}
+        reader.identity = AircraftIdentity(icao="C172")
+        now[0] += IDENTITY_INTERVAL
+        tracker.poll()
+        assert handed[-1] == default
+        reader.identity = AircraftIdentity(icao="E55P")
+        now[0] += IDENTITY_INTERVAL
+        tracker.poll()
+        tracker.forget()
+        assert handed[-1] == default, "X-Plane quit"
+    said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("window names")]
+    assert said == ["window names from profile 'phenom300': pfd 'phenom', mfd 'center-1000'",
+                    "window names from the default: pfd 'pilot-1000', mfd 'center-1000'"] * 2

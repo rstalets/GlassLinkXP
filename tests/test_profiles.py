@@ -445,3 +445,40 @@ def test_radios_follow_the_pages_rule(tmp_path):
     assert radios_for(select(profiles, None), default) == default, "no identity"
     tied = [own, load_profile(write(tmp_path, "twin.toml", PHENOM + RADIOS))]
     assert radios_for(select(tied, AircraftIdentity(icao="E55P")), default) == default
+
+
+# ---------------------------------------------------------------------------
+# [windows]: what this aircraft's pop-outs are titled
+# ---------------------------------------------------------------------------
+
+TITLES = {"pfd": "pilot-1000", "mfd": "center-1000"}
+
+
+def test_a_profile_names_the_windows_that_differ_and_no_others(tmp_path):
+    from glasslinkxp.profiles import windows_for
+
+    own = load_profile(write(tmp_path, "own.toml",
+                             PHENOM + '\n[windows]\npfd = " phenom-pfd "\n'), ["pfd", "mfd"])
+    none = load_profile(write(tmp_path, "none.toml", PHENOM.replace("E55P", "SR22")))
+    assert own.windows == {"pfd": "phenom-pfd"} and none.windows == {}
+
+    def chosen(profiles, icao):
+        return windows_for(select(profiles, AircraftIdentity(icao=icao)), TITLES)
+
+    assert chosen([own, none], "E55P") == {"pfd": "phenom-pfd", "mfd": "center-1000"}
+    assert chosen([own, none], "SR22") == TITLES, "a profile that names none"
+    assert chosen([own, none], "B738") == TITLES, "no match"
+    assert chosen([own, own], "E55P") == TITLES, "a tie uses neither"
+    assert windows_for(select([own], None), TITLES) == TITLES
+
+
+@pytest.mark.parametrize("bad,complaint", [
+    ('[windows]\nhud = "x"\n', "no display 'hud'"),
+    ('[windows]\npfd = ""\n', "windows.pfd must be"),
+    ("[windows]\npfd = 5\n", "windows.pfd must be"),
+    ("[[windows]]\npfd = 'x'\n", "must be a table"),
+])
+def test_a_bad_window_name_makes_the_profile_not_load_and_says_why(tmp_path, bad, complaint):
+    with pytest.raises(ProfileError) as exc:
+        load_profile(write(tmp_path, "p.toml", PHENOM + "\n" + bad), iter(["pfd", "mfd"]))
+    assert complaint in str(exc.value) and "p.toml" in str(exc.value)

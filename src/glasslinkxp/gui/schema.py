@@ -41,6 +41,7 @@ NOT_DESCRIBED: dict[str, str] = {
 
 #: Where the window shows a setting, as :attr:`Setting.shown`.
 SETTINGS, STRIP = "Settings", "Strip position"
+AIRCRAFT = "Aircraft › Default"
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,9 @@ DISPLAY = Group(
         Setting("window_title", "text", "Window title contains",
                 "A distinctive part of the pop-out window's title, matched case "
                 "insensitively; when several windows contain it, one titled exactly "
-                "this wins. The Settings page lists the windows that are open.", shown=SETTINGS),
+                "this wins. This is the title for every aircraft whose profile does not name "
+                "its own, under [windows]. The Aircraft page sets both, and lists the windows "
+                "that are open.", shown=AIRCRAFT),
         Setting("dataref_prefix", "path", "Dataref prefix",
                 "Where the labels are published. Leave empty for glasslinkxp/softkey/<name>. "
                 "Changing it means re-editing every Stream Deck button.", optional=True),

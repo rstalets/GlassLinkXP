@@ -8,7 +8,8 @@
 # that aircraft's own file (see example.toml).
 #
 # This file holds [[screen]] pages and nothing else: no [aircraft], and no
-# [radios] -- NAV/COM boxes for every aircraft go in config.toml.
+# [radios] or [windows] -- NAV/COM boxes and window titles for every aircraft
+# go in config.toml.
 #
 # A running daemon re-reads this folder within a few seconds of a file in it
 # changing. An update changes only the pages it wrote itself: one you have

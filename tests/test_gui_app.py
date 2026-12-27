@@ -750,7 +750,32 @@ def test_a_window_that_is_not_found_links_to_its_setting(gui, monitor):
     assert "center-1000" in monitor.detail_label.cget("text")
     assert monitor.fix_link.winfo_manager()
     monitor.fix_link.command()
-    assert gui.pages.current == "settings"
+    assert gui.pages.current == "aircraft"
+
+
+def test_the_window_said_to_be_missing_is_the_loaded_aircrafts(window, tmp_path):
+    """Its profile names it, so Default's name is not what is looked for."""
+    from test_gui_logparse import _profile_log_lines
+
+    from glasslinkxp.profiles import AircraftIdentity
+
+    app = window()
+    folder = tmp_path / "profiles"
+    folder.mkdir()
+    (folder / "jet.toml").write_text(
+        '[aircraft]\nicao = ["E55P"]\n[windows]\npfd = "Bob\'s PFD"\n', encoding="utf-8")
+    app.watch_files()
+    assert app.window_titles() == {"pfd": "pilot-1000", "mfd": "center-1000"}
+    monitor = app.page("monitor")
+    monitor._set_running(True)
+    monitor.on_event(Line("12:00:00 INFO    glasslinkxp: " + states.XPLANE_FOUND))
+    (tmp_path / "said").mkdir()
+    (line,) = _profile_log_lines(tmp_path / "said", [AircraftIdentity("E55P", "")],
+                                 profile_keys=("jet",))
+    monitor.on_event(Line(line))
+    for key in ("pfd", "mfd"):
+        monitor.on_event(Line("12:00:00 INFO    glasslinkxp: " + states.WINDOW_MISSING % key))
+    assert "Bob's PFD and center-1000" in monitor.detail_label.cget("text")
 
 
 def test_a_strip_that_reads_nothing_links_to_its_position(gui, monitor):
@@ -921,11 +946,11 @@ def settings(window):
 
 def test_the_page_shows_exactly_the_settings_said_to_be_on_it(settings):
     """``Setting.shown`` is what docs/CONFIGURATION.md says; this is what is
-    there. A display not in use is its window's box saying so."""
+    there."""
     said_to_be = {(group.section, setting.key) for group in schema.GROUPS
                   for setting in group.settings if setting.shown == schema.SETTINGS}
     there = {(path[0], path[-1]) for path in settings.controls}
-    assert there == said_to_be - {("display", "enabled")}
+    assert there == said_to_be
 
 
 def test_no_setting_about_reading_is_anywhere_in_the_window(gui):
@@ -982,41 +1007,14 @@ def test_a_rate_that_cannot_be_is_put_back(settings, typed):
     assert settings.app.config_path.read_text(encoding="utf-8") == CONFIG
 
 
-def test_the_window_names_are_chosen_from_the_windows_open(settings, monkeypatch):
-    from glasslinkxp import capture
-
-    def found(title, class_name=capture.XPLANE_WINDOW_CLASS):
-        return capture.WindowInfo(1, title, class_name, 1280, 960, 2)
-
-    monkeypatch.setattr(capture, "list_windows", lambda: [
-        found("X-Plane"), found("Cirrus SR22's PFD"), found("Firefox", "MozillaWindowClass")])
-    assert settings.open_windows() == ["Cirrus SR22's PFD", "X-Plane", "Not used"]
-    box = settings.window_boxes["pfd"]
-    box.set("Cirrus SR22's PFD")
-    box.event_generate("<<ComboboxSelected>>")
-    assert load_config(settings.app.config_path).display("pfd").window_title == \
-        "Cirrus SR22's PFD"
-
-
-def test_no_windows_to_list_is_not_a_failure(settings, monkeypatch):
-    from glasslinkxp import capture
-
-    monkeypatch.setattr(capture, "list_windows",
-                        lambda: (_ for _ in ()).throw(capture.CaptureError("only on Windows")))
-    assert settings.open_windows() == ["Not used"]
-
-
 def test_a_display_can_be_left_out_and_put_back(settings):
-    box = settings.window_boxes["mfd"]
-    box.set("Not used")
-    box.event_generate("<<ComboboxSelected>>")
+    switch = settings.controls[("display", "mfd", "enabled")]
+    switch.invoke()
     config = load_config(settings.app.config_path)
     assert [d.key for d in config.active_displays] == ["pfd"]
     assert config.display("mfd").window_title == "center-1000", "remembered for next time"
     assert settings.app.display_keys() == ["pfd"]
-    assert box.get() == "Not used"
-    box.set("center-1000")
-    box.event_generate("<<ComboboxSelected>>")
+    switch.invoke()
     assert settings.app.display_keys() == ["pfd", "mfd"]
 
 
@@ -1024,14 +1022,10 @@ def test_the_first_display_setting_keeps_the_other_display(window):
     """A file with no [display] means the built-in two; one with one display in
     it means that one alone."""
     app = window("[app]\nloop_hz = 3.5\n", page="settings")
-    boxes = app.page("settings").window_boxes
-    assert {key: box.get() for key, box in boxes.items()} == {
-        "pfd": "pilot-1000", "mfd": "center-1000"}, "what is in use, though nobody wrote it"
-    boxes["pfd"].set("My PFD")
-    boxes["pfd"].event_generate("<<ComboboxSelected>>")
+    app.page("settings").controls[("display", "pfd", "enabled")].invoke()
     config = load_config(app.config_path)
-    assert {d.key: d.window_title for d in config.displays} == {
-        "pfd": "My PFD", "mfd": "center-1000"}
+    assert {d.key: (d.window_title, d.enabled) for d in config.displays} == {
+        "pfd": ("pilot-1000", False), "mfd": ("center-1000", True)}
 
 
 def test_nothing_the_page_does_touches_the_rest_of_the_file(settings):
@@ -1039,8 +1033,7 @@ def test_nothing_the_page_does_touches_the_rest_of_the_file(settings):
     settings.toggle_advanced()
     _type(app, settings.rate, "12.5")
     settings.controls[("window_management", "enabled")].invoke()
-    settings.window_boxes["pfd"].set("other")
-    settings.window_boxes["pfd"].event_generate("<<ComboboxSelected>>")
+    settings.controls[("display", "pfd", "enabled")].invoke()
     text = app.config_path.read_text(encoding="utf-8")
     assert "# my notes\n" in text and "psm = 8  # better here\n" in text
 

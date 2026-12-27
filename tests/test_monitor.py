@@ -560,3 +560,64 @@ def test_on_attached_is_told_when_xplane_appears_and_when_a_display_is_captured(
     desk.now = 30.0
     monitor.poll()                      # still waiting for the mfd: no news
     assert desk.attached_calls == [10.0, 13.0]
+
+
+# -- an aircraft whose windows have names of their own ------------------------
+
+
+def _renamed(**titles):
+    from dataclasses import replace
+
+    return [replace(d, window_title=titles.get(d.key, d.window_title)) for d in DISPLAYS]
+
+
+def test_a_new_title_moves_only_that_display_to_its_new_window(desk):
+    desk.start_xplane("pfd", "mfd")
+    monitor = desk.monitor()
+    before = monitor.poll()
+    passes = len(desk.managed)
+    monitor.use_displays(_renamed())
+    assert monitor.poll() == before and len(desk.managed) == passes, "the same titles: nothing"
+    monitor.use_displays(_renamed(pfd="other"))
+    assert before["pfd"].closed and not before["mfd"].closed
+    after = monitor.poll()   # no waiting for the next probe
+    assert after["mfd"] is before["mfd"] and after["pfd"] is not before["pfd"]
+    assert len(desk.managed) == passes + 1, "and it is sized and placed"
+
+
+def test_the_aircraft_is_read_before_a_window_is_looked_for(desk):
+    """Fired on the default title, the pop-out command would go to a window
+    that is already open under the aircraft's own."""
+    order = []
+    monitor = None
+
+    def read():
+        order.append("read")
+        monitor.use_displays(_renamed(pfd="other"))
+
+    def manage(routine, wait):
+        order.append("manage")
+
+    def open_source(display):
+        order.append(display.window_title)
+        raise WindowNotFound(display.window_title)
+
+    monitor = CaptureMonitor(DISPLAYS, open_source=open_source, xplane_running=lambda: True,
+                             manage=manage, clock=desk.clock, before_windows=read)
+    monitor.poll()
+    assert order == ["read", "manage", "other", "MFD"]
+    order.clear()
+    desk.now += PROBE_INTERVAL
+    monitor.poll()
+    assert order == ["other", "MFD"], "a look that fires nothing reads nothing"
+    desk.now += MANAGE_RETRY_INTERVAL
+    monitor.poll()
+    assert order[2:] == ["read", "manage", "other", "MFD"]
+
+
+def test_with_no_management_the_aircraft_is_still_read_first(desk):
+    desk.start_xplane("pfd", "mfd")
+    reads = []
+    monitor = desk.monitor(manage=False, before_windows=lambda: reads.append(len(desk.opens)))
+    monitor.poll()
+    assert reads == [0]

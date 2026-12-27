@@ -196,6 +196,14 @@ class DaemonStatus:
             return names.get(line.profile or "", line.profile or "")
         return " · ".join(part for part in (line.icao, line.acf) if part)
 
+    @property
+    def loaded_profile(self) -> str:
+        """The key of the profile the daemon is using; "" when it is using none."""
+        line = self.profile
+        if not self.running or line is None or self.waiting_for_xplane:
+            return ""
+        return line.profile or ""
+
     def unprofiled(self) -> ProfileLine | None:
         """The loaded aircraft, when it has no profile of its own."""
         line = self.profile

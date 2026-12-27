@@ -102,6 +102,10 @@ size = [1280, 960]
 # Run `python -m glasslinkxp.main list-windows` on the X-Plane machine to
 # see the real titles, then paste a distinctive part of them here.
 #
+# It is the title for every aircraft. One whose windows are called something
+# else says so in its own profile, under [windows] (see profiles/example.toml),
+# and that is used while it is loaded.
+#
 # The titles below are the ones X-Plane 12.4 gives the G1000 pop-outs it
 # opens; window management (above) opens them for you.
 #

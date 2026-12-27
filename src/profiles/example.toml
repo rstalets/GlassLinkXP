@@ -32,6 +32,10 @@
 # which means "this aircraft has no boxes to watch". A profile without one
 # uses config.toml's.
 #
+# Optionally, what this aircraft's pop-out windows are titled, under [windows]
+# (see the end of this file). A display not named there is found by config.toml's
+# window_title, which is what X-Plane calls the pop-outs in most aircraft.
+#
 # Where a page is looked for: in this aircraft's profile first, and in
 # default.toml, beside this file, when no page here matches the keys on screen.
 # So write only the pages that differ from the default ones; a page of yours
@@ -86,3 +90,11 @@ labels = { 1 = "SYSTEM", 2 = "MAP", 3 = "DCLTR" }
 #
 # [radios.mfd]
 # nav = { x = 0.060, y = 0.012, w = 0.110, h = 0.088 }
+
+# What this aircraft's pop-out windows are titled, if not the usual
+# "pilot-1000" and "center-1000": part of the title, ignoring case. Name only
+# the ones that differ. `glasslinkxp list-windows` shows the titles of the
+# windows that are open.
+#
+# [windows]
+# pfd = "part of the PFD window's title"
